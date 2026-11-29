@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -279,7 +279,9 @@ pub fn pinned_message(
 }
 
 pub fn build_archive(home: &Path) -> Connection {
-    std::env::set_var("TEAMS_CLI_HOME", home);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", home);
+    }
     let conn = archive::connect(Some(&home.join("archive.sqlite3"))).unwrap();
     let mentioned = json!([{"itemid": "0", "mri": ME, "displayName": "Me"}]).to_string();
     let mut group: Vec<Message> = (1..8)
@@ -390,10 +392,11 @@ pub fn api_token() -> String {
     let home = teams_cli::paths::home();
     let store = teams_cli::paths::api_tokens_path();
     let mut guard = CACHED.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((ref cached_home, ref tok)) = *guard {
-        if *cached_home == home && store.is_file() {
-            return tok.clone();
-        }
+    if let Some((ref cached_home, ref tok)) = *guard
+        && *cached_home == home
+        && store.is_file()
+    {
+        return tok.clone();
     }
     let _ = teams_cli::daemon::revoke_named_token("test-harness");
     let created = teams_cli::daemon::create_named_token(

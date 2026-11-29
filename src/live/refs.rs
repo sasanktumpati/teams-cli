@@ -50,11 +50,12 @@ impl MessageRef {
 
     pub fn conversation_segment(&self) -> String {
         let mut seg = percent_encode_conv(&self.conversation_id);
-        if let Some(ref root) = self.thread_root {
-            if !root.is_empty() && root != &self.message_id {
-                seg.push_str(";messageid=");
-                seg.push_str(&percent_encode_segment(root));
-            }
+        if let Some(ref root) = self.thread_root
+            && !root.is_empty()
+            && root != &self.message_id
+        {
+            seg.push_str(";messageid=");
+            seg.push_str(&percent_encode_segment(root));
         }
         seg
     }

@@ -2,7 +2,7 @@ use crate::daemon::log_line;
 use crate::ingest::sync;
 use crate::paths;
 use crate::storage::{archive, db};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::env;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};

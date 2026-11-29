@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -261,11 +261,7 @@ pub fn global_allowlist() -> Option<HashSet<String>> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    if items.is_empty() {
-        None
-    } else {
-        Some(items)
-    }
+    if items.is_empty() { None } else { Some(items) }
 }
 
 pub fn is_conversation_globally_allowed(conv_id: &str) -> bool {
@@ -305,17 +301,17 @@ pub fn authorize_principal(
             ),
         ));
     }
-    if let Some(cid) = conversation_id {
-        if !principal.allows_conversation(cid) {
-            return Err(LiveError::forbidden(
-                "chat_not_allowed",
-                format!(
-                    "Conversation {} is not in token '{}' allowlist.",
-                    Quoted(cid),
-                    principal.name
-                ),
-            ));
-        }
+    if let Some(cid) = conversation_id
+        && !principal.allows_conversation(cid)
+    {
+        return Err(LiveError::forbidden(
+            "chat_not_allowed",
+            format!(
+                "Conversation {} is not in token '{}' allowlist.",
+                Quoted(cid),
+                principal.name
+            ),
+        ));
     }
     Ok(())
 }
@@ -341,13 +337,14 @@ pub fn authorize(
                 format!("Creating new conversations is blocked while {ALLOWLIST_ENV} is set."),
             ));
         }
-        if let Some(cid) = conversation_id {
-            if action.is_write() && !is_conversation_globally_allowed(cid) {
-                return Err(LiveError::forbidden(
-                    "chat_not_allowed",
-                    format!("Conversation {} is not in {ALLOWLIST_ENV}.", Quoted(cid)),
-                ));
-            }
+        if let Some(cid) = conversation_id
+            && action.is_write()
+            && !is_conversation_globally_allowed(cid)
+        {
+            return Err(LiveError::forbidden(
+                "chat_not_allowed",
+                format!("Conversation {} is not in {ALLOWLIST_ENV}.", Quoted(cid)),
+            ));
         }
         return Ok(());
     }
@@ -364,13 +361,14 @@ pub fn authorize(
             format!("Creating new conversations is blocked while {ALLOWLIST_ENV} is set."),
         ));
     }
-    if let Some(cid) = conversation_id {
-        if action.is_write() && !is_conversation_globally_allowed(cid) {
-            return Err(LiveError::forbidden(
-                "chat_not_allowed",
-                format!("Conversation {} is not in {ALLOWLIST_ENV}.", Quoted(cid)),
-            ));
-        }
+    if let Some(cid) = conversation_id
+        && action.is_write()
+        && !is_conversation_globally_allowed(cid)
+    {
+        return Err(LiveError::forbidden(
+            "chat_not_allowed",
+            format!("Conversation {} is not in {ALLOWLIST_ENV}.", Quoted(cid)),
+        ));
     }
     Ok(())
 }

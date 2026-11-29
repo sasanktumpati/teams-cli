@@ -1,9 +1,9 @@
 use crate::live::error::LiveError;
-use crate::live::refs::{percent_encode_conv, percent_encode_segment, MessageRef};
+use crate::live::refs::{MessageRef, percent_encode_conv, percent_encode_segment};
 use crate::live::session::SkypeToken;
 use crate::live::transport::Transport;
 use crate::timeutil;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn chatsvc_base(transport: &Transport, region: &str) -> String {
     format!(
@@ -145,33 +145,33 @@ pub fn forward_message(
         &[&tok.token],
     )?;
     let parsed = resp.json();
-    if let Some(arr) = parsed.as_ref().and_then(Value::as_array) {
-        if let Some(first) = arr.first() {
-            let inner_status = first.get("statusCode").and_then(Value::as_u64).unwrap_or(200);
-            if !(200..=299).contains(&inner_status) || first.get("error").is_some_and(|e| !e.is_null()) {
-                let err_detail = first
-                    .get("error")
-                    .map(crate::json_codec::to_string)
-                    .unwrap_or_else(|| format!("HTTP {inner_status}"));
-                return Err(LiveError::upstream(format!(
-                    "Teams rejected forwarded message: {err_detail}"
-                )));
-            }
-            let msg_id = first
-                .get("messageId")
-                .or_else(|| first.get("OriginalArrivalTime"))
-                .or_else(|| first.get("originalArrivalTime"))
-                .and_then(|v| {
-                    if v.is_null() || v.is_boolean() {
-                        None
-                    } else if let Some(s) = v.as_str() {
-                        Some(s.to_string())
-                    } else {
-                        Some(v.to_string())
-                    }
-                });
-            return Ok((inner_status as u16, msg_id));
+    if let Some(arr) = parsed.as_ref().and_then(Value::as_array)
+        && let Some(first) = arr.first()
+    {
+        let inner_status = first.get("statusCode").and_then(Value::as_u64).unwrap_or(200);
+        if !(200..=299).contains(&inner_status) || first.get("error").is_some_and(|e| !e.is_null()) {
+            let err_detail = first
+                .get("error")
+                .map(crate::json_codec::to_string)
+                .unwrap_or_else(|| format!("HTTP {inner_status}"));
+            return Err(LiveError::upstream(format!(
+                "Teams rejected forwarded message: {err_detail}"
+            )));
         }
+        let msg_id = first
+            .get("messageId")
+            .or_else(|| first.get("OriginalArrivalTime"))
+            .or_else(|| first.get("originalArrivalTime"))
+            .and_then(|v| {
+                if v.is_null() || v.is_boolean() {
+                    None
+                } else if let Some(s) = v.as_str() {
+                    Some(s.to_string())
+                } else {
+                    Some(v.to_string())
+                }
+            });
+        return Ok((inner_status as u16, msg_id));
     }
     let msg_id = parsed.and_then(|v| {
         let oat = v

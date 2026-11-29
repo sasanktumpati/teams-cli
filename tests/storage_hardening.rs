@@ -1,10 +1,10 @@
 mod common;
 
 use common::*;
-use jiff::civil::{date, DateTime};
-use jiff::tz::{Offset, TimeZone};
 use jiff::ZonedDateTime;
-use rusqlite::{params, Connection};
+use jiff::civil::{DateTime, date};
+use jiff::tz::{Offset, TimeZone};
+use rusqlite::{Connection, params};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -233,7 +233,9 @@ fn concurrent_writer_is_visible_to_lookup_under_write_lock() {
 fn v2_to_v3_copies_record_versions_in_batches_without_loss() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let path = td.path().join("archive.sqlite3");
     let n = 1_234i64;
     {
@@ -307,7 +309,9 @@ fn is_scheduled_backup_classifies_names() {
 fn backup_if_due_cleans_stale_partials_even_when_skipped() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let conn = archive::connect(Some(&td.path().join("archive.sqlite3"))).unwrap();
     archive::apply_snapshot(&conn, &snapshot(many_msgs(2, 0), vec![], vec![]), Some(1)).unwrap();
     let bdir = paths::backups_dir();
@@ -439,7 +443,9 @@ fn corrupt_legacy_backup_is_skipped_and_healthy_ones_compressed() {
 fn backup_if_due_still_rotates_when_a_legacy_backup_is_corrupt() {
     let _g = env_lock();
     let home = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", home.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", home.path());
+    }
     let conn = archive::connect(Some(&home.path().join("archive.sqlite3"))).unwrap();
     archive::apply_snapshot(&conn, &snapshot(many_msgs(5, 0), vec![], vec![]), Some(1)).unwrap();
     let bdir = paths::backups_dir();
@@ -465,7 +471,9 @@ fn backup_if_due_still_rotates_when_a_legacy_backup_is_corrupt() {
     }
     let warn = archive::get_meta(&conn, "backup_warning").unwrap_or_default();
     assert!(warn.contains("archive-20240101-000000.sqlite3"), "{warn}");
-    std::env::remove_var("TEAMS_CLI_HOME");
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_HOME");
+    }
 }
 
 static TZ_LOCK: Mutex<()> = Mutex::new(());
@@ -473,11 +481,15 @@ static TZ_LOCK: Mutex<()> = Mutex::new(());
 fn with_tz<T>(tz: &str, f: impl FnOnce() -> T) -> T {
     let _g = TZ_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let prev = std::env::var_os("TZ");
-    std::env::set_var("TZ", tz);
+    unsafe {
+        std::env::set_var("TZ", tz);
+    }
     let out = f();
-    match prev {
-        Some(v) => std::env::set_var("TZ", v),
-        None => std::env::remove_var("TZ"),
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("TZ", v),
+            None => std::env::remove_var("TZ"),
+        }
     }
     out
 }
@@ -699,7 +711,9 @@ fn prune_old_sync_runs_keeps_recent_and_errors() {
 fn status_does_not_treat_migration_backup_as_scheduled_backup() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let conn = archive::connect(Some(&td.path().join("archive.sqlite3"))).unwrap();
     let now = archive::now_ms();
     conn.execute(

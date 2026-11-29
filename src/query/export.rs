@@ -136,21 +136,19 @@ fn message_lines(m: &Value, history: bool) -> Vec<String> {
         lines.push(String::new());
         lines.push(format!("Reactions: {}", parts.join(", ")));
     }
-    if history {
-        if let Some(hist) = m.get("history").and_then(|v| v.as_array()) {
-            for v in hist {
-                let when = v
-                    .get("editedAt")
-                    .and_then(|x| x.as_str())
-                    .or_else(|| v.get("capturedAt").and_then(|x| x.as_str()));
-                let htext = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                let header = match when {
-                    Some(w) => format!("*Earlier version ({w}):*\n{htext}"),
-                    None => format!("*Earlier version:*\n{htext}"),
-                };
-                lines.push(String::new());
-                lines.extend(quote_lines(&header));
-            }
+    if history && let Some(hist) = m.get("history").and_then(|v| v.as_array()) {
+        for v in hist {
+            let when = v
+                .get("editedAt")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("capturedAt").and_then(|x| x.as_str()));
+            let htext = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            let header = match when {
+                Some(w) => format!("*Earlier version ({w}):*\n{htext}"),
+                None => format!("*Earlier version:*\n{htext}"),
+            };
+            lines.push(String::new());
+            lines.extend(quote_lines(&header));
         }
     }
     lines
@@ -306,10 +304,10 @@ fn channel_blocks(msgs: &[Value], history: bool) -> Vec<(Option<i64>, bool, Vec<
         }
     }
     for (tid, rs) in &replies {
-        if !roots.contains_key(tid) {
-            if let Some(first) = rs.first() {
-                order.push(("orphan", first));
-            }
+        if !roots.contains_key(tid)
+            && let Some(first) = rs.first()
+        {
+            order.push(("orphan", first));
         }
     }
     order.sort_by(|(_, a), (_, b)| {

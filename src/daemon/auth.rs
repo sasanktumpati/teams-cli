@@ -3,7 +3,7 @@ use crate::live::policy::{Principal, Scope};
 use crate::paths;
 use crate::timeutil;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
@@ -65,7 +65,7 @@ pub fn is_allowed_headers(hosts: &[&str], origins: &[&str], sec_fetch_sites: &[&
 
 fn random_hex(bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; bytes];
-    getrandom::getrandom(&mut buf).map_err(|e| format!("OS random number generator failed: {e}"))?;
+    getrandom::fill(&mut buf).map_err(|e| format!("OS random number generator failed: {e}"))?;
     Ok(hex::encode(buf))
 }
 
@@ -112,10 +112,11 @@ fn read_private_file_with_sig(path: &Path) -> Result<Option<(FileHandleSig, Stri
     let mut meta = f
         .metadata()
         .map_err(|e| format!("failed stating {}: {e}", path.display()))?;
-    if meta.permissions().mode() & 0o777 != 0o600 && f.set_permissions(fs::Permissions::from_mode(0o600)).is_ok() {
-        if let Ok(updated) = f.metadata() {
-            meta = updated;
-        }
+    if meta.permissions().mode() & 0o777 != 0o600
+        && f.set_permissions(fs::Permissions::from_mode(0o600)).is_ok()
+        && let Ok(updated) = f.metadata()
+    {
+        meta = updated;
     }
     let sig = sig_from_meta(path, &meta);
     let mut content = String::new();
@@ -347,11 +348,7 @@ pub fn revoke_named_token(name_or_id: &str) -> Result<Value, String> {
             .copied()
             .filter(|&i| !tokens[i].expires_at_ms.is_some_and(|exp| exp <= now_ms))
             .collect();
-        if active.len() == 1 {
-            active
-        } else {
-            name_matches
-        }
+        if active.len() == 1 { active } else { name_matches }
     } else {
         name_matches
     };
@@ -436,27 +433,27 @@ impl ApiToken {
             let (sig, list) = read_named_store(&named_path)?;
             let mut digests = Vec::with_capacity(list.len());
             for t in list {
-                if let Ok(raw) = hex::decode(&t.sha256) {
-                    if raw.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&raw);
-                        let scopes = if t.scopes.is_empty() {
-                            default_scopes()
-                        } else {
-                            t.scopes
-                        };
-                        digests.push(NamedDigest {
-                            digest: arr,
-                            expires_at_ms: t.expires_at_ms,
-                            principal: Principal {
-                                id: t.id,
-                                name: t.name,
-                                is_cli: false,
-                                scopes,
-                                allow_chats: t.allow_chats,
-                            },
-                        });
-                    }
+                if let Ok(raw) = hex::decode(&t.sha256)
+                    && raw.len() == 32
+                {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    let scopes = if t.scopes.is_empty() {
+                        default_scopes()
+                    } else {
+                        t.scopes
+                    };
+                    digests.push(NamedDigest {
+                        digest: arr,
+                        expires_at_ms: t.expires_at_ms,
+                        principal: Principal {
+                            id: t.id,
+                            name: t.name,
+                            is_cli: false,
+                            scopes,
+                            allow_chats: t.allow_chats,
+                        },
+                    });
                 }
             }
             cache.named_sig = sig;

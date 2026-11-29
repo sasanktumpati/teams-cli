@@ -1,7 +1,7 @@
 use crate::live::error::LiveError;
 use crate::live::session::TeamsBearerToken;
 use crate::live::transport::Transport;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn base(transport: &Transport) -> &str {
     transport.endpoints.presence_base.trim_end_matches('/')

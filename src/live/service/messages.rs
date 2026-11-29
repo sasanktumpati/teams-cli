@@ -3,10 +3,10 @@ use crate::live::compose::{self, BodyFormat, ComposeInput, ForwardSpec, Importan
 use crate::live::error::LiveError;
 use crate::live::policy::{self, Action, Principal, Scope};
 use crate::live::refs::{MessageRef, UploadedFile, UploadedImage};
-use crate::live::service::{resolve_scope, ArchiveSource, LiveService};
+use crate::live::service::{ArchiveSource, LiveService, resolve_scope};
 use crate::query::resolve::{self, Strictness};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -229,10 +229,10 @@ impl LiveService {
                 "Raw HTML mode is CLI-only; use plain or markdown over HTTP.",
             ));
         }
-        if let Some(ref rt) = req.reply_to {
-            if !REPLY_TO_RE.is_match(rt) {
-                return Err(LiveError::bad("reply_to must be a numeric message id."));
-            }
+        if let Some(ref rt) = req.reply_to
+            && !REPLY_TO_RE.is_match(rt)
+        {
+            return Err(LiveError::bad("reply_to must be a numeric message id."));
         }
         let quote_id = req.quote.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if quote_id.is_some() && !principal.is_cli && !principal.has_scope(Scope::Read) {
@@ -548,13 +548,13 @@ impl LiveService {
 
         policy::authorize_principal(principal, Action::EditMessage, Some(&msg_ref.conversation_id))?;
 
-        if let (Some(ref me), false) = (&me_mri, msg_ref.sender_mri.is_empty()) {
-            if !crate::identity::same_person(Some(&msg_ref.sender_mri), Some(me)) {
-                return Err(LiveError::forbidden(
-                    "not_message_author",
-                    "Refusing to edit a message sent by someone else.",
-                ));
-            }
+        if let (Some(me), false) = (&me_mri, msg_ref.sender_mri.is_empty())
+            && !crate::identity::same_person(Some(&msg_ref.sender_mri), Some(me))
+        {
+            return Err(LiveError::forbidden(
+                "not_message_author",
+                "Refusing to edit a message sent by someone else.",
+            ));
         }
 
         let content_html = match req.format {
@@ -636,13 +636,13 @@ impl LiveService {
 
         policy::authorize_principal(principal, Action::DeleteMessage, Some(&msg_ref.conversation_id))?;
 
-        if let (Some(ref me), false) = (&me_mri, msg_ref.sender_mri.is_empty()) {
-            if !crate::identity::same_person(Some(&msg_ref.sender_mri), Some(me)) {
-                return Err(LiveError::forbidden(
-                    "not_message_author",
-                    "Refusing to delete a message sent by someone else.",
-                ));
-            }
+        if let (Some(me), false) = (&me_mri, msg_ref.sender_mri.is_empty())
+            && !crate::identity::same_person(Some(&msg_ref.sender_mri), Some(me))
+        {
+            return Err(LiveError::forbidden(
+                "not_message_author",
+                "Refusing to delete a message sent by someone else.",
+            ));
         }
 
         let auth_check = policy::authorize(
@@ -1141,10 +1141,10 @@ impl LiveService {
                 "Raw HTML mode is CLI-only; use plain or markdown over HTTP.",
             ));
         }
-        if let Some(ref rt) = req.reply_to {
-            if !REPLY_TO_RE.is_match(rt) {
-                return Err(LiveError::bad("reply_to must be a numeric message id."));
-            }
+        if let Some(ref rt) = req.reply_to
+            && !REPLY_TO_RE.is_match(rt)
+        {
+            return Err(LiveError::bad("reply_to must be a numeric message id."));
         }
         if req.text.trim().is_empty() {
             return Err(LiveError::bad("Draft message text cannot be empty."));

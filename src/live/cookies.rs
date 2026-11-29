@@ -1,4 +1,4 @@
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use base64::Engine;
 use pbkdf2::pbkdf2_hmac;
 use rusqlite::{Connection, OpenFlags};
@@ -75,10 +75,10 @@ impl fmt::Debug for Cookie {
 }
 
 pub fn cookies_path() -> PathBuf {
-    if let Some(v) = env::var_os("TEAMS_CLI_COOKIES") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
+    if let Some(v) = env::var_os("TEAMS_CLI_COOKIES")
+        && !v.is_empty()
+    {
+        return PathBuf::from(v);
     }
     crate::paths::home_dir()
         .join("Library/Containers/com.microsoft.teams2/Data/Library/Application Support")
@@ -109,7 +109,7 @@ pub fn encrypt_cookie_value(plaintext: &str, host_key: &str, password: &str, db_
         raw.extend_from_slice(&Sha256::digest(host_key.as_bytes()));
     }
     raw.extend_from_slice(plaintext.as_bytes());
-    let ct = Aes128CbcEnc::new(&key.into(), &AES_IV.into()).encrypt_padded_vec_mut::<Pkcs7>(&raw);
+    let ct = Aes128CbcEnc::new(&key.into(), &AES_IV.into()).encrypt_padded_vec::<Pkcs7>(&raw);
     let mut out = Vec::with_capacity(3 + ct.len());
     out.extend_from_slice(b"v10");
     out.extend_from_slice(&ct);
@@ -133,7 +133,7 @@ pub fn decrypt_cookie_value(
         return Err(AuthError("Unsupported cookie encryption version".to_string()));
     }
     let mut dec = Aes128CbcDec::new(key.into(), &AES_IV.into())
-        .decrypt_padded_vec_mut::<Pkcs7>(&encrypted_value[3..])
+        .decrypt_padded_vec::<Pkcs7>(&encrypted_value[3..])
         .map_err(|_| AuthError("AES-128-CBC decryption failed".to_string()))?;
     if db_version >= 24 {
         let expected = Sha256::digest(host_key.as_bytes());
@@ -146,10 +146,10 @@ pub fn decrypt_cookie_value(
 }
 
 pub fn get_keychain_aes_key() -> Result<[u8; 16], AuthError> {
-    if let Ok(guard) = DERIVED_KEY_CACHE.lock() {
-        if let Some(k) = *guard {
-            return Ok(k);
-        }
+    if let Ok(guard) = DERIVED_KEY_CACHE.lock()
+        && let Some(k) = *guard
+    {
+        return Ok(k);
     }
     let mut cmd = Command::new("security");
     cmd.args([
@@ -259,12 +259,12 @@ pub fn load_cookies(
                 })
                 .unwrap_or(0);
             let mut has_part = false;
-            if let Ok(mut st) = conn.prepare("PRAGMA table_info(cookies)") {
-                if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(1)) {
-                    for c in iter.flatten() {
-                        if c == "top_frame_site_key" {
-                            has_part = true;
-                        }
+            if let Ok(mut st) = conn.prepare("PRAGMA table_info(cookies)")
+                && let Ok(iter) = st.query_map([], |r| r.get::<_, String>(1))
+            {
+                for c in iter.flatten() {
+                    if c == "top_frame_site_key" {
+                        has_part = true;
                     }
                 }
             }
@@ -405,12 +405,13 @@ pub fn urlencoding_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -472,10 +473,10 @@ fn path_matches(cookie_path: &str, req_path: &str) -> bool {
     if rp == cp {
         return true;
     }
-    if let Some(rest) = rp.strip_prefix(cp) {
-        if cp.ends_with('/') || rest.starts_with('/') {
-            return true;
-        }
+    if let Some(rest) = rp.strip_prefix(cp)
+        && (cp.ends_with('/') || rest.starts_with('/'))
+    {
+        return true;
     }
     false
 }

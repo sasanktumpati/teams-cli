@@ -4,7 +4,7 @@ use crate::timeutil;
 use jiff::Timestamp;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
@@ -221,7 +221,7 @@ pub fn render_markdown_to_teams_html(md: &str) -> String {
 
 pub fn random_client_message_id() -> Result<String, LiveError> {
     let mut bytes = [0u8; 8];
-    getrandom::getrandom(&mut bytes)
+    getrandom::fill(&mut bytes)
         .map_err(|e| LiveError::internal(format!("Could not generate a client message id: {e}")))?;
     let r = u64::from_le_bytes(bytes) % 9_000_000_000_000_000_000u64;
     Ok((1_000_000_000_000_000_000u64 + r).to_string())

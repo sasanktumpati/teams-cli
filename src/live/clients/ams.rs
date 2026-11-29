@@ -1,5 +1,5 @@
 use crate::live::error::LiveError;
-use crate::live::refs::{percent_encode_segment, UploadedImage};
+use crate::live::refs::{UploadedImage, percent_encode_segment};
 use crate::live::session::SkypeToken;
 use crate::live::transport::{Transport, WRITE_TIMEOUT};
 use serde_json::json;

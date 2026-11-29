@@ -3,8 +3,8 @@ use crate::live::{cookies, local_onedrive, transport};
 use crate::paths;
 use crate::storage::db;
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Value};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
@@ -202,32 +202,33 @@ pub fn resolve_attachment(
         return select_from_rows(rows, msg_id_s, index);
     }
 
-    if let Some((cid, mid)) = target_s.rsplit_once('/') {
-        if !cid.is_empty() && !mid.is_empty() {
-            let rows = query_att_rows(
-                conn,
-                "SELECT id, conversation_id, message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
-                &[&cid, &mid],
-            )?;
-            if !rows.is_empty() {
-                return select_from_rows(rows, target_s, index);
-            }
-            let has_msg = conn
-                .query_row(
-                    "SELECT 1 FROM messages WHERE conversation_id = ? AND message_id = ? LIMIT 1",
-                    params![cid, mid],
-                    |_| Ok(()),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .is_some();
-            if has_msg {
-                return Err(FetchError(format!(
-                    "No attachments found for message {}.",
-                    Quoted(target_s)
-                )));
-            }
+    if let Some((cid, mid)) = target_s.rsplit_once('/')
+        && !cid.is_empty()
+        && !mid.is_empty()
+    {
+        let rows = query_att_rows(
+            conn,
+            "SELECT id, conversation_id, message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
+            &[&cid, &mid],
+        )?;
+        if !rows.is_empty() {
+            return select_from_rows(rows, target_s, index);
+        }
+        let has_msg = conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE conversation_id = ? AND message_id = ? LIMIT 1",
+                params![cid, mid],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if has_msg {
+            return Err(FetchError(format!(
+                "No attachments found for message {}.",
+                Quoted(target_s)
+            )));
         }
     }
 
@@ -276,13 +277,12 @@ pub fn resolve_attachment(
         return Ok(distinct[0].clone());
     }
     let q_lower = target_s.to_ascii_lowercase();
-    if q_lower != "image" {
-        if let Some(exact) = distinct
+    if q_lower != "image"
+        && let Some(exact) = distinct
             .iter()
             .find(|r| r.name.as_deref().unwrap_or("").trim().to_ascii_lowercase() == q_lower)
-        {
-            return Ok(exact.clone());
-        }
+    {
+        return Ok(exact.clone());
     }
     let mut lines = vec![format!(
         "Ambiguous target {} matches {} attachments; specify a more specific name, --message, URL, or --index:",
@@ -367,11 +367,11 @@ pub fn sanitize_filename(name: &str) -> String {
         return "download".to_string();
     }
     if trimmed.len() > MAX_FILENAME_BYTES {
-        if let Some((stem, ext)) = trimmed.rsplit_once('.') {
-            if ext.len() <= 16 {
-                let keep = MAX_FILENAME_BYTES.saturating_sub(ext.len() + 1);
-                return format!("{}.{ext}", truncate_utf8(stem, keep));
-            }
+        if let Some((stem, ext)) = trimmed.rsplit_once('.')
+            && ext.len() <= 16
+        {
+            let keep = MAX_FILENAME_BYTES.saturating_sub(ext.len() + 1);
+            return format!("{}.{ext}", truncate_utf8(stem, keep));
         }
         return truncate_utf8(trimmed, MAX_FILENAME_BYTES).to_string();
     }
@@ -578,44 +578,44 @@ pub fn fetch_attachment_with_limit(
 
     if att.kind == "file" && !force_download {
         let lookup = att.name.clone().or_else(|| url_basename_candidate(&att.url));
-        if let Some(lname) = lookup {
-            if let Some(od_path) = local_onedrive::find_onedrive_file(&lname, None) {
-                let fname = od_path.file_name().unwrap().to_string_lossy().into_owned();
-                let ct = guess_content_type(&fname);
-                if out.is_none() {
-                    let sz = od_path.metadata().map(|m| m.len()).unwrap_or(0);
-                    return Ok(json!({
-                        "path": od_path.to_string_lossy(),
-                        "sizeBytes": sz,
-                        "contentType": ct,
-                        "url": att.url,
-                        "name": fname,
-                        "kind": att.kind,
-                        "source": "onedrive",
-                    }));
-                }
-                let clean = sanitize_filename(&fname);
-                let src_len = od_path.metadata().map(|m| m.len()).unwrap_or(0);
-                if max_bytes > 0 && src_len > max_bytes {
-                    return Err(FetchError(format!(
-                        "Refusing copy of {src_len} bytes (exceeds limit of {max_bytes} bytes; pass --max-bytes to override)."
-                    )));
-                }
-                let dest = resolve_dest(out, &clean, att.message_id.as_deref());
-                let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-                check_disk_headroom(parent, src_len)?;
-                let sz = paths::atomic_copy_file(&od_path, &dest, 0o600, ".teams-fetch-")
-                    .map_err(|e| FetchError(e.to_string()))?;
+        if let Some(lname) = lookup
+            && let Some(od_path) = local_onedrive::find_onedrive_file(&lname, None)
+        {
+            let fname = od_path.file_name().unwrap().to_string_lossy().into_owned();
+            let ct = guess_content_type(&fname);
+            if out.is_none() {
+                let sz = od_path.metadata().map(|m| m.len()).unwrap_or(0);
                 return Ok(json!({
-                    "path": dest.to_string_lossy(),
+                    "path": od_path.to_string_lossy(),
                     "sizeBytes": sz,
                     "contentType": ct,
                     "url": att.url,
-                    "name": clean,
+                    "name": fname,
                     "kind": att.kind,
                     "source": "onedrive",
                 }));
             }
+            let clean = sanitize_filename(&fname);
+            let src_len = od_path.metadata().map(|m| m.len()).unwrap_or(0);
+            if max_bytes > 0 && src_len > max_bytes {
+                return Err(FetchError(format!(
+                    "Refusing copy of {src_len} bytes (exceeds limit of {max_bytes} bytes; pass --max-bytes to override)."
+                )));
+            }
+            let dest = resolve_dest(out, &clean, att.message_id.as_deref());
+            let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+            check_disk_headroom(parent, src_len)?;
+            let sz = paths::atomic_copy_file(&od_path, &dest, 0o600, ".teams-fetch-")
+                .map_err(|e| FetchError(e.to_string()))?;
+            return Ok(json!({
+                "path": dest.to_string_lossy(),
+                "sizeBytes": sz,
+                "contentType": ct,
+                "url": att.url,
+                "name": clean,
+                "kind": att.kind,
+                "source": "onedrive",
+            }));
         }
     }
 
@@ -645,31 +645,24 @@ pub fn fetch_attachment_with_limit(
                     .to_string(),
             ));
         }
-        let mut req = agent.get(&current_url).set("User-Agent", cookies::USER_AGENT);
+        let mut req = agent.get(&current_url).header("User-Agent", cookies::USER_AGENT);
         let hdr = cookies::build_cookie_header(&cookies, &current_url, None);
         if !hdr.is_empty() {
-            req = req.set("Cookie", &hdr);
+            req = req.header("Cookie", &hdr);
         }
-        let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => {
-                if matches!(code, 401 | 403) {
-                    return Err(FetchError(format!(
-                        "Authentication failed (HTTP {code}). \
-                         Open Microsoft Teams to refresh your session cookies, then try again."
-                    )));
-                }
-                if !matches!(code, 301 | 302 | 303 | 307 | 308) {
-                    return Err(FetchError(format!("Download failed with HTTP {code}")));
-                }
-                r
-            }
-            Err(ureq::Error::Transport(t)) => return Err(FetchError(format!("Download failed: {t}"))),
-        };
-        let status = resp.status();
+        let resp = req.call().map_err(|t| FetchError(format!("Download failed: {t}")))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 401 | 403) {
+            return Err(FetchError(format!(
+                "Authentication failed (HTTP {status}). \
+                 Open Microsoft Teams to refresh your session cookies, then try again."
+            )));
+        }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp
-                .header("Location")
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| FetchError(format!("HTTP {status} redirect without Location header")))?;
             if hop >= MAX_REDIRECTS {
                 return Err(FetchError(format!(
@@ -682,31 +675,45 @@ pub fn fetch_attachment_with_limit(
                 .to_string();
             continue;
         }
+        if status >= 400 {
+            return Err(FetchError(format!("Download failed with HTTP {status}")));
+        }
         final_resp = Some(resp);
         break;
     }
 
     let resp = final_resp.ok_or_else(|| FetchError(format!("Too many redirects (exceeded {MAX_REDIRECTS} hops)")))?;
-    let raw_ct = resp.header("Content-Type").unwrap_or("application/octet-stream");
+    let raw_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
     let content_type = raw_ct
         .split(';')
         .next()
         .unwrap_or("application/octet-stream")
         .trim()
         .to_ascii_lowercase();
-    let content_disp = resp.header("Content-Disposition").map(String::from);
-    let content_len = resp.header("Content-Length").and_then(|s| s.trim().parse::<u64>().ok());
-    if max_bytes > 0 {
-        if let Some(cl) = content_len {
-            if cl > max_bytes {
-                return Err(FetchError(format!(
-                    "Refusing download of {cl} bytes (exceeds limit of {max_bytes} bytes; pass --max-bytes to override)."
-                )));
-            }
-        }
+    let content_disp = resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let content_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if max_bytes > 0
+        && let Some(cl) = content_len
+        && cl > max_bytes
+    {
+        return Err(FetchError(format!(
+            "Refusing download of {cl} bytes (exceeds limit of {max_bytes} bytes; pass --max-bytes to override)."
+        )));
     }
 
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_body().into_reader();
     let first = read_up_to(&mut reader, CHUNK_SIZE).map_err(|e| FetchError(e.to_string()))?;
 
     let exp_html = att
@@ -728,7 +735,7 @@ pub fn fetch_attachment_with_limit(
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     check_disk_headroom(parent, content_len.unwrap_or(first.len() as u64))?;
     let mut rnd = [0u8; 6];
-    getrandom::getrandom(&mut rnd).map_err(|e| FetchError(format!("Could not generate a temporary file name: {e}")))?;
+    getrandom::fill(&mut rnd).map_err(|e| FetchError(format!("Could not generate a temporary file name: {e}")))?;
     let tmp = parent.join(format!(
         ".teams-fetch-{}.{}.partial",
         std::process::id(),

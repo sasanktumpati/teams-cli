@@ -101,10 +101,10 @@ impl LiveService {
     }
 
     pub(crate) fn track_upstream<T>(&self, res: Result<T, LiveError>) -> Result<T, LiveError> {
-        if let Err(ref e) = res {
-            if matches!(e.kind, crate::live::error::LiveErrorKind::Unauthorized) {
-                self.session.invalidate();
-            }
+        if let Err(ref e) = res
+            && matches!(e.kind, crate::live::error::LiveErrorKind::Unauthorized)
+        {
+            self.session.invalidate();
         }
         res
     }

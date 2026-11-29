@@ -62,12 +62,12 @@ fn dir_signature(dirs: &[PathBuf]) -> Vec<(PathBuf, i64)> {
 pub fn list_onedrive_files() -> HashMap<String, PathBuf> {
     let dirs = onedrive_dirs();
     let sig = dir_signature(&dirs);
-    if let Ok(guard) = CACHE.lock() {
-        if let Some(ref entry) = *guard {
-            if entry.at.elapsed() < CACHE_TTL && entry.sig == sig {
-                return entry.files.clone();
-            }
-        }
+    if let Ok(guard) = CACHE.lock()
+        && let Some(ref entry) = *guard
+        && entry.at.elapsed() < CACHE_TTL
+        && entry.sig == sig
+    {
+        return entry.files.clone();
     }
     let mut found = HashMap::new();
     for d in &dirs {

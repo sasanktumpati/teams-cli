@@ -1,10 +1,10 @@
 use crate::paths;
 use crate::storage::archive::{
-    self, compress_bytes, extract_conv_read_state, extract_mention_oids, index_conversation_members,
-    normalize_record_key, ArchiveError,
+    self, ArchiveError, compress_bytes, extract_conv_read_state, extract_mention_oids, index_conversation_members,
+    normalize_record_key,
 };
 use crate::storage::{backups, db};
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -70,8 +70,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 6,
         name: "message_mentions_and_read_state",
-        description:
-            "Indexed message_mentions table and persisted conversation read_horizon/is_read/last_from_me columns",
+        description: "Indexed message_mentions table and persisted conversation read_horizon/is_read/last_from_me columns",
         needs_vacuum_on_upgrade: false,
         apply: up_v6,
     },
@@ -92,8 +91,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 9,
         name: "compact_raw_and_ephemeral_storage",
-        description:
-            "Drop redundant sender index, clear duplicated raw JSON columns, and compact ephemeral record_versions",
+        description: "Drop redundant sender index, clear duplicated raw JSON columns, and compact ephemeral record_versions",
         needs_vacuum_on_upgrade: true,
         apply: up_v9,
     },
@@ -194,11 +192,11 @@ pub fn migrate(conn: &Connection) -> Result<(), ArchiveError> {
         }
         let stamp = crate::timeutil::local_now().strftime("%Y%m%d-%H%M%S").to_string();
         let dest = bdir.join(format!("archive-before-v{SCHEMA_VERSION}-{stamp}.sqlite3.xz"));
-        if !dest.exists() {
-            if let Err(e) = backups::backup(conn, &dest) {
-                record_err(&e);
-                return Err(e);
-            }
+        if !dest.exists()
+            && let Err(e) = backups::backup(conn, &dest)
+        {
+            record_err(&e);
+            return Err(e);
         }
     }
 
@@ -227,10 +225,8 @@ pub fn migrate(conn: &Connection) -> Result<(), ArchiveError> {
     if let Some(ref mp) = err_marker {
         let _ = std::fs::remove_file(mp);
     }
-    if need_vacuum {
-        if let Err(e) = conn.execute_batch("VACUUM;") {
-            eprintln!("teams-cli: warning: post-migration VACUUM skipped ({e}); schema is up to date.");
-        }
+    if need_vacuum && let Err(e) = conn.execute_batch("VACUUM;") {
+        eprintln!("teams-cli: warning: post-migration VACUUM skipped ({e}); schema is up to date.");
     }
     Ok(())
 }
@@ -585,11 +581,11 @@ fn up_v6(conn: &Connection) -> Result<(), ArchiveError> {
         })?;
         for row in iter {
             let (cid, mid, props_s) = row?;
-            if let Some(s) = props_s {
-                if let Ok(v) = serde_json::from_str::<Value>(&s) {
-                    for o in extract_mention_oids(&v) {
-                        mention_rows.push((cid.clone(), mid.clone(), o));
-                    }
+            if let Some(s) = props_s
+                && let Ok(v) = serde_json::from_str::<Value>(&s)
+            {
+                for o in extract_mention_oids(&v) {
+                    mention_rows.push((cid.clone(), mid.clone(), o));
                 }
             }
         }

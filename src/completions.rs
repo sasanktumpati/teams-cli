@@ -340,10 +340,10 @@ fn complete_reactions() -> Vec<(String, String)> {
 fn complete_versions() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let cur_tag = format!("v{}", crate::VERSION);
-    if let Some(cache) = update::load_update_cache(&paths::update_check_path()) {
-        if let Some(tag) = cache.tag.filter(|t| !t.is_empty() && t != &cur_tag) {
-            out.push((tag, "Latest release".to_string()));
-        }
+    if let Some(cache) = update::load_update_cache(&paths::update_check_path())
+        && let Some(tag) = cache.tag.filter(|t| !t.is_empty() && t != &cur_tag)
+    {
+        out.push((tag, "Latest release".to_string()));
     }
     out.push((cur_tag, "Current installed version".to_string()));
     out
@@ -445,27 +445,27 @@ fn complete_for_arg(path: &[String], arg: &Arg, current: &str, shell: &str) -> C
         }
     };
 
-    if matches!(long, Some("scope" | "chats")) {
-        if let Some((prefix, tail)) = current.rsplit_once(',') {
-            let chosen: HashSet<String> = prefix
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let remaining: Vec<(String, String)> = items
-                .into_iter()
-                .filter(|(v, _)| !chosen.contains(&v.to_ascii_lowercase()))
-                .collect();
-            let filtered = filter_for_shell(remaining, tail, shell);
-            let prefixed: Vec<(String, String)> = filtered
-                .into_iter()
-                .map(|(v, d)| (format!("{prefix},{v}"), d))
-                .collect();
-            return CompletionResult {
-                items: prefixed,
-                file_mode,
-            };
-        }
+    if matches!(long, Some("scope" | "chats"))
+        && let Some((prefix, tail)) = current.rsplit_once(',')
+    {
+        let chosen: HashSet<String> = prefix
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let remaining: Vec<(String, String)> = items
+            .into_iter()
+            .filter(|(v, _)| !chosen.contains(&v.to_ascii_lowercase()))
+            .collect();
+        let filtered = filter_for_shell(remaining, tail, shell);
+        let prefixed: Vec<(String, String)> = filtered
+            .into_iter()
+            .map(|(v, d)| (format!("{prefix},{v}"), d))
+            .collect();
+        return CompletionResult {
+            items: prefixed,
+            file_mode,
+        };
     }
 
     CompletionResult {
@@ -492,12 +492,10 @@ fn complete_flags(cmd: &Command, used_opts: &HashSet<String>, current: &str) -> 
                 items.push((flag, desc.clone()));
             }
         }
-        if include_short {
-            if let Some(short) = arg.get_short() {
-                let flag = format!("-{short}");
-                if flag.starts_with(current) {
-                    items.push((flag, desc));
-                }
+        if include_short && let Some(short) = arg.get_short() {
+            let flag = format!("-{short}");
+            if flag.starts_with(current) {
+                items.push((flag, desc));
             }
         }
     }
@@ -563,26 +561,25 @@ pub fn complete_argv(root: &Command, words: &[String], shell: &str) -> Completio
             continue;
         }
         if !after_double_dash && tok.starts_with('-') && tok.len() > 1 {
-            if let Some(ch) = tok.chars().nth(1) {
-                if let Some(arg) = find_short_arg(cur_cmd, ch) {
-                    used_opts.insert(arg.get_id().as_str().to_string());
-                    if arg_takes_value(arg) && tok.chars().count() == 2 {
-                        pending_opt = Some(arg);
-                    }
+            if let Some(ch) = tok.chars().nth(1)
+                && let Some(arg) = find_short_arg(cur_cmd, ch)
+            {
+                used_opts.insert(arg.get_id().as_str().to_string());
+                if arg_takes_value(arg) && tok.chars().count() == 2 {
+                    pending_opt = Some(arg);
                 }
             }
             continue;
         }
-        if pos_count == 0 {
-            if let Some(sub) = visible_subcommands(cur_cmd)
+        if pos_count == 0
+            && let Some(sub) = visible_subcommands(cur_cmd)
                 .into_iter()
                 .find(|s| s.get_name() == tok.as_str() || s.get_all_aliases().any(|a| a == tok.as_str()))
-            {
-                cur_cmd = sub;
-                path.push(sub.get_name().to_string());
-                used_opts.clear();
-                continue;
-            }
+        {
+            cur_cmd = sub;
+            path.push(sub.get_name().to_string());
+            used_opts.clear();
+            continue;
         }
         pos_count += 1;
     }
@@ -591,23 +588,24 @@ pub fn complete_argv(root: &Command, words: &[String], shell: &str) -> Completio
         return complete_for_arg(&path, arg, current, shell);
     }
 
-    if !after_double_dash && current.starts_with("--") {
-        if let Some((flag_name, val_part)) = current[2..].split_once('=') {
-            if let Some(arg) = find_long_arg(cur_cmd, flag_name) {
-                if arg_takes_value(arg) {
-                    let mut res = complete_for_arg(&path, arg, val_part, shell);
-                    let pfx = format!("--{flag_name}=");
-                    for (v, _) in &mut res.items {
-                        *v = format!("{pfx}{v}");
-                    }
-                    return res;
-                }
+    if !after_double_dash
+        && current.starts_with("--")
+        && let Some((flag_name, val_part)) = current[2..].split_once('=')
+    {
+        if let Some(arg) = find_long_arg(cur_cmd, flag_name)
+            && arg_takes_value(arg)
+        {
+            let mut res = complete_for_arg(&path, arg, val_part, shell);
+            let pfx = format!("--{flag_name}=");
+            for (v, _) in &mut res.items {
+                *v = format!("{pfx}{v}");
             }
-            return CompletionResult {
-                items: Vec::new(),
-                file_mode: FileMode::NoFiles,
-            };
+            return res;
         }
+        return CompletionResult {
+            items: Vec::new(),
+            file_mode: FileMode::NoFiles,
+        };
     }
 
     if !after_double_dash && current.starts_with('-') {

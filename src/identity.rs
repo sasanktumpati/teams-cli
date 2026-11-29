@@ -18,11 +18,7 @@ pub fn oid(mri: &str) -> String {
 
 pub fn valid_oid(mri: &str) -> Option<String> {
     let tail = oid(mri);
-    if tail.len() >= 8 {
-        Some(tail)
-    } else {
-        None
-    }
+    if tail.len() >= 8 { Some(tail) } else { None }
 }
 
 pub fn same_person(a: Option<&str>, b: Option<&str>) -> bool {
@@ -93,18 +89,10 @@ pub fn ms(v: &Value) -> Option<i64> {
         Value::String(s) => s.trim().parse::<f64>().ok()?,
         _ => return None,
     };
-    if f > 0.0 && f < 4e12 {
-        Some(f as i64)
-    } else {
-        None
-    }
+    if f > 0.0 && f < 4e12 { Some(f as i64) } else { None }
 }
 
 pub fn ms_str(s: &str) -> Option<i64> {
     let f = s.trim().parse::<f64>().ok()?;
-    if f > 0.0 && f < 4e12 {
-        Some(f as i64)
-    } else {
-        None
-    }
+    if f > 0.0 && f < 4e12 { Some(f as i64) } else { None }
 }

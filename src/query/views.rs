@@ -3,9 +3,9 @@ use crate::ingest::extract::render_text;
 use crate::query::api::{self, ApiError};
 use crate::storage::{archive, db};
 use crate::timeutil::{iso, to_ms};
-use rusqlite::{params_from_iter, types::Value as SqlVal, Connection};
+use rusqlite::{Connection, params_from_iter, types::Value as SqlVal};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -311,10 +311,10 @@ where
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
             while let Some((k, v)) = map.next_entry::<String, Option<Value>>()? {
-                if let Some(val @ Value::Object(_)) = v {
-                    if let Ok(msg) = serde_json::from_value::<MentionChainMsg>(val) {
-                        out.insert(k, msg);
-                    }
+                if let Some(val @ Value::Object(_)) = v
+                    && let Ok(msg) = serde_json::from_value::<MentionChainMsg>(val)
+                {
+                    out.insert(k, msg);
                 }
             }
             Ok(out)
@@ -412,10 +412,10 @@ fn collect_mentions_and_feed(
         if c.is_empty() || m.is_empty() {
             return;
         }
-        if let Some(want_chat) = chat_id {
-            if c != want_chat {
-                return;
-            }
+        if let Some(want_chat) = chat_id
+            && c != want_chat
+        {
+            return;
         }
         let e = items.entry((c.clone(), m.clone())).or_insert_with(|| MentionDraft {
             chat_id: c,
@@ -450,16 +450,16 @@ fn collect_mentions_and_feed(
         for m in chain.message_map.into_values() {
             let props_cow = as_obj(m.properties.as_ref()).unwrap_or_default();
             let a = as_obj(props_cow.get("activity")).unwrap_or_default();
-            if let (Some(me_s), Some(target)) = (me, non_empty_str(a.get("targetUserId"))) {
-                if !same_person(Some(&target), Some(me_s)) {
-                    continue;
-                }
+            if let (Some(me_s), Some(target)) = (me, non_empty_str(a.get("targetUserId")))
+                && !same_person(Some(&target), Some(me_s))
+            {
+                continue;
             }
             let cid = non_empty_str(a.get("sourceThreadId"));
-            if let Some(want_chat) = chat_id {
-                if cid.as_deref() != Some(want_chat) {
-                    continue;
-                }
+            if let Some(want_chat) = chat_id
+                && cid.as_deref() != Some(want_chat)
+            {
+                continue;
             }
             let t = a
                 .get("activityTimestamp")
@@ -542,7 +542,7 @@ fn collect_mentions_and_feed(
             .as_ref()
             .and_then(clean_id)
             .or_else(|| f.message_id.as_ref().and_then(clean_id));
-        if let (Some(b), Some(ref c), Some(ref m)) = (is_read, &cid, &mid) {
+        if let (Some(b), Some(c), Some(m)) = (is_read, &cid, &mid) {
             scan.read_map.insert((c.clone(), m.clone()), b);
         }
         if t.is_some() && !in_window(t, lo, hi) {
@@ -883,10 +883,10 @@ fn inbox_message_summary(
                 mine_at.insert(cid.clone(), arr);
             } else if let Some(ref mut mstmt) = mine_stmt {
                 let mut mrows = mstmt.query(params_from_iter(me_params.iter()))?;
-                if let Some(mrow) = mrows.next()? {
-                    if let Some(mts) = mrow.get::<_, Option<i64>>(0)? {
-                        mine_at.insert(cid.clone(), mts);
-                    }
+                if let Some(mrow) = mrows.next()?
+                    && let Some(mts) = mrow.get::<_, Option<i64>>(0)?
+                {
+                    mine_at.insert(cid.clone(), mts);
                 }
             }
 
@@ -894,10 +894,10 @@ fn inbox_message_summary(
                 other_at.insert(cid.clone(), arr);
             } else {
                 let mut orows = other_stmt.query(params_from_iter(me_params.iter()))?;
-                if let Some(orow) = orows.next()? {
-                    if let Some(ots) = orow.get::<_, Option<i64>>(0)? {
-                        other_at.insert(cid.clone(), ots);
-                    }
+                if let Some(orow) = orows.next()?
+                    && let Some(ots) = orow.get::<_, Option<i64>>(0)?
+                {
+                    other_at.insert(cid.clone(), ots);
                 }
             }
 
@@ -1098,10 +1098,10 @@ pub fn inbox(conn: &Connection, since: Option<&str>, limit: usize) -> Result<Val
         let st = states.get(cid).cloned().unwrap_or_default();
         let lm = last.get(cid);
         let activity = (*lma).max(lm.map(|x| x.arrived_at).unwrap_or(0));
-        if let Some(l) = lo {
-            if activity < l {
-                continue;
-            }
+        if let Some(l) = lo
+            && activity < l
+        {
+            continue;
         }
         let m_at = mine_at.get(cid).copied().unwrap_or(0);
         let upto = st.horizon.max(m_at);
@@ -1157,10 +1157,10 @@ pub fn inbox(conn: &Connection, since: Option<&str>, limit: usize) -> Result<Val
             let Some((cname, ckind, _)) = chats.get(cid) else {
                 continue;
             };
-            if let Some(l) = lo {
-                if lm.arrived_at < l {
-                    continue;
-                }
+            if let Some(l) = lo
+                && lm.arrived_at < l
+            {
+                continue;
             }
             if lm.sender_mri.as_deref().unwrap_or("").is_empty() || same_person(lm.sender_mri.as_deref(), Some(me_s)) {
                 continue;
@@ -1314,10 +1314,10 @@ pub fn calls(
                 }
             })
             .map(|m| m.max(0));
-        if dur_ms.is_none() {
-            if let (Some(e), Some(c)) = (end, d.get("connectTime").and_then(to_ms)) {
-                dur_ms = Some((e - c).max(0));
-            }
+        if dur_ms.is_none()
+            && let (Some(e), Some(c)) = (end, d.get("connectTime").and_then(to_ms))
+        {
+            dur_ms = Some((e - c).max(0));
         }
         let chat_id = non_empty_str(d.get("groupChatThreadId"));
         out.push(json!({
@@ -1356,15 +1356,15 @@ pub fn meetings(
         let Some(d) = as_obj(Some(&data)) else { continue };
         let start = d.get("startTime").and_then(to_ms);
         let end = d.get("endTime").and_then(to_ms);
-        if let Some(l) = lo {
-            if end.or(start).unwrap_or(0) < l {
-                continue;
-            }
+        if let Some(l) = lo
+            && end.or(start).unwrap_or(0) < l
+        {
+            continue;
         }
-        if let Some(h) = hi {
-            if start.map(|s| s >= h).unwrap_or(true) {
-                continue;
-            }
+        if let Some(h) = hi
+            && start.map(|s| s >= h).unwrap_or(true)
+        {
+            continue;
         }
         let mut attendees = Vec::new();
         for av in as_arr(d.get("attendees")).iter() {
@@ -1458,10 +1458,10 @@ pub fn saved(conn: &Connection, include_unsaved: bool, limit: usize) -> Result<V
                 .and_then(ms)
                 .or_else(|| a.get("activityTimestamp").and_then(to_ms))
                 .or_else(|| chain.get("originalArrivalTime").and_then(ms));
-            if let Some(cur) = found.get(&(cid.clone(), mid.clone())) {
-                if cur.at.unwrap_or(0) > at.unwrap_or(0) {
-                    continue;
-                }
+            if let Some(cur) = found.get(&(cid.clone(), mid.clone()))
+                && cur.at.unwrap_or(0) > at.unwrap_or(0)
+            {
+                continue;
             }
             let rendered = render_raw_msg(&m, &look);
             let txt = if !rendered.is_empty() {
@@ -1531,21 +1531,20 @@ pub fn pinned(conn: &Connection, chat: Option<&str>, limit: usize) -> Result<Val
         } else {
             for v in d.values() {
                 for item in as_arr(Some(v)).iter() {
-                    if let Some(x) = as_obj(Some(item)) {
-                        if non_empty_str(x.get("conversationId")).is_some()
-                            && x.get("id").map(|v| !v.is_null()).unwrap_or(false)
-                        {
-                            records.push(x.into_owned());
-                        }
+                    if let Some(x) = as_obj(Some(item))
+                        && non_empty_str(x.get("conversationId")).is_some()
+                        && x.get("id").map(|v| !v.is_null()).unwrap_or(false)
+                    {
+                        records.push(x.into_owned());
                     }
                 }
             }
         }
         for m in records {
-            if let (Some(cid), Some(mid)) = (non_empty_str(m.get("conversationId")), m.get("id").and_then(clean_id)) {
-                if chat_id.as_deref().map(|c| c == cid).unwrap_or(true) {
-                    found.insert((cid, mid), (src.clone(), m));
-                }
+            if let (Some(cid), Some(mid)) = (non_empty_str(m.get("conversationId")), m.get("id").and_then(clean_id))
+                && chat_id.as_deref().map(|c| c == cid).unwrap_or(true)
+            {
+                found.insert((cid, mid), (src.clone(), m));
             }
         }
     }
@@ -1630,10 +1629,10 @@ pub fn drafts(conn: &Connection, chat: Option<&str>, scheduled_only: bool, limit
                     .filter(|s| s.starts_with("19:") || *s == "48:notes")
                     .map(String::from)
             });
-            if let Some(ref want) = chat_id {
-                if cid.as_deref() != Some(want.as_str()) {
-                    continue;
-                }
+            if let Some(ref want) = chat_id
+                && cid.as_deref() != Some(want.as_str())
+            {
+                continue;
             }
             let draft_type = non_empty_str(m.get("draftType")).unwrap_or_else(|| "RegularDraft".to_string());
             let details = as_obj(m.get("draftDetails")).unwrap_or_default();

@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -379,7 +379,9 @@ fn periodic_sync_runs_with_notify_and_shutdown_stops_it() {
 fn missing_archive_is_a_json_error_not_a_crash() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let h = daemon::start(0, None, false).unwrap();
     assert_eq!(raw_request(h.addr(), "GET", "/health", &[]).status, 200);
     let r = raw_request(h.addr(), "GET", "/v1/chats", &[]);
@@ -402,10 +404,12 @@ fn a_panicking_handler_answers_500_and_the_daemon_keeps_serving() {
     let r = f.req("POST", "/v1/sync", &[], &[]);
     assert_eq!(r.status, 500);
     assert_eq!(r.body["error"]["code"], "internal");
-    assert!(r.body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("boom in sync runner"));
+    assert!(
+        r.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("boom in sync runner")
+    );
     assert_eq!(f.get("/health", &[])["ok"], true);
     assert_eq!(f.req("POST", "/v1/sync", &[], &[]).status, 200);
 }
@@ -503,9 +507,13 @@ fn only_named_tokens_are_accepted() {
 
     assert_eq!(call_status("legacy-plaintext-secret").status, 401);
 
-    std::env::set_var("TEAMS_CLI_API_TOKEN", "env-secret-token");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_API_TOKEN", "env-secret-token");
+    }
     let env_res = call_status("env-secret-token");
-    std::env::remove_var("TEAMS_CLI_API_TOKEN");
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_API_TOKEN");
+    }
     assert_eq!(env_res.status, 401);
 
     let (out, _) = teams_token(&home, &["create", "script", "--json"]);
@@ -537,7 +545,9 @@ fn only_named_tokens_are_accepted() {
 fn missing_archive_answers_409_empty_archive() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let h = daemon::start(0, None, false).unwrap();
     assert!(!td.path().join("api.token").exists());
     for path in ["/v1/status", "/v1/chats"] {
@@ -643,8 +653,7 @@ fn named_tokens_create_expiry_revoke_and_prune_live() {
         0
     );
     assert_eq!(
-        serde_json::from_str::<Value>(&teams_token(&home, &["list", "--include-expired", "--json"]).0).unwrap()
-            ["count"],
+        serde_json::from_str::<Value>(&teams_token(&home, &["list", "--include-expired", "--json"]).0).unwrap()["count"],
         1
     );
     let pruned: Value = serde_json::from_str(&teams_token(&home, &["prune", "--json"]).0).unwrap();
@@ -714,7 +723,9 @@ fn concurrent_post_sync_returns_409_busy_immediately() {
 fn daemon_returns_503_migrating_instead_of_upgrading_in_worker() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let db_path = td.path().join("archive.sqlite3");
     {
         let c = rusqlite::Connection::open(&db_path).unwrap();

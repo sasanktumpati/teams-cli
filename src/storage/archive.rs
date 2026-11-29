@@ -1,18 +1,18 @@
 use crate::identity;
+use crate::ingest::SourceError;
 use crate::ingest::extract::{
-    self, render_text, volatile_fields, Conversation, ExtractError, ExtractSeed, ExtractSink, Message, Person,
-    RawRecord, Snapshot, RENDER_VERSION,
+    self, Conversation, ExtractError, ExtractSeed, ExtractSink, Message, Person, RENDER_VERSION, RawRecord, Snapshot,
+    render_text, volatile_fields,
 };
 use crate::ingest::indexeddb::TeamsCache;
-use crate::ingest::SourceError;
 use crate::json_codec;
 use crate::storage::{db, migrations};
 use crate::timeutil;
+use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use regex::Regex;
-use rusqlite::{params, params_from_iter, types::Value as SqlVal, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlVal};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,7 +21,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
-pub use crate::storage::migrations::{check_schema_version, create_schema_at, SCHEMA_VERSION};
+pub use crate::storage::migrations::{SCHEMA_VERSION, check_schema_version, create_schema_at};
 
 static IDBKEY_REPR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^<IdbKey (.*)>$").unwrap());
 static INTEGRAL_FLOAT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?\d+\.0$").unwrap());
@@ -255,15 +255,15 @@ fn clean_key_part_str(s: &str) -> String {
 }
 
 pub fn normalize_record_key(raw_key: &str) -> String {
-    if raw_key.starts_with('[') || raw_key.starts_with('"') || INTEGRAL_FLOAT_RE.is_match(raw_key) {
-        if let Ok(v) = serde_json::from_str::<Value>(raw_key) {
-            match v {
-                Value::Array(arr) => {
-                    return arr.iter().map(clean_key_part_val).collect::<Vec<_>>().join("/");
-                }
-                Value::String(_) | Value::Number(_) => return clean_key_part_val(&v),
-                _ => {}
+    if (raw_key.starts_with('[') || raw_key.starts_with('"') || INTEGRAL_FLOAT_RE.is_match(raw_key))
+        && let Ok(v) = serde_json::from_str::<Value>(raw_key)
+    {
+        match v {
+            Value::Array(arr) => {
+                return arr.iter().map(clean_key_part_val).collect::<Vec<_>>().join("/");
             }
+            Value::String(_) | Value::Number(_) => return clean_key_part_val(&v),
+            _ => {}
         }
     }
     clean_key_part_str(raw_key)
@@ -483,11 +483,11 @@ fn apply_message_slice(
 
         if let [m] = group[..] {
             let prep = PreparedMsg::of(m);
-            if let Some(c) = cached {
-                if message_unchanged(m, &prep, c) {
-                    touch_pks.push(c.pk);
-                    continue;
-                }
+            if let Some(c) = cached
+                && message_unchanged(m, &prep, c)
+            {
+                touch_pks.push(c.pk);
+                continue;
             }
             upsert_message(conn, m, prep, now, st, touch_pks, has_mention_table)?;
         } else {
@@ -657,10 +657,10 @@ pub fn load_extract_seed(conn: &Connection, me_mri: Option<String>) -> Result<Ex
             ))
         })? {
             let (id, kind, name) = row?;
-            if kind == "team" {
-                if let Some(n) = name.filter(|s| !s.is_empty()) {
-                    team_names.insert(id.clone(), n);
-                }
+            if kind == "team"
+                && let Some(n) = name.filter(|s| !s.is_empty())
+            {
+                team_names.insert(id.clone(), n);
             }
             seen_convs.insert(id);
         }
@@ -1077,10 +1077,10 @@ fn upsert_message(
                 let merged_props = if !has_content {
                     let mp = merge_json_object(old_props.as_deref(), &m.properties, true);
                     props_json = json_codec::to_compact(&mp);
-                    if m.reactions.is_empty() {
-                        if let Some(ref r) = old_reacts {
-                            reactions_json = r.clone();
-                        }
+                    if m.reactions.is_empty()
+                        && let Some(ref r) = old_reacts
+                    {
+                        reactions_json = r.clone();
                     }
                     mp
                 } else {
@@ -1181,20 +1181,19 @@ pub fn me_mri(conn: &Connection) -> Option<String> {
             "SELECT data FROM record_versions WHERE id IN (\
                 SELECT MAX(id) FROM record_versions \
                 WHERE source = 'streams-replychain-manager/mentions' GROUP BY record_key)",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| Ok(decode_record_ref(r.get_ref(0)?).ok())) {
-                for v in rows.flatten().flatten() {
-                    if let Some(mm) = v.get("messageMap").and_then(|x| x.as_object()) {
-                        for m in mm.values() {
-                            if let Some(t) = m
-                                .get("properties")
-                                .and_then(|p| p.get("activity"))
-                                .and_then(|a| a.get("targetUserId"))
-                                .and_then(|x| x.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                *counts.entry(t.to_string()).or_insert(0) += 1;
-                            }
+        ) && let Ok(rows) = stmt.query_map([], |r| Ok(decode_record_ref(r.get_ref(0)?).ok()))
+        {
+            for v in rows.flatten().flatten() {
+                if let Some(mm) = v.get("messageMap").and_then(|x| x.as_object()) {
+                    for m in mm.values() {
+                        if let Some(t) = m
+                            .get("properties")
+                            .and_then(|p| p.get("activity"))
+                            .and_then(|a| a.get("targetUserId"))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            *counts.entry(t.to_string()).or_insert(0) += 1;
                         }
                     }
                 }
@@ -1205,26 +1204,27 @@ pub fn me_mri(conn: &Connection) -> Option<String> {
         }
     }
     let mut ids: HashMap<String, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id FROM conversations WHERE id LIKE '19:%'") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for cid in rows.flatten() {
-                if let Some(cap) = identity::ONE_ON_ONE_RE.captures(&cid) {
-                    let a = cap[1].to_string();
-                    let b = cap[2].to_string();
-                    *ids.entry(a.clone()).or_insert(0) += 1;
-                    if b != a {
-                        *ids.entry(b).or_insert(0) += 1;
-                    }
+    if let Ok(mut stmt) = conn.prepare("SELECT id FROM conversations WHERE id LIKE '19:%'")
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for cid in rows.flatten() {
+            if let Some(cap) = identity::ONE_ON_ONE_RE.captures(&cid) {
+                let a = cap[1].to_string();
+                let b = cap[2].to_string();
+                *ids.entry(a.clone()).or_insert(0) += 1;
+                if b != a {
+                    *ids.entry(b).or_insert(0) += 1;
                 }
             }
         }
     }
     let mut pairs: Vec<(String, usize)> = ids.into_iter().collect();
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if let Some((top_id, top_n)) = pairs.first() {
-        if *top_n >= 2 && (pairs.len() == 1 || *top_n > pairs[1].1) {
-            return Some(format!("8:orgid:{top_id}"));
-        }
+    if let Some((top_id, top_n)) = pairs.first()
+        && *top_n >= 2
+        && (pairs.len() == 1 || *top_n > pairs[1].1)
+    {
+        return Some(format!("8:orgid:{top_id}"));
     }
     None
 }

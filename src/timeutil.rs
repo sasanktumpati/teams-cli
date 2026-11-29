@@ -137,10 +137,11 @@ pub fn parse_when_at(value: Option<&str>, end: bool, now: &ZonedDateTime) -> Res
         let ms = first_valid_local_ms(now.time_zone(), day).ok_or_else(|| bad_time_msg(raw))?;
         return Ok(Some(ms));
     }
-    if v.len() >= 12 && v.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(ms_val) = v.parse::<i64>() {
-            return Ok(Some(ms_val));
-        }
+    if v.len() >= 12
+        && v.chars().all(|c| c.is_ascii_digit())
+        && let Ok(ms_val) = v.parse::<i64>()
+    {
+        return Ok(Some(ms_val));
     }
 
     let normalized = if trimmed.ends_with('z') || trimmed.ends_with('Z') {
@@ -151,12 +152,12 @@ pub fn parse_when_at(value: Option<&str>, end: bool, now: &ZonedDateTime) -> Res
     if let Some(ms) = parse_iso_with_offset(&normalized) {
         return Ok(Some(ms));
     }
-    if DATE_ONLY_RE.is_match(trimmed) {
-        if let Ok(d) = trimmed.parse::<Date>() {
-            let day = if end { d.tomorrow().ok() } else { Some(d) };
-            if let Some(ms) = day.and_then(|day| first_valid_local_ms(now.time_zone(), day)) {
-                return Ok(Some(ms));
-            }
+    if DATE_ONLY_RE.is_match(trimmed)
+        && let Ok(d) = trimmed.parse::<Date>()
+    {
+        let day = if end { d.tomorrow().ok() } else { Some(d) };
+        if let Some(ms) = day.and_then(|day| first_valid_local_ms(now.time_zone(), day)) {
+            return Ok(Some(ms));
         }
     }
     for fmt in [
@@ -165,10 +166,10 @@ pub fn parse_when_at(value: Option<&str>, end: bool, now: &ZonedDateTime) -> Res
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M",
     ] {
-        if let Ok(ndt) = strtime::parse(fmt, trimmed).and_then(|tm| tm.to_datetime()) {
-            if let Ok(z) = now.time_zone().to_ambiguous_zoned_datetime(ndt).compatible() {
-                return Ok(Some(z.timestamp().as_millisecond()));
-            }
+        if let Ok(ndt) = strtime::parse(fmt, trimmed).and_then(|tm| tm.to_datetime())
+            && let Ok(z) = now.time_zone().to_ambiguous_zoned_datetime(ndt).compatible()
+        {
+            return Ok(Some(z.timestamp().as_millisecond()));
         }
     }
     Err(bad_time_msg(raw))
@@ -233,15 +234,15 @@ pub fn parse_iso_ms(value: &str) -> Option<i64> {
         "%Y-%m-%d",
     ] {
         if fmt == "%Y-%m-%d" {
-            if let Ok(d) = s.parse::<Date>() {
-                if let Ok(z) = d.at(0, 0, 0, 0).to_zoned_datetime(TimeZone::UTC) {
-                    return Some(z.timestamp().as_millisecond());
-                }
-            }
-        } else if let Ok(ndt) = strtime::parse(fmt, &s).and_then(|tm| tm.to_datetime()) {
-            if let Ok(z) = ndt.to_zoned_datetime(TimeZone::UTC) {
+            if let Ok(d) = s.parse::<Date>()
+                && let Ok(z) = d.at(0, 0, 0, 0).to_zoned_datetime(TimeZone::UTC)
+            {
                 return Some(z.timestamp().as_millisecond());
             }
+        } else if let Ok(ndt) = strtime::parse(fmt, &s).and_then(|tm| tm.to_datetime())
+            && let Ok(z) = ndt.to_zoned_datetime(TimeZone::UTC)
+        {
+            return Some(z.timestamp().as_millisecond());
         }
     }
     None

@@ -12,7 +12,7 @@ Requires macOS with Microsoft Teams (v2).
 curl -fsSL https://raw.githubusercontent.com/sasanktumpati/teams-cli/master/install.sh | sh
 ```
 
-Or build from source with Rust 1.89+:
+Or build from source with Rust 1.95+:
 
 ```sh
 cargo install --path . --force

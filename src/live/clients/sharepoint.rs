@@ -2,7 +2,7 @@ use crate::live::error::LiveError;
 use crate::live::refs::UploadedFile;
 use crate::live::session::SharePointSession;
 use crate::live::transport::{Transport, WRITE_TIMEOUT};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Cursor, Read};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ const DIGEST_REFRESH_SECS: u64 = 15 * 60;
 
 fn random_uuid_v4() -> Result<String, LiveError> {
     let mut b = [0u8; 16];
-    getrandom::getrandom(&mut b).map_err(|e| LiveError::internal(format!("Could not generate upload id: {e}")))?;
+    getrandom::fill(&mut b).map_err(|e| LiveError::internal(format!("Could not generate upload id: {e}")))?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     Ok(format!(
@@ -342,11 +342,11 @@ pub fn upload_file_reader<R: Read>(
 
         let mut limited = reader.take(total_bytes);
         while offset < total_bytes {
-            if digest_at.elapsed() >= Duration::from_secs(DIGEST_REFRESH_SECS) {
-                if let Ok(fresh) = fetch_digest(transport, &site_url, cookie_header) {
-                    digest = fresh;
-                    digest_at = Instant::now();
-                }
+            if digest_at.elapsed() >= Duration::from_secs(DIGEST_REFRESH_SECS)
+                && let Ok(fresh) = fetch_digest(transport, &site_url, cookie_header)
+            {
+                digest = fresh;
+                digest_at = Instant::now();
             }
             let remaining = total_bytes - offset;
             let cap = if !started {

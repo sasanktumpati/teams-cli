@@ -18,10 +18,11 @@ pub fn home_dir() -> PathBuf {
 
 pub fn private_dir(p: PathBuf) -> io::Result<PathBuf> {
     fs::create_dir_all(&p)?;
-    if let Ok(md) = fs::symlink_metadata(&p) {
-        if !md.file_type().is_symlink() && (md.permissions().mode() & 0o777 != 0o700) {
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
-        }
+    if let Ok(md) = fs::symlink_metadata(&p)
+        && !md.file_type().is_symlink()
+        && (md.permissions().mode() & 0o777 != 0o700)
+    {
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
     }
     Ok(p)
 }
@@ -31,24 +32,25 @@ fn ensure_private_dir_once(p: PathBuf) -> PathBuf {
     use std::sync::Mutex;
 
     static ENSURED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
-    if let Ok(guard) = ENSURED.lock() {
-        if guard.as_ref().is_some_and(|set| set.contains(&p)) && p.is_dir() {
-            return p;
-        }
+    if let Ok(guard) = ENSURED.lock()
+        && guard.as_ref().is_some_and(|set| set.contains(&p))
+        && p.is_dir()
+    {
+        return p;
     }
-    if private_dir(p.clone()).is_ok() {
-        if let Ok(mut guard) = ENSURED.lock() {
-            guard.get_or_insert_with(HashSet::new).insert(p.clone());
-        }
+    if private_dir(p.clone()).is_ok()
+        && let Ok(mut guard) = ENSURED.lock()
+    {
+        guard.get_or_insert_with(HashSet::new).insert(p.clone());
     }
     p
 }
 
 pub fn source_dir() -> PathBuf {
-    if let Some(v) = env::var_os("TEAMS_CLI_SOURCE") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
+    if let Some(v) = env::var_os("TEAMS_CLI_SOURCE")
+        && !v.is_empty()
+    {
+        return PathBuf::from(v);
     }
     home_dir()
         .join("Library/Containers/com.microsoft.teams2/Data/Library/Application Support")
@@ -133,7 +135,7 @@ pub fn fsync_dir(path: &Path) {
 
 fn random_suffix() -> io::Result<[u8; 6]> {
     let mut rnd = [0u8; 6];
-    getrandom::getrandom(&mut rnd).map_err(|e| io::Error::other(format!("OS random number generator failed: {e}")))?;
+    getrandom::fill(&mut rnd).map_err(|e| io::Error::other(format!("OS random number generator failed: {e}")))?;
     Ok(rnd)
 }
 
@@ -202,18 +204,18 @@ pub fn disk_free_bytes(path: &Path) -> u64 {
     const TTL: Duration = Duration::from_secs(10);
 
     let target = path.ancestors().find(|p| p.exists()).unwrap_or_else(|| Path::new("/"));
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((ref cached_target, at, bytes)) = *guard {
-            if cached_target == target && at.elapsed() < TTL {
-                return bytes;
-            }
-        }
+    if let Ok(guard) = CACHE.lock()
+        && let Some((ref cached_target, at, bytes)) = *guard
+        && cached_target == target
+        && at.elapsed() < TTL
+    {
+        return bytes;
     }
     let bytes = disk_free_bytes_uncached(target);
-    if bytes > 0 {
-        if let Ok(mut guard) = CACHE.lock() {
-            *guard = Some((target.to_path_buf(), Instant::now(), bytes));
-        }
+    if bytes > 0
+        && let Ok(mut guard) = CACHE.lock()
+    {
+        *guard = Some((target.to_path_buf(), Instant::now(), bytes));
     }
     bytes
 }
@@ -237,16 +239,13 @@ pub fn parse_df_pk_available_bytes(line: &str) -> u64 {
     if let Some(cap_idx) = cols
         .iter()
         .position(|c| c.len() >= 2 && c.ends_with('%') && c[..c.len() - 1].bytes().all(|b| b.is_ascii_digit()))
+        && cap_idx >= 3
+        && cols[cap_idx - 3].bytes().all(|b| b.is_ascii_digit())
+        && cols[cap_idx - 2].bytes().all(|b| b.is_ascii_digit())
+        && cols[cap_idx - 1].bytes().all(|b| b.is_ascii_digit())
+        && let Ok(kib) = cols[cap_idx - 1].parse::<u64>()
     {
-        if cap_idx >= 3
-            && cols[cap_idx - 3].bytes().all(|b| b.is_ascii_digit())
-            && cols[cap_idx - 2].bytes().all(|b| b.is_ascii_digit())
-            && cols[cap_idx - 1].bytes().all(|b| b.is_ascii_digit())
-        {
-            if let Ok(kib) = cols[cap_idx - 1].parse::<u64>() {
-                return kib.saturating_mul(1024);
-            }
-        }
+        return kib.saturating_mul(1024);
     }
     cols.get(3)
         .and_then(|s| s.parse::<u64>().ok())

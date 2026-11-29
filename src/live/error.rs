@@ -1,6 +1,6 @@
 use crate::query::api::ApiError;
 use crate::query::resolve::ResolveError;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fmt;
 

@@ -3,7 +3,7 @@ use crate::live::transport;
 use crate::paths;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -172,23 +172,19 @@ fn fetch_bytes_with_timeouts(
         }
         let mut req = agent
             .get(&current)
-            .set("User-Agent", &format!("teams-cli/{}", crate::VERSION));
+            .header("User-Agent", &format!("teams-cli/{}", crate::VERSION));
         if let Some(a) = accept {
-            req = req.set("Accept", a);
+            req = req.header("Accept", a);
         }
-        let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(format!("HTTP {code} fetching {current}"));
-            }
-            Err(ureq::Error::Transport(e)) => {
-                return Err(format!("Network error fetching {current}: {e}"));
-            }
-        };
-        let status = resp.status();
+        let resp = req
+            .call()
+            .map_err(|e| format!("Network error fetching {current}: {e}"))?;
+        let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp
-                .header("location")
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| format!("Redirect HTTP {status} without Location header from {current}"))?;
             let base = Url::parse(&current).map_err(|e| format!("Invalid URL {current}: {e}"))?;
             current = base
@@ -197,8 +193,11 @@ fn fetch_bytes_with_timeouts(
                 .to_string();
             continue;
         }
+        if status >= 400 {
+            return Err(format!("HTTP {status} fetching {current}"));
+        }
         let mut out = Vec::new();
-        let mut limited = resp.into_reader().take(max_bytes.saturating_add(1));
+        let mut limited = resp.into_body().into_reader().take(max_bytes.saturating_add(1));
         limited
             .read_to_end(&mut out)
             .map_err(|e| format!("Failed reading response from {current}: {e}"))?;
@@ -340,7 +339,7 @@ pub fn install_binary_atomically(dest: &Path, bytes: &[u8]) -> Result<(), String
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("Destination '{}' has no parent directory.", dest.display()))?;
     let mut rand_bytes = [0u8; 6];
-    getrandom::getrandom(&mut rand_bytes).map_err(|e| format!("Random suffix failed: {e}"))?;
+    getrandom::fill(&mut rand_bytes).map_err(|e| format!("Random suffix failed: {e}"))?;
     let tmp = parent.join(format!(
         ".teams-update-{}-{}.tmp",
         std::process::id(),
@@ -594,11 +593,9 @@ pub fn maybe_print_update_notice(show_box: bool) {
     }
     let cache_path = paths::update_check_path();
     let now = now_unix_secs();
-    if show_box {
-        if let Some(latest) = take_due_notice(&cache_path, crate::VERSION, now) {
-            let color = env::var_os("NO_COLOR").is_none();
-            eprintln!("\n{}", format_update_notice(crate::VERSION, &latest, color));
-        }
+    if show_box && let Some(latest) = take_due_notice(&cache_path, crate::VERSION, now) {
+        let color = env::var_os("NO_COLOR").is_none();
+        eprintln!("\n{}", format_update_notice(crate::VERSION, &latest, color));
     }
     let _ = spawn_background_check_if_due();
 }

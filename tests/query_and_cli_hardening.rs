@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -76,7 +76,9 @@ fn ids(v: &Value, key: &str) -> Vec<String> {
 fn open_archive_readonly_does_not_create_a_missing_archive() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let err = api::open_archive_readonly().expect_err("must fail without an archive");
     assert!(err.to_string().contains("No archive yet"), "{err}");
     assert!(err.to_string().contains("teams sync"), "{err}");
@@ -86,7 +88,9 @@ fn open_archive_readonly_does_not_create_a_missing_archive() {
 #[test]
 fn open_archive_readonly_opens_an_existing_archive() {
     let (_g, td, _conn) = fixture();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let c = api::open_archive_readonly().unwrap();
     let n: i64 = c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
     assert!(n > 0);
@@ -118,7 +122,9 @@ fn cli_read_commands_without_an_archive_error_cleanly_and_create_nothing() {
 fn daemon_without_an_archive_answers_json_errors_and_creates_nothing() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let h = teams_cli::daemon::start(0, None, false).unwrap();
     for path in ["/v1/status", "/v1/chats", "/v1/inbox"] {
         let (status, body) = http_get(h.addr(), path);
@@ -708,7 +714,9 @@ fn format_threaded_breaks_equal_time_ties_by_id() {
 fn reindex_waits_for_the_sync_lock() {
     let _g = env_lock();
     let (_td, h) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &h);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &h);
+    }
     let lock = teams_cli::ingest::sync::acquire_sync_lock(1.0).unwrap();
     let mut child = teams_cmd(&h, &["archive", "reindex"])
         .stdout(std::process::Stdio::piped())

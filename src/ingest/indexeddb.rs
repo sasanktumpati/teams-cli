@@ -1,6 +1,6 @@
-use crate::ingest::leveldb::{self, read_varint, KeyState};
-use crate::ingest::v8::Deserializer;
 use crate::ingest::SourceError;
+use crate::ingest::leveldb::{self, KeyState, read_varint};
+use crate::ingest::v8::Deserializer;
 use crate::paths;
 use regex::Regex;
 use serde_json::{Number, Value};
@@ -290,10 +290,10 @@ fn resolve_keyed_db_in(
         a_pref.cmp(&b_pref).then_with(|| a.cmp(b))
     });
     for name in names {
-        if let Some(&db_id) = db_ids.get(name) {
-            if let Some(&store_id) = store_ids.get(&db_id).and_then(|m| m.get(store)) {
-                return Some((db_id, store_id));
-            }
+        if let Some(&db_id) = db_ids.get(name)
+            && let Some(&store_id) = store_ids.get(&db_id).and_then(|m| m.get(store))
+        {
+            return Some((db_id, store_id));
         }
     }
     None
@@ -307,12 +307,11 @@ fn wanted_store_pairs(
 ) -> HashSet<(u64, u64)> {
     let mut keep = HashSet::new();
     for &(manager, store) in direct {
-        if let Some(db_name) = find_database_in(db_ids, manager) {
-            if let Some(&db_id) = db_ids.get(&db_name) {
-                if let Some(&store_id) = store_ids.get(&db_id).and_then(|m| m.get(store)) {
-                    keep.insert((db_id, store_id));
-                }
-            }
+        if let Some(db_name) = find_database_in(db_ids, manager)
+            && let Some(&db_id) = db_ids.get(&db_name)
+            && let Some(&store_id) = store_ids.get(&db_id).and_then(|m| m.get(store))
+        {
+            keep.insert((db_id, store_id));
         }
     }
     for &(manager, store) in keyed {
@@ -379,10 +378,11 @@ impl TeamsCache {
             if store_id == 0 && index_id == 0 {
                 if !suffix.is_empty() && suffix[0] == 50 {
                     let mut p = 1usize;
-                    if let Some(os_id) = read_varint(suffix, &mut p) {
-                        if p < suffix.len() && suffix[p] == 0 {
-                            keep_newest(&mut os_name_best, (db_id, os_id), seq, state, val.to_vec());
-                        }
+                    if let Some(os_id) = read_varint(suffix, &mut p)
+                        && p < suffix.len()
+                        && suffix[p] == 0
+                    {
+                        keep_newest(&mut os_name_best, (db_id, os_id), seq, state, val.to_vec());
                     }
                 }
             } else if db_id > 0 && store_id > 0 && index_id == 1 {
@@ -646,7 +646,7 @@ impl TeamsCache {
         let db_ids = self
             .db_ids
             .iter()
-            .filter(|(_, &id)| wanted_dbs.contains(&id))
+            .filter(|&(_, &id)| wanted_dbs.contains(&id))
             .map(|(k, &v)| (k.clone(), v))
             .collect();
         let mut store_ids: BTreeMap<u64, BTreeMap<String, u64>> = BTreeMap::new();
@@ -656,7 +656,7 @@ impl TeamsCache {
             }
             let kept: BTreeMap<String, u64> = stores
                 .iter()
-                .filter(|(_, &sid)| wanted.contains(&(db_id, sid)))
+                .filter(|&(_, &sid)| wanted.contains(&(db_id, sid)))
                 .map(|(k, &v)| (k.clone(), v))
                 .collect();
             if !kept.is_empty() {

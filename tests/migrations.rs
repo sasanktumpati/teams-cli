@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -104,7 +104,9 @@ fn fresh_home() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir, PathB
     let g = env_lock();
     let td = tempfile::tempdir().unwrap();
     let home = td.path().to_path_buf();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+    }
     (g, td, home)
 }
 
@@ -171,11 +173,13 @@ fn every_old_version_upgrades_to_the_fresh_schema_shape() {
 
         let pre = pre_upgrade_backups(&home);
         assert_eq!(pre.len(), 1, "from v{version}: {pre:?}");
-        assert!(pre[0]
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(&expected_prefix));
+        assert!(
+            pre[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&expected_prefix)
+        );
         assert_eq!(std::fs::metadata(&pre[0]).unwrap().permissions().mode() & 0o777, 0o600);
         let old = unxz_to(&pre[0], &home.join("pre.sqlite3"));
         assert_eq!(user_version(&old), version);

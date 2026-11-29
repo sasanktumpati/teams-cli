@@ -1,9 +1,9 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use teams_cli::ingest::extract::{self, derive_name};
 use teams_cli::ingest::indexeddb::{IdbKey, TeamsCache};
@@ -812,7 +812,9 @@ fn links_and_mentions_are_scoped_to_their_blockquote_frame() {
 fn incremental_sync_applies_delta_skips_noise_and_falls_back_on_meta() {
     const GROUP: &str = "19:delta-room@thread.v2";
     let home = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", home.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", home.path());
+    }
 
     let src = source();
     let rdb = db_name("replychain-manager");

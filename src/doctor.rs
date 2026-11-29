@@ -3,7 +3,7 @@ use crate::launchd;
 use crate::paths;
 use crate::query::api;
 use crate::storage::{archive, backups, migrations};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -353,14 +353,14 @@ pub fn run_diagnostics() -> Value {
     };
     checks.push(api_check);
 
-    if let Some(ref conn) = opened_conn {
-        if api::require_data(conn).is_err() {
-            checks.push(CheckResult::fail(
-                "archive_data",
-                "archive has no completed sync runs",
-                "Run `teams sync` to populate it.",
-            ));
-        }
+    if let Some(ref conn) = opened_conn
+        && api::require_data(conn).is_err()
+    {
+        checks.push(CheckResult::fail(
+            "archive_data",
+            "archive has no completed sync runs",
+            "Run `teams sync` to populate it.",
+        ));
     }
 
     let cookie_db = crate::live::cookies::cookies_path();

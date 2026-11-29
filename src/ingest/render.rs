@@ -68,14 +68,14 @@ pub fn html_unescape(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi) = s[i + 1..].find(';').filter(|&d| d > 0 && d <= 12) {
-                let ent = &s[i + 1..i + 1 + semi];
-                if let Some(decoded) = decode_entity(ent) {
-                    out.push_str(&decoded);
-                    i += semi + 2;
-                    continue;
-                }
+        if bytes[i] == b'&'
+            && let Some(semi) = s[i + 1..].find(';').filter(|&d| d > 0 && d <= 12)
+        {
+            let ent = &s[i + 1..i + 1 + semi];
+            if let Some(decoded) = decode_entity(ent) {
+                out.push_str(&decoded);
+                i += semi + 2;
+                continue;
             }
         }
         let ch = s[i..].chars().next().unwrap();
@@ -637,10 +637,10 @@ pub fn render_event(message_type: &str, content: &str, name_of: &dyn Fn(&str) ->
             Some(label.to_string())
         }
         "RichText/Media_CallRecording" | "RichText/Media_CallLogRecording" => {
-            if let Some(cap) = REC_STATUS_RE.captures(content) {
-                if &cap[1] != "Success" {
-                    return None;
-                }
+            if let Some(cap) = REC_STATUS_RE.captures(content)
+                && &cap[1] != "Success"
+            {
+                return None;
             }
             let title = xml_values(content, "Title")
                 .first()
@@ -709,10 +709,10 @@ pub fn render_card(content: &str) -> String {
         match node {
             Value::Object(map) => {
                 let typ = map.get("type").and_then(|v| v.as_str());
-                if matches!(typ, Some("TextBlock") | Some("TextRun")) {
-                    if let Some(t) = map.get("text").and_then(|v| v.as_str()) {
-                        texts.push(t.to_string());
-                    }
+                if matches!(typ, Some("TextBlock") | Some("TextRun"))
+                    && let Some(t) = map.get("text").and_then(|v| v.as_str())
+                {
+                    texts.push(t.to_string());
                 }
                 if typ.is_none() {
                     for k in ["title", "subtitle"] {
@@ -767,12 +767,11 @@ pub fn reaction_emoji(key: &str) -> String {
         "smile" => "\u{1f642}".into(),
         "eyes" => "\u{1f440}".into(),
         other => {
-            if let Some(cap) = HEX_EMOJI_RE.captures(other) {
-                if let Ok(cp) = u32::from_str_radix(&cap[1], 16) {
-                    if let Some(ch) = char::from_u32(cp) {
-                        return ch.to_string();
-                    }
-                }
+            if let Some(cap) = HEX_EMOJI_RE.captures(other)
+                && let Ok(cp) = u32::from_str_radix(&cap[1], 16)
+                && let Some(ch) = char::from_u32(cp)
+            {
+                return ch.to_string();
             }
             other.to_string()
         }

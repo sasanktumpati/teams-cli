@@ -1,11 +1,11 @@
 use crate::live::clients::presence as presence_client;
 use crate::live::error::LiveError;
 use crate::live::policy::{self, Action, Principal};
-use crate::live::service::{resolve_scope, ArchiveSource, LiveService};
+use crate::live::service::{ArchiveSource, LiveService, resolve_scope};
 use crate::query::resolve::{self, Strictness};
 use crate::timeutil;
 use jiff::Timestamp;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn normalize_availability(raw: &str) -> Result<Option<(&'static str, &'static str)>, LiveError> {
     match raw.trim().to_ascii_lowercase().as_str() {

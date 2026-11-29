@@ -4,7 +4,7 @@ use crate::storage::db;
 use crate::timeutil;
 use jiff::civil::DateTime;
 use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -171,10 +171,11 @@ pub fn list_backups(dir: Option<&Path>) -> Vec<PathBuf> {
     if let Ok(rd) = fs::read_dir(&d) {
         for entry in rd.flatten() {
             let p = entry.path();
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("archive-") && is_backup_name(name) {
-                    found.push(p);
-                }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with("archive-")
+                && is_backup_name(name)
+            {
+                found.push(p);
             }
         }
     }
@@ -326,10 +327,11 @@ pub fn backup_if_due(conn: &Connection, every_hours: f64) -> Result<Option<PathB
         .duration_since(UNIX_EPOCH)
         .map(|x| x.as_secs_f64())
         .unwrap_or(0.0);
-    if let Some(last) = scheduled.last() {
-        if every_hours > 0.0 && now_s - mtime_secs(last) < every_hours * 3600.0 {
-            return Ok(None);
-        }
+    if let Some(last) = scheduled.last()
+        && every_hours > 0.0
+        && now_s - mtime_secs(last) < every_hours * 3600.0
+    {
+        return Ok(None);
     }
     let pages: u64 = conn.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))? as u64;
     let psize: u64 = conn.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))? as u64;
@@ -360,10 +362,10 @@ pub fn backup_if_due(conn: &Connection, every_hours: f64) -> Result<Option<PathB
         .collect();
     let keep = backups_to_keep(&names, BACKUP_DAILY, BACKUP_WEEKLY, BACKUP_MONTHLY);
     for old in all_after {
-        if let Some(n) = old.file_name().and_then(|x| x.to_str()) {
-            if !keep.contains(n) {
-                let _ = fs::remove_file(&old);
-            }
+        if let Some(n) = old.file_name().and_then(|x| x.to_str())
+            && !keep.contains(n)
+        {
+            let _ = fs::remove_file(&old);
         }
     }
     Ok(Some(dest))

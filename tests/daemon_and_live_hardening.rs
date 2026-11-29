@@ -3,7 +3,7 @@ mod common;
 use base64::Engine;
 use common::*;
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -540,7 +540,9 @@ fn sanitize_filename_caps_utf8_bytes_on_char_boundaries() {
 fn disambiguate_dest_keeps_multibyte_names_within_200_bytes() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let name = fetch::sanitize_filename(&format!("{}.pdf", "資料".repeat(60)));
     assert!(name.len() <= 200);
     let first = td.path().join(&name);
@@ -652,16 +654,20 @@ fn send_env() -> SendEnv {
             (".asm.skype.com", "authtoken_asm", &auth_tok),
         ],
     );
-    std::env::set_var("TEAMS_CLI_COOKIES", &db);
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
-    std::env::set_var(policy::ENABLE_WRITES_ENV, "1");
-    std::env::remove_var(policy::ALLOWLIST_ENV);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_COOKIES", &db);
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+        std::env::set_var(policy::ENABLE_WRITES_ENV, "1");
+        std::env::remove_var(policy::ALLOWLIST_ENV);
+    }
     SendEnv { _td: td, token }
 }
 
 fn clear_send_env() {
-    std::env::remove_var("TEAMS_CLI_COOKIES");
-    std::env::remove_var(policy::ENABLE_WRITES_ENV);
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_COOKIES");
+        std::env::remove_var(policy::ENABLE_WRITES_ENV);
+    }
 }
 
 fn send_via(
@@ -788,7 +794,9 @@ fn send_message_reply_and_error_statuses() {
         assert!(err.message.contains("untrusted endpoint"), "{bad}: {err}");
     }
 
-    std::env::remove_var(policy::ENABLE_WRITES_ENV);
+    unsafe {
+        std::env::remove_var(policy::ENABLE_WRITES_ENV);
+    }
     let err = send_via("http://127.0.0.1:1", "48:notes", "x", None, false, None, false).unwrap_err();
     assert!(err.message.contains("restricted"), "{err}");
     let dry = send_via("https://teams.microsoft.com", "48:notes", "x", None, false, None, true).unwrap();
@@ -889,7 +897,9 @@ fn http_rejects_malformed_conflicting_and_oversized_content_length() {
 fn fetch_enforces_max_bytes_limit() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
     let t = thread::spawn(move || {

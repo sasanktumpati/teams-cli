@@ -6,7 +6,7 @@ use crate::ingest::{SourceError, SyncBusy};
 use crate::paths;
 use crate::storage::{archive, backups, db};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -497,10 +497,10 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
             Value::String("Teams cache unchanged since last sync".to_string()),
         );
         let _ = archive::set_meta(&conn, "last_checked_at", &archive::now_ms().to_string());
-        if let Ok(n) = archive::rerender(&conn, false) {
-            if n > 0 {
-                stats.insert("rerendered".to_string(), json!(n));
-            }
+        if let Ok(n) = archive::rerender(&conn, false)
+            && n > 0
+        {
+            stats.insert("rerendered".to_string(), json!(n));
         }
         maybe_backup(&conn, &mut stats, notify);
         if notify {
@@ -596,10 +596,10 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
         for (k, v) in out.applied.cache_stats {
             stats.insert(k, json!(v));
         }
-        if let Ok(n) = archive::rerender(&conn, false) {
-            if n > 0 {
-                stats.insert("rerendered".to_string(), json!(n));
-            }
+        if let Ok(n) = archive::rerender(&conn, false)
+            && n > 0
+        {
+            stats.insert("rerendered".to_string(), json!(n));
         }
         stats.insert("duration_ms".to_string(), json!(t0.elapsed().as_millis() as i64));
         let warning = drift_warning(prev.as_ref(), &stats);
@@ -665,12 +665,11 @@ fn maybe_backup(conn: &rusqlite::Connection, stats: &mut Map<String, Value>, not
 }
 
 fn notify_if_stale(conn: &rusqlite::Connection, err: &str) {
-    if let Some(ok) = archive::last_run(conn, true) {
-        if let Some(fin) = ok.finished_at {
-            if (archive::now_ms() - fin) < (NOTIFY_AFTER_HOURS * 3_600_000.0) as i64 {
-                return;
-            }
-        }
+    if let Some(ok) = archive::last_run(conn, true)
+        && let Some(fin) = ok.finished_at
+        && (archive::now_ms() - fin) < (NOTIFY_AFTER_HOURS * 3_600_000.0) as i64
+    {
+        return;
     }
     send_notification(
         "sync",
@@ -683,19 +682,18 @@ fn notify_if_stale(conn: &rusqlite::Connection, err: &str) {
 }
 
 fn notify_if_cache_stale(conn: &rusqlite::Connection) {
-    if let Some(ok) = archive::last_run(conn, true) {
-        if let Some(fin) = ok.finished_at {
-            if archive::now_ms() - fin > STALE_SOURCE_DAYS * identity::DAY_MS {
-                send_notification(
-                    "stale-cache",
-                    &format!(
-                        "Teams cache hasn't changed in over {STALE_SOURCE_DAYS} days. \
+    if let Some(ok) = archive::last_run(conn, true)
+        && let Some(fin) = ok.finished_at
+        && archive::now_ms() - fin > STALE_SOURCE_DAYS * identity::DAY_MS
+    {
+        send_notification(
+            "stale-cache",
+            &format!(
+                "Teams cache hasn't changed in over {STALE_SOURCE_DAYS} days. \
                          Teams may have moved its storage; run: teams status"
-                    ),
-                    STALE_NOTIFY_HOURS,
-                );
-            }
-        }
+            ),
+            STALE_NOTIFY_HOURS,
+        );
     }
 }
 
@@ -709,11 +707,7 @@ pub fn notification_args(msg: &str) -> Vec<String> {
         "end run".to_string(),
         {
             let m = msg.replace(['\r', '\n'], " ");
-            if m.starts_with('-') {
-                format!(" {m}")
-            } else {
-                m
-            }
+            if m.starts_with('-') { format!(" {m}") } else { m }
         },
     ]
 }
@@ -724,15 +718,13 @@ fn send_notification(topic: &str, msg: &str, cooldown_hours: f64) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    if let Ok(meta) = fs::metadata(&stamp) {
-        if let Ok(mt) = meta
+    if let Ok(meta) = fs::metadata(&stamp)
+        && let Ok(mt) = meta
             .modified()
             .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other))
-        {
-            if now - mt.as_secs_f64() < cooldown_hours * 3600.0 {
-                return;
-            }
-        }
+        && now - mt.as_secs_f64() < cooldown_hours * 3600.0
+    {
+        return;
     }
     let _ = fs::write(&stamp, b"");
     let mut cmd = Command::new("osascript");

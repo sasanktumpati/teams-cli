@@ -149,7 +149,9 @@ fn test_render_html_events_and_reactions() {
 fn test_archive_durability_search_views_export_and_backups() {
     let _g = ENV_LOCK.lock().unwrap();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
 
     let db_path = td.path().join("archive.sqlite3");
     let conn = archive::connect(Some(&db_path)).unwrap();
@@ -334,9 +336,10 @@ fn test_archive_durability_search_views_export_and_backups() {
     assert!(md.contains("budget draft v1"));
 
     let ro = archive::connect_readonly(Some(&db_path)).unwrap();
-    assert!(ro
-        .execute("INSERT INTO meta (key, value) VALUES ('x', 'y')", [])
-        .is_err());
+    assert!(
+        ro.execute("INSERT INTO meta (key, value) VALUES ('x', 'y')", [])
+            .is_err()
+    );
     drop(ro);
 
     let bk = backups::backup(&conn, &td.path().join("backups/snap.sqlite3.xz")).unwrap();
@@ -354,10 +357,12 @@ fn test_archive_durability_search_views_export_and_backups() {
 fn test_auth_cookies_onedrive_fetch_and_restricted_send() {
     let _g = ENV_LOCK.lock().unwrap();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
-    std::env::set_var("TEAMS_CLI_ONEDRIVE_DIR", td.path().join("od"));
-    std::env::remove_var(policy::ENABLE_WRITES_ENV);
-    std::env::remove_var(policy::ALLOWLIST_ENV);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+        std::env::set_var("TEAMS_CLI_ONEDRIVE_DIR", td.path().join("od"));
+        std::env::remove_var(policy::ENABLE_WRITES_ENV);
+        std::env::remove_var(policy::ALLOWLIST_ENV);
+    }
 
     let pw = "test-safe-storage-secret";
     let key = cookies::derive_aes_key(pw);

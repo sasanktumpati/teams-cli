@@ -2,7 +2,7 @@ use crate::live::cookies::{self, AuthError, Cookie};
 use crate::live::error::LiveError;
 use crate::timeutil;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fmt;
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -95,10 +95,10 @@ fn extract_bearer_from_cookie_value(raw: &str) -> Vec<String> {
     let unq = cookies::urlencoding_decode(trimmed);
     if unq.contains("Bearer=") {
         for part in unq.split('&') {
-            if let Some(v) = part.strip_prefix("Bearer=") {
-                if !v.trim().is_empty() {
-                    cands.push(v.trim().to_string());
-                }
+            if let Some(v) = part.strip_prefix("Bearer=")
+                && !v.trim().is_empty()
+            {
+                cands.push(v.trim().to_string());
             }
         }
     }
@@ -116,12 +116,11 @@ fn extract_display_name(loaded: &[Cookie]) -> String {
     cands.sort_by_key(|c| c.partitioned);
     for c in cands {
         for cand in extract_bearer_from_cookie_value(&c.value) {
-            if let Ok(payload) = cookies::decode_jwt_payload(&cand) {
-                if let Some(name) = payload.get("name").and_then(|v| v.as_str()).map(str::trim) {
-                    if !name.is_empty() {
-                        return name.to_string();
-                    }
-                }
+            if let Ok(payload) = cookies::decode_jwt_payload(&cand)
+                && let Some(name) = payload.get("name").and_then(|v| v.as_str()).map(str::trim)
+                && !name.is_empty()
+            {
+                return name.to_string();
             }
         }
     }
@@ -312,11 +311,13 @@ fn extract_sharepoint_session(loaded: &[Cookie], now_ts: f64) -> Option<SharePoi
                 personal_host.get_or_insert_with(|| host.clone());
                 team_host.get_or_insert_with(|| format!("{prefix}.sharepoint.com"));
             }
-        } else if let Some(prefix) = host.strip_suffix(".sharepoint.com") {
-            if !prefix.is_empty() && !prefix.contains('.') && !prefix.ends_with("-admin") {
-                team_host.get_or_insert_with(|| host.clone());
-                personal_host.get_or_insert_with(|| format!("{prefix}-my.sharepoint.com"));
-            }
+        } else if let Some(prefix) = host.strip_suffix(".sharepoint.com")
+            && !prefix.is_empty()
+            && !prefix.contains('.')
+            && !prefix.ends_with("-admin")
+        {
+            team_host.get_or_insert_with(|| host.clone());
+            personal_host.get_or_insert_with(|| format!("{prefix}-my.sharepoint.com"));
         }
     }
     let personal_host = personal_host?;

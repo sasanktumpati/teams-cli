@@ -1,7 +1,7 @@
 use crate::formatters::Quoted;
 use crate::storage::{archive, db};
 use regex::Regex;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 use std::sync::LazyLock;
 
@@ -112,10 +112,12 @@ pub fn channel_sharepoint_folder(conn: &Connection, conv_id: &str) -> Option<Str
         "filesRelativePath",
         "sharepointFolderRelativeUrl",
     ] {
-        if let Some(s) = tp.get(key).and_then(|v| v.as_str()).map(str::trim) {
-            if !s.is_empty() && !s.eq_ignore_ascii_case("none") && s.starts_with('/') {
-                return Some(s.to_string());
-            }
+        if let Some(s) = tp.get(key).and_then(|v| v.as_str()).map(str::trim)
+            && !s.is_empty()
+            && !s.eq_ignore_ascii_case("none")
+            && s.starts_with('/')
+        {
+            return Some(s.to_string());
         }
     }
     if let Some(ff) = tp.get("filesFolder") {
@@ -129,10 +131,10 @@ pub fn channel_sharepoint_folder(conn: &Connection, conv_id: &str) -> Option<Str
             .and_then(|v| v.get("relativeUrl").or_else(|| v.get("serverRelativeUrl")))
             .and_then(Value::as_str)
             .map(str::trim)
+            && !rel.is_empty()
+            && rel.starts_with('/')
         {
-            if !rel.is_empty() && rel.starts_with('/') {
-                return Some(rel.to_string());
-            }
+            return Some(rel.to_string());
         }
     }
     None
@@ -178,55 +180,53 @@ pub fn resolve_chat_scoped(
         return Ok((synthetic_chat(q), Vec::new()));
     }
 
-    if let Some(c) = conn {
-        if scope.allows_chat(q) {
-            if let Ok(Some((id, name, kind, team_id, members_raw))) = c
-                .query_row(
-                    "SELECT id, name, kind, team_id, members FROM conversations WHERE id = ?",
-                    [q],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, Option<String>>(4)?,
-                        ))
-                    },
-                )
-                .optional()
-            {
-                let sp = if kind == "channel" {
-                    channel_sharepoint_folder(c, &id)
-                } else {
-                    None
-                };
-                let resolved = if scope.allow_archive_search {
-                    ResolvedChat {
-                        name: name.filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone()),
-                        id,
-                        kind,
-                        team_id,
-                        members: parse_members_json(members_raw),
-                        sharepoint_folder: sp,
-                    }
-                } else {
-                    ResolvedChat {
-                        name: if id == "48:notes" {
-                            "Self-chat (notes)".to_string()
-                        } else {
-                            id.clone()
-                        },
-                        id,
-                        kind,
-                        team_id: None,
-                        members: Vec::new(),
-                        sharepoint_folder: sp,
-                    }
-                };
-                return Ok((resolved, Vec::new()));
+    if let Some(c) = conn
+        && scope.allows_chat(q)
+        && let Ok(Some((id, name, kind, team_id, members_raw))) = c
+            .query_row(
+                "SELECT id, name, kind, team_id, members FROM conversations WHERE id = ?",
+                [q],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+    {
+        let sp = if kind == "channel" {
+            channel_sharepoint_folder(c, &id)
+        } else {
+            None
+        };
+        let resolved = if scope.allow_archive_search {
+            ResolvedChat {
+                name: name.filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone()),
+                id,
+                kind,
+                team_id,
+                members: parse_members_json(members_raw),
+                sharepoint_folder: sp,
             }
-        }
+        } else {
+            ResolvedChat {
+                name: if id == "48:notes" {
+                    "Self-chat (notes)".to_string()
+                } else {
+                    id.clone()
+                },
+                id,
+                kind,
+                team_id: None,
+                members: Vec::new(),
+                sharepoint_folder: sp,
+            }
+        };
+        return Ok((resolved, Vec::new()));
     }
 
     if is_direct {
@@ -393,8 +393,8 @@ pub fn resolve_person_scoped(
                 .to_string(),
         ));
     }
-    if let Some(c) = conn {
-        if let Ok(Some((mri, name, email))) = c
+    if let Some(c) = conn
+        && let Ok(Some((mri, name, email))) = c
             .query_row(
                 "SELECT mri, name, email FROM people WHERE mri = ? OR lower(email) = lower(?) LIMIT 1",
                 params![q, q],
@@ -407,20 +407,19 @@ pub fn resolve_person_scoped(
                 },
             )
             .optional()
-        {
-            return Ok((
-                ResolvedPerson {
-                    name: if name.trim().is_empty() {
-                        mri.clone()
-                    } else {
-                        name.trim().to_string()
-                    },
-                    mri,
-                    email: email.trim().to_string(),
+    {
+        return Ok((
+            ResolvedPerson {
+                name: if name.trim().is_empty() {
+                    mri.clone()
+                } else {
+                    name.trim().to_string()
                 },
-                Vec::new(),
-            ));
-        }
+                mri,
+                email: email.trim().to_string(),
+            },
+            Vec::new(),
+        ));
     }
 
     if is_direct_mri {
@@ -556,23 +555,23 @@ pub fn resolve_message_scoped(
         None => None,
     };
 
-    if let Some(ref ch) = resolved_chat {
-        if !scope.allows_chat(&ch.id) {
-            return Ok(ResolvedMessage {
-                conversation_id: ch.id.clone(),
-                chat_name: ch.name.clone(),
-                chat_kind: ch.kind.clone(),
-                message_id: msg_id,
-                thread_root: None,
-                sender_mri: String::new(),
-                sender_name: String::new(),
-                arrived_at: None,
-                text: String::new(),
-                content_html: String::new(),
-                message_type: "RichText/Html".to_string(),
-                archived: false,
-            });
-        }
+    if let Some(ref ch) = resolved_chat
+        && !scope.allows_chat(&ch.id)
+    {
+        return Ok(ResolvedMessage {
+            conversation_id: ch.id.clone(),
+            chat_name: ch.name.clone(),
+            chat_kind: ch.kind.clone(),
+            message_id: msg_id,
+            thread_root: None,
+            sender_mri: String::new(),
+            sender_name: String::new(),
+            arrived_at: None,
+            text: String::new(),
+            content_html: String::new(),
+            message_type: "RichText/Html".to_string(),
+            archived: false,
+        });
     }
 
     if let Some(c) = conn {
@@ -586,12 +585,11 @@ pub fn resolve_message_scoped(
                      WHERE m.conversation_id = ? AND m.message_id = ? LIMIT 1",
                 )
                 .map_err(|e| ResolveError::Db(e.to_string()))?;
-            let found = stmt
-                .query_map(params![ch.id, msg_id], row_to_resolved_message)
+
+            stmt.query_map(params![ch.id, msg_id], row_to_resolved_message)
                 .map_err(|e| ResolveError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| ResolveError::Db(e.to_string()))?;
-            found
+                .map_err(|e| ResolveError::Db(e.to_string()))?
         } else if let Some(allowed) = scope.allow_chats {
             if allowed.is_empty() {
                 Vec::new()
@@ -610,12 +608,11 @@ pub fn resolve_message_scoped(
                     bind.push(cid.as_str());
                 }
                 let mut stmt = c.prepare(&sql).map_err(|e| ResolveError::Db(e.to_string()))?;
-                let found = stmt
-                    .query_map(params_from_iter(bind), row_to_resolved_message)
+
+                stmt.query_map(params_from_iter(bind), row_to_resolved_message)
                     .map_err(|e| ResolveError::Db(e.to_string()))?
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| ResolveError::Db(e.to_string()))?;
-                found
+                    .map_err(|e| ResolveError::Db(e.to_string()))?
             }
         } else {
             let mut stmt = c
@@ -627,12 +624,11 @@ pub fn resolve_message_scoped(
                      WHERE m.message_id = ? LIMIT 5",
                 )
                 .map_err(|e| ResolveError::Db(e.to_string()))?;
-            let found = stmt
-                .query_map(params![msg_id], row_to_resolved_message)
+
+            stmt.query_map(params![msg_id], row_to_resolved_message)
                 .map_err(|e| ResolveError::Db(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| ResolveError::Db(e.to_string()))?;
-            found
+                .map_err(|e| ResolveError::Db(e.to_string()))?
         };
 
         if rows.len() == 1 {

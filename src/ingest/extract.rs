@@ -1,9 +1,9 @@
 use crate::identity::{self, ms, oid};
 use crate::ingest::indexeddb::TeamsCache;
-use crate::ingest::{render, SourceError};
+use crate::ingest::{SourceError, render};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -188,18 +188,18 @@ pub fn stable_view(source: &str, data: &Value) -> Value {
             continue;
         }
         let nested_pfx = format!("{k}.");
-        if let Some(sub) = v.as_object() {
-            if volatile.iter().any(|f| f.starts_with(&nested_pfx)) {
-                let mut sub_out = Map::new();
-                for (kk, vv) in sub {
-                    let full = format!("{k}.{kk}");
-                    if !volatile.contains(&full.as_str()) {
-                        sub_out.insert(kk.clone(), vv.clone());
-                    }
+        if let Some(sub) = v.as_object()
+            && volatile.iter().any(|f| f.starts_with(&nested_pfx))
+        {
+            let mut sub_out = Map::new();
+            for (kk, vv) in sub {
+                let full = format!("{k}.{kk}");
+                if !volatile.contains(&full.as_str()) {
+                    sub_out.insert(kk.clone(), vv.clone());
                 }
-                out.insert(k.clone(), Value::Object(sub_out));
-                continue;
             }
+            out.insert(k.clone(), Value::Object(sub_out));
+            continue;
         }
         out.insert(k.clone(), v.clone());
     }
@@ -252,21 +252,21 @@ pub fn render_text(mtype: &str, content: &str, props: &Value, name_of: &dyn Fn(&
     let mut mentions = HashMap::new();
     if let Value::Array(arr) = maybe_json(props.get("mentions")) {
         for m in arr {
-            if let Some(mo) = m.as_object() {
-                if let Some(id_v) = mo.get("itemid").filter(|v| !v.is_null()) {
-                    let id_s = match id_v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    mentions.insert(id_s, get_str(mo, "mri"));
-                }
+            if let Some(mo) = m.as_object()
+                && let Some(id_v) = mo.get("itemid").filter(|v| !v.is_null())
+            {
+                let id_s = match id_v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                mentions.insert(id_s, get_str(mo, "mri"));
             }
         }
     }
-    if let Some(act) = props.get("activity").filter(|v| v.is_object()) {
-        if content.trim().is_empty() {
-            return ("event".to_string(), render::render_activity(act));
-        }
+    if let Some(act) = props.get("activity").filter(|v| v.is_object())
+        && content.trim().is_empty()
+    {
+        return ("event".to_string(), render::render_activity(act));
     }
     let mut text = match mtype {
         "RichText/Html" | "Text" | "RichText" => render::html_to_text(content, &mentions),
@@ -341,11 +341,7 @@ fn extract_attachments(props: &Value, content: &str) -> Vec<Attachment> {
                         Some(s)
                     } else {
                         let fu = get_str(i, "fileUrl");
-                        if !fu.is_empty() {
-                            Some(fu)
-                        } else {
-                            None
-                        }
+                        if !fu.is_empty() { Some(fu) } else { None }
                     }
                 })
                 .unwrap_or_else(|| get_str(fo, "objectUrl"));
@@ -355,11 +351,7 @@ fn extract_attachments(props: &Value, content: &str) -> Vec<Attachment> {
                     n
                 } else {
                     let t = get_str(fo, "title");
-                    if !t.is_empty() {
-                        t
-                    } else {
-                        url.clone()
-                    }
+                    if !t.is_empty() { t } else { url.clone() }
                 }
             };
             file_urls.insert(url.clone());
@@ -446,12 +438,11 @@ pub fn derive_name(
         }
         return (s, false);
     }
-    if !mlist.is_empty() {
-        if let Some(me) = me_mri {
-            if mlist.iter().all(|x| is_me(x)) {
-                return (format!("{} (you)", name_of(me)), false);
-            }
-        }
+    if !mlist.is_empty()
+        && let Some(me) = me_mri
+        && mlist.iter().all(|x| is_me(x))
+    {
+        return (format!("{} (you)", name_of(me)), false);
     }
     (cid.to_string(), true)
 }
@@ -579,11 +570,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
         let Some(po) = v.as_object() else { return };
         let mri = {
             let m = get_str(po, "mri");
-            if !m.is_empty() {
-                m
-            } else {
-                get_str(po, "objectId")
-            }
+            if !m.is_empty() { m } else { get_str(po, "objectId") }
         };
         if mri.is_empty() {
             return;
@@ -711,11 +698,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                 .unwrap_or_default();
             let team_id = {
                 let t = get_str(co, "teamId");
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t)
-                }
+                if t.is_empty() { None } else { Some(t) }
             };
             let members: Vec<String> = co
                 .get("members")
@@ -789,11 +772,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
             let rc_conv = get_str(&rco, "conversationId");
             let rc_thread = {
                 let t = get_str(&rco, "replyChainId");
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t)
-                }
+                if t.is_empty() { None } else { Some(t) }
             };
             let Some(Value::Object(mm)) = rco.remove("messageMap") else {
                 return;
@@ -806,11 +785,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                 let Value::Object(mut mo) = mval else { continue };
                 let conv = {
                     let c = get_str(&mo, "conversationId");
-                    if !c.is_empty() {
-                        c
-                    } else {
-                        rc_conv.clone()
-                    }
+                    if !c.is_empty() { c } else { rc_conv.clone() }
                 };
                 let mid = {
                     let s = get_str(&mo, "id");
@@ -866,11 +841,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                 mo.remove("content");
                 let mtype = {
                     let t = get_str(&mo, "messageType");
-                    if t.is_empty() {
-                        "Unknown".to_string()
-                    } else {
-                        t
-                    }
+                    if t.is_empty() { "Unknown".to_string() } else { t }
                 };
                 let sender_mri = get_str(&mo, "creator");
                 let sender_name = {
@@ -907,11 +878,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                 let edited_at = props.get("edittime").and_then(ms);
                 let parent_id = {
                     let p = get_str(&mo, "parentMessageId");
-                    if p.is_empty() {
-                        None
-                    } else {
-                        Some(p)
-                    }
+                    if p.is_empty() { None } else { Some(p) }
                 };
                 let subject = props.as_object().map(|p| get_str(p, "subject")).unwrap_or_default();
                 let importance = props.as_object().map(|p| get_str(p, "importance")).unwrap_or_default();

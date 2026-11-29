@@ -5,8 +5,8 @@ use crate::paths;
 use crate::storage::{archive, backups, db};
 use crate::timeutil::{iso, parse_when};
 use regex::Regex;
-use rusqlite::{params_from_iter, types::Value as SqlVal, Connection, OptionalExtension, Row};
-use serde_json::{json, Map, Value};
+use rusqlite::{Connection, OptionalExtension, Row, params_from_iter, types::Value as SqlVal};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -93,10 +93,10 @@ fn search_err(e: rusqlite::Error) -> ApiError {
 }
 
 pub fn parse_when_or_error(value: Option<&str>, end: bool) -> Result<Option<i64>, ApiError> {
-    if let Some(v) = value {
-        if v.trim().eq_ignore_ascii_case("all") {
-            return Ok(None);
-        }
+    if let Some(v) = value
+        && v.trim().eq_ignore_ascii_case("all")
+    {
+        return Ok(None);
     }
     parse_when(value, end).map_err(|e| ApiError::bad("bad_time", e))
 }
@@ -368,13 +368,13 @@ pub fn list_chats(
     include_system: bool,
     member: Option<&str>,
 ) -> Result<Value, ApiError> {
-    if let Some(k) = kind.filter(|s| !s.is_empty()) {
-        if !CHAT_KINDS.contains(&k) {
-            return Err(ApiError::bad(
-                "bad_param",
-                format!("kind must be one of {}", CHAT_KINDS.join(", ")),
-            ));
-        }
+    if let Some(k) = kind.filter(|s| !s.is_empty())
+        && !CHAT_KINDS.contains(&k)
+    {
+        return Err(ApiError::bad(
+            "bad_param",
+            format!("kind must be one of {}", CHAT_KINDS.join(", ")),
+        ));
     }
     let mut where_parts: Vec<String> = Vec::new();
     let mut args: Vec<SqlVal> = Vec::new();
@@ -722,13 +722,14 @@ fn read_around(
 ) -> Result<Value, ApiError> {
     let mut mid = around.trim().to_string();
     let mut chat_owned = chat.map(String::from);
-    if (mid.starts_with("19:") || mid.starts_with("48:")) && mid.contains('/') {
-        if let Some((conv, m)) = mid.rsplit_once('/') {
-            if chat_owned.as_deref().unwrap_or("").is_empty() {
-                chat_owned = Some(conv.to_string());
-            }
-            mid = m.to_string();
+    if (mid.starts_with("19:") || mid.starts_with("48:"))
+        && mid.contains('/')
+        && let Some((conv, m)) = mid.rsplit_once('/')
+    {
+        if chat_owned.as_deref().unwrap_or("").is_empty() {
+            chat_owned = Some(conv.to_string());
         }
+        mid = m.to_string();
     }
     if mid.is_empty() {
         return Err(ApiError::bad("bad_param", "around needs a message id"));
@@ -860,11 +861,11 @@ pub fn fts_query(text: &str, prefix: bool) -> Result<String, ApiError> {
     for m in FTS_TOK_RE.find_iter(text) {
         let tok = m.as_str();
         if matches!(tok, "OR" | "NOT" | "AND") {
-            if let Some(last) = parts.last_mut() {
-                if matches!(last.as_str(), "OR" | "NOT" | "AND") {
-                    *last = tok.to_string();
-                    continue;
-                }
+            if let Some(last) = parts.last_mut()
+                && matches!(last.as_str(), "OR" | "NOT" | "AND")
+            {
+                *last = tok.to_string();
+                continue;
             }
             parts.push(tok.to_string());
             continue;
@@ -1024,10 +1025,10 @@ pub fn search_with_options(
     head.insert("chat".into(), chat_obj);
     head.insert("senders".into(), senders_val);
 
-    if let Some(ref fq_s) = fq {
-        if include_history {
-            return search_with_history(conn, words, fq_s, &where_parts, &args, limit, sort, count_only, head);
-        }
+    if let Some(ref fq_s) = fq
+        && include_history
+    {
+        return search_with_history(conn, words, fq_s, &where_parts, &args, limit, sort, count_only, head);
     }
 
     if let Some(ref fq_s) = fq {
@@ -1096,11 +1097,11 @@ pub fn search_with_options(
                     let at: i64 = r.get(1).map_err(search_err)?;
                     if heap.len() < limit {
                         heap.push(Reverse((at, pk)));
-                    } else if let Some(&Reverse(min_item)) = heap.peek() {
-                        if (at, pk) > min_item {
-                            heap.pop();
-                            heap.push(Reverse((at, pk)));
-                        }
+                    } else if let Some(&Reverse(min_item)) = heap.peek()
+                        && (at, pk) > min_item
+                    {
+                        heap.pop();
+                        heap.push(Reverse((at, pk)));
                     }
                 }
                 let mut items: Vec<(i64, i64)> = heap.into_iter().map(|Reverse(x)| x).collect();
@@ -1343,15 +1344,15 @@ fn render_snippet_field(terms: &[HighlightTerm], field: &str) -> Option<(usize, 
 
 fn build_snippet(terms: &[HighlightTerm], text: Option<&str>, subject: Option<&str>) -> Option<String> {
     if !terms.is_empty() {
-        if let Some(t) = text {
-            if let Some((_, sn)) = render_snippet_field(terms, t) {
-                return Some(sn);
-            }
+        if let Some(t) = text
+            && let Some((_, sn)) = render_snippet_field(terms, t)
+        {
+            return Some(sn);
         }
-        if let Some(s) = subject {
-            if let Some((_, sn)) = render_snippet_field(terms, s) {
-                return Some(sn);
-            }
+        if let Some(s) = subject
+            && let Some((_, sn)) = render_snippet_field(terms, s)
+        {
+            return Some(sn);
         }
     }
     let src = text
@@ -1526,10 +1527,10 @@ fn search_with_history(
     if !hist_keys.is_empty() {
         let revs = fetch_revisions_by_msg(conn, &hist_keys)?;
         for (r, d) in rows.iter().zip(out.iter_mut()) {
-            if hits[&r.pk].revision.is_some() {
-                if let Some(obj) = d.as_object_mut() {
-                    obj.insert("history".into(), history_json(r, &revs));
-                }
+            if hits[&r.pk].revision.is_some()
+                && let Some(obj) = d.as_object_mut()
+            {
+                obj.insert("history".into(), history_json(r, &revs));
             }
         }
     }
@@ -1585,13 +1586,13 @@ pub fn attachments(
     until: Option<&str>,
     limit: usize,
 ) -> Result<Value, ApiError> {
-    if let Some(k) = kind.filter(|s| !s.is_empty()) {
-        if !ATTACHMENT_KINDS.contains(&k) {
-            return Err(ApiError::bad(
-                "bad_param",
-                format!("kind must be one of {}", ATTACHMENT_KINDS.join(", ")),
-            ));
-        }
+    if let Some(k) = kind.filter(|s| !s.is_empty())
+        && !ATTACHMENT_KINDS.contains(&k)
+    {
+        return Err(ApiError::bad(
+            "bad_param",
+            format!("kind must be one of {}", ATTACHMENT_KINDS.join(", ")),
+        ));
     }
     let mut where_parts: Vec<String> = Vec::new();
     let mut args: Vec<SqlVal> = Vec::new();

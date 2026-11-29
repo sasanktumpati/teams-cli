@@ -24,7 +24,7 @@ use crate::storage::{archive, backups, migrations};
 use crate::timeutil::{iso, short};
 use crate::update;
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -1607,10 +1607,8 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             for m in &results {
                 let hist = m.get("matchedInHistory").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut mc = m.clone();
-                if hist {
-                    if let Some(obj) = mc.as_object_mut() {
-                        obj.insert("snippet".into(), Value::Null);
-                    }
+                if hist && let Some(obj) = mc.as_object_mut() {
+                    obj.insert("snippet".into(), Value::Null);
                 }
                 let mut text = fmt::fmt_message(&mc, "", m.get("chatName").and_then(|v| v.as_str()));
                 if hist {
@@ -2078,20 +2076,20 @@ fn run_chat(action: ChatAction) -> Result<i32, CliError> {
                 fmt::print_json(&r);
                 return Ok(0);
             }
-            if let Some(mm) = r.get("memberMatches").and_then(|v| v.as_array()) {
-                if mm.len() > 1 {
-                    let names: Vec<&str> = mm
-                        .iter()
-                        .take(8)
-                        .filter_map(|m| m["name"].as_str().or(m["email"].as_str()).or(m["id"].as_str()))
-                        .collect();
-                    eprintln!(
-                        "# --member {} matched {} people: {}. Use a fuller name or their email to pick one.",
-                        Quoted(member.as_deref().unwrap_or("")),
-                        mm.len(),
-                        names.join(", ")
-                    );
-                }
+            if let Some(mm) = r.get("memberMatches").and_then(|v| v.as_array())
+                && mm.len() > 1
+            {
+                let names: Vec<&str> = mm
+                    .iter()
+                    .take(8)
+                    .filter_map(|m| m["name"].as_str().or(m["email"].as_str()).or(m["id"].as_str()))
+                    .collect();
+                eprintln!(
+                    "# --member {} matched {} people: {}. Use a fuller name or their email to pick one.",
+                    Quoted(member.as_deref().unwrap_or("")),
+                    mm.len(),
+                    names.join(", ")
+                );
             }
             let chats = r["chats"].as_array().cloned().unwrap_or_default();
             for c in &chats {
@@ -3462,11 +3460,7 @@ fn run_archive(action: ArchiveAction) -> Result<i32, CliError> {
             if let Some(ch) = res["checks"].as_object() {
                 for (k, v) in ch {
                     let s = if let Some(b) = v.as_bool() {
-                        if b {
-                            "ok".to_string()
-                        } else {
-                            "FAILED".to_string()
-                        }
+                        if b { "ok".to_string() } else { "FAILED".to_string() }
                     } else if let Some(rows) = v.get("rows").and_then(|x| x.as_u64()) {
                         let bad = v.get("bad").and_then(|x| x.as_u64()).unwrap_or(0);
                         if bad > 0 {
@@ -3974,8 +3968,8 @@ pub fn interval_label(seconds: u64) -> String {
 fn tail_daemon_log(log_path: &std::path::Path, lines: usize, follow: bool) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     let text = std::fs::read_to_string(log_path).map_err(|e| format!("Could not read {}: {e}", log_path.display()))?;

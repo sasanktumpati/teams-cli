@@ -2,7 +2,7 @@ mod common;
 
 use base64::Engine;
 use common::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -213,9 +213,11 @@ fn compose_markdown_escapes_html_and_builds_mentions_quotes_media() {
     assert!(composed.content_html.contains("http://schema.skype.com/AMSImage"));
     assert!(composed.content_html.contains("itemid=\"0-wus-d1-abc\""));
     assert!(composed.content_html.contains("id=\"x_0-wus-d1-abc\""));
-    assert!(composed
-        .content_html
-        .contains("<attachment id=\"guid-123\"></attachment>"));
+    assert!(
+        composed
+            .content_html
+            .contains("<attachment id=\"guid-123\"></attachment>")
+    );
 
     let props = &composed.payload["properties"];
     assert_eq!(props["subject"], "Release Notes");
@@ -243,9 +245,11 @@ fn compose_markdown_escapes_html_and_builds_mentions_quotes_media() {
 fn live_service_uploads_image_and_file_and_executes_all_actions() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
-    std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
-    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+        std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    }
 
     let (base, seen, h) = mock_upstream(22, |req| {
         if req.url == "/v1/objects" && req.method == "POST" {
@@ -529,27 +533,35 @@ fn live_service_uploads_image_and_file_and_executes_all_actions() {
     let recorded = seen.lock().unwrap();
     assert_eq!(recorded.len(), 22);
     let ams_create = recorded.iter().find(|r| r.url == "/v1/objects").unwrap();
-    assert!(ams_create
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("Authorization") && v.starts_with("skype_token ")));
-    assert!(ams_create
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("User-Agent") && v.starts_with("Teams/")));
-    assert!(ams_create
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("X-Client-Version") && v.starts_with("1415/")));
+    assert!(
+        ams_create
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Authorization") && v.starts_with("skype_token "))
+    );
+    assert!(
+        ams_create
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("User-Agent") && v.starts_with("Teams/"))
+    );
+    assert!(
+        ams_create
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("X-Client-Version") && v.starts_with("1415/"))
+    );
     assert!(ams_create.body.contains("pish/image"));
     let sp_upload = recorded
         .iter()
         .find(|r| r.url.contains("/Files/AddUsingPath("))
         .unwrap();
-    assert!(sp_upload
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("X-RequestDigest") && v == "digest-xyz"));
+    assert!(
+        sp_upload
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("X-RequestDigest") && v == "digest-xyz")
+    );
     let chat_send = recorded
         .iter()
         .find(|r| r.method == "POST" && r.url.contains("/conversations/") && r.url.ends_with("/messages"))
@@ -589,15 +601,19 @@ fn live_service_uploads_image_and_file_and_executes_all_actions() {
         !audit.contains("See **attached**"),
         "audit log must never store plaintext bodies"
     );
-    std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    }
 }
 
 #[test]
 fn scoped_tokens_and_http_live_routes_enforce_access_control() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
-    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    }
 
     let (base, seen, h) = mock_upstream(2, |req| {
         if req.url == "/v1/me/presence" {
@@ -712,7 +728,9 @@ fn scoped_tokens_and_http_live_routes_enforce_access_control() {
 fn daemon_without_allow_writes_blocks_live_write_routes() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+    }
 
     let daemon_handle = daemon::start(0, None, false).unwrap();
     let addr = daemon_handle.addr();
@@ -749,7 +767,9 @@ fn write_rate_limiter_enforces_window() {
 fn inline_base64_attachment_dry_run_works_over_http() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+    }
 
     let daemon_handle = daemon::start(0, None, false).unwrap();
     let addr = daemon_handle.addr();
@@ -776,8 +796,10 @@ fn inline_base64_attachment_dry_run_works_over_http() {
 fn audit_security_policy_and_dry_run_exfiltration_regressions() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
-    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    }
 
     let daemon_handle = daemon::start(0, None, false).unwrap();
     let addr = daemon_handle.addr();
@@ -878,11 +900,11 @@ fn audit_security_policy_and_dry_run_exfiltration_regressions() {
     assert_eq!(code, 403, "{err}");
     assert_eq!(err["error"]["code"], "chat_not_allowed");
 
-    let send_read_all = daemon::create_named_token("send-read-all", None, &[Scope::Read, Scope::Send], None).unwrap()
-        ["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let send_read_all =
+        daemon::create_named_token("send-read-all", None, &[Scope::Read, Scope::Send], None).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
     let (code, err) = post_json_with(
         addr,
@@ -1183,9 +1205,11 @@ fn compose_mentions_handle_overlapping_prefixes_and_href_urls() {
 fn channel_file_upload_uses_team_cookie_and_fails_without_folder() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
-    std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
-    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+        std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    }
 
     let chan_id = "19:chan1@thread.tacv2";
     {
@@ -1337,7 +1361,9 @@ fn channel_file_upload_uses_team_cookie_and_fails_without_folder() {
         "channel upload must send team_cookie_header, got {:?}",
         sp_upload.headers
     );
-    std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    }
 }
 
 #[test]
@@ -1345,7 +1371,9 @@ fn completions_support_msg_alias_and_variadic_positionals() {
     use clap::CommandFactory;
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+    }
 
     let root = teams_cli::cli::Cli::command();
 
@@ -1703,35 +1731,45 @@ fn transport_allows_regional_subdomain_redirects_and_blocks_unsafe_targets() {
         Some("https://noam.presence.teams.microsoft.com/v1/me/presence")
     );
 
-    assert!(is_safe_regional_redirect(
-        "https://presence.teams.microsoft.com/v1/me/presence",
-        "https://login.microsoftonline.com/common/oauth2/authorize",
-    )
-    .is_none());
-    assert!(is_safe_regional_redirect(
-        "https://presence.teams.microsoft.com/v1/me/presence",
-        "https://evil.example/v1/me/presence",
-    )
-    .is_none());
-    assert!(is_safe_regional_redirect(
-        "https://presence.teams.microsoft.com/v1/me/presence",
-        "http://noam.presence.teams.microsoft.com/v1/me/presence",
-    )
-    .is_none());
-    assert!(is_safe_regional_redirect(
-        "https://contoso-my.sharepoint.com/_api/contextinfo",
-        "https://contoso.sharepoint.com/_api/contextinfo",
-    )
-    .is_none());
+    assert!(
+        is_safe_regional_redirect(
+            "https://presence.teams.microsoft.com/v1/me/presence",
+            "https://login.microsoftonline.com/common/oauth2/authorize",
+        )
+        .is_none()
+    );
+    assert!(
+        is_safe_regional_redirect(
+            "https://presence.teams.microsoft.com/v1/me/presence",
+            "https://evil.example/v1/me/presence",
+        )
+        .is_none()
+    );
+    assert!(
+        is_safe_regional_redirect(
+            "https://presence.teams.microsoft.com/v1/me/presence",
+            "http://noam.presence.teams.microsoft.com/v1/me/presence",
+        )
+        .is_none()
+    );
+    assert!(
+        is_safe_regional_redirect(
+            "https://contoso-my.sharepoint.com/_api/contextinfo",
+            "https://contoso.sharepoint.com/_api/contextinfo",
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn sharepoint_chunked_upload_streams_large_file_from_disk() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
-    std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
-    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+        std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    }
 
     let big_path = home.join("bundle.zip");
     let total_size: usize = 17 * 1024 * 1024;
@@ -1825,28 +1863,34 @@ fn sharepoint_chunked_upload_streams_large_file_from_disk() {
     h.join().unwrap();
     let seen = calls.lock().unwrap();
     assert_eq!(seen.len(), 8);
-    assert!(seen
-        .iter()
-        .any(|(_, u, n)| u.contains("/Files/AddUsingPath(") && *n == 0));
-    assert!(seen
-        .iter()
-        .any(|(_, u, n)| u.contains("/StartUpload(uploadId=guid'") && *n == 8 * 1024 * 1024));
+    assert!(
+        seen.iter()
+            .any(|(_, u, n)| u.contains("/Files/AddUsingPath(") && *n == 0)
+    );
+    assert!(
+        seen.iter()
+            .any(|(_, u, n)| u.contains("/StartUpload(uploadId=guid'") && *n == 8 * 1024 * 1024)
+    );
     assert!(seen.iter().any(|(_, u, n)| u.contains("/ContinueUpload(uploadId=guid'")
         && u.contains("fileOffset=8388608")
         && *n == 8 * 1024 * 1024));
     assert!(seen.iter().any(|(_, u, n)| u.contains("/FinishUpload(uploadId=guid'")
         && u.contains("fileOffset=16777216")
         && *n == 1024 * 1024));
-    std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    }
 }
 
 #[test]
 fn drafts_reminders_scheduled_send_and_work_location_work() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
-    std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
-    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+        std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    }
 
     {
         let conn = teams_cli::storage::archive::connect(Some(&home.join("archive.sqlite3"))).unwrap();
@@ -1915,12 +1959,16 @@ fn drafts_reminders_scheduled_send_and_work_location_work() {
         .unwrap()
         .to_string();
 
-    let notes_only_tok =
-        daemon::create_named_token("notes-mod", None, &[Scope::Modify], Some(vec!["48:notes".to_string()])).unwrap()
-            ["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
+    let notes_only_tok = daemon::create_named_token(
+        "notes-mod",
+        None,
+        &[Scope::Modify],
+        Some(vec!["48:notes".to_string()]),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let (code, listed) = get_with(addr, "/v1/drafts?scheduledOnly=true", &full_tok);
     assert_eq!(code, 200, "{listed}");
@@ -2040,5 +2088,7 @@ fn drafts_reminders_scheduled_send_and_work_location_work() {
     assert!(loc_body["expirationTime"].as_str().is_some());
 
     daemon_handle.shutdown();
-    std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+    }
 }

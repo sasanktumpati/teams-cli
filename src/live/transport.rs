@@ -38,12 +38,20 @@ pub fn agent(read_timeout: Duration) -> ureq::Agent {
 }
 
 pub fn agent_with_timeouts(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(connect_timeout)
-        .timeout_read(read_timeout)
-        .timeout_write(read_timeout)
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_send_request(Some(read_timeout))
+        .timeout_send_body(Some(read_timeout))
+        .timeout_recv_response(Some(read_timeout))
+        .timeout_recv_body(Some(read_timeout))
+        .tls_config(tls)
         .build()
+        .into()
 }
 
 pub fn is_allowed_endpoint_url(url_str: &str) -> bool {
@@ -146,62 +154,139 @@ impl Transport {
         let ag = self.get_agent(timeout);
         let mut current_url = url.to_string();
         for hop in 0..=MAX_REGIONAL_REDIRECTS {
-            let mut req = ag.request(method, &current_url);
-            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("User-Agent")) {
-                req = req.set("User-Agent", cookies::USER_AGENT);
-            }
-            for (k, v) in headers {
-                req = req.set(k, v);
-            }
-            let resp = match body {
-                Some(bytes) => {
-                    req = req.set("Content-Length", &bytes.len().to_string());
-                    req.send_bytes(bytes)
+            let has_ua = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
+            let resp = match (method, body) {
+                ("GET", None) => {
+                    let mut req = ag.get(&current_url);
+                    if !has_ua {
+                        req = req.header("User-Agent", cookies::USER_AGENT);
+                    }
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    req.call()
                 }
-                None => req.call(),
+                ("HEAD", None) => {
+                    let mut req = ag.head(&current_url);
+                    if !has_ua {
+                        req = req.header("User-Agent", cookies::USER_AGENT);
+                    }
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    req.call()
+                }
+                ("DELETE", None) => {
+                    let mut req = ag.delete(&current_url);
+                    if !has_ua {
+                        req = req.header("User-Agent", cookies::USER_AGENT);
+                    }
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    req.call()
+                }
+                ("DELETE", Some(bytes)) => {
+                    let mut req = ag.delete(&current_url).force_send_body();
+                    if !has_ua {
+                        req = req.header("User-Agent", cookies::USER_AGENT);
+                    }
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    req.send(bytes)
+                }
+                ("POST", body_opt) => {
+                    let mut req = ag.post(&current_url);
+                    if !has_ua {
+                        req = req.header("User-Agent", cookies::USER_AGENT);
+                    }
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    match body_opt {
+                        Some(bytes) => req.send(bytes),
+                        None => req.send_empty(),
+                    }
+                }
+                ("PUT", body_opt) => {
+                    let mut req = ag.put(&current_url);
+                    if !has_ua {
+                        req = req.header("User-Agent", cookies::USER_AGENT);
+                    }
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    match body_opt {
+                        Some(bytes) => req.send(bytes),
+                        None => req.send_empty(),
+                    }
+                }
+                ("PATCH", body_opt) => {
+                    let mut req = ag.patch(&current_url);
+                    if !has_ua {
+                        req = req.header("User-Agent", cookies::USER_AGENT);
+                    }
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    match body_opt {
+                        Some(bytes) => req.send(bytes),
+                        None => req.send_empty(),
+                    }
+                }
+                _ => {
+                    return Err(LiveError::bad(format!("Unsupported HTTP method '{method}'.")));
+                }
             };
             let (status, location, raw_body) = match resp {
                 Ok(r) => {
-                    let st = r.status();
-                    let loc = r.header("Location").map(String::from);
-                    let mut buf = String::new();
-                    let _ = r.into_reader().take(2 * 1024 * 1024).read_to_string(&mut buf);
-                    (st, loc, buf)
-                }
-                Err(ureq::Error::Status(code, r)) => {
-                    if matches!(code, 301 | 302 | 303 | 307 | 308) {
-                        let loc = r.header("Location").map(String::from);
-                        (code, loc, String::new())
-                    } else if matches!(code, 401 | 403) {
+                    let st = r.status().as_u16();
+                    let loc = r
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    if matches!(st, 401 | 403) {
                         return Err(LiveError::auth(format!(
-                            "Authentication failed (HTTP {code}). Open Microsoft Teams to refresh your session, then try again."
+                            "Authentication failed (HTTP {st}). Open Microsoft Teams to refresh your session, then try again."
                         )));
-                    } else {
+                    }
+                    if st >= 400 {
                         let mut err_body = String::new();
-                        let _ = r.into_reader().take(512).read_to_string(&mut err_body);
+                        let _ = r.into_body().into_reader().take(512).read_to_string(&mut err_body);
                         let safe_body = redact_secrets(err_body.trim(), secrets);
                         let detail = if safe_body.is_empty() {
-                            format!("Microsoft service request failed (HTTP {code}).")
+                            format!("Microsoft service request failed (HTTP {st}).")
                         } else {
-                            format!("Microsoft service request failed (HTTP {code}): {safe_body}")
+                            format!("Microsoft service request failed (HTTP {st}): {safe_body}")
                         };
                         return Err(LiveError::upstream(detail));
                     }
+                    let mut buf = String::new();
+                    if !matches!(st, 301 | 302 | 303 | 307 | 308) {
+                        let _ = r
+                            .into_body()
+                            .into_reader()
+                            .take(2 * 1024 * 1024)
+                            .read_to_string(&mut buf);
+                    }
+                    (st, loc, buf)
                 }
-                Err(ureq::Error::Transport(t)) => {
+                Err(t) => {
                     let reason = redact_secrets(&t.to_string(), secrets);
                     return Err(LiveError::upstream(format!("Request failed: {reason}")));
                 }
             };
 
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                if hop < MAX_REGIONAL_REDIRECTS && matches!(status, 301 | 302 | 307 | 308) {
-                    if let Some(ref loc) = location {
-                        if let Some(next_url) = is_safe_regional_redirect(url, loc) {
-                            current_url = next_url;
-                            continue;
-                        }
-                    }
+                if hop < MAX_REGIONAL_REDIRECTS
+                    && matches!(status, 301 | 302 | 307 | 308)
+                    && let Some(ref loc) = location
+                    && let Some(next_url) = is_safe_regional_redirect(url, loc)
+                {
+                    current_url = next_url;
+                    continue;
                 }
                 let target_hint = location
                     .as_deref()

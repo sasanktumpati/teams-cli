@@ -159,7 +159,9 @@ fn synthetic_leveldb_indexeddb_snappy_and_blob_end_to_end_sync() {
     let blob_dir = src.join(format!("{}.blob", paths::ORIGIN));
     fs::create_dir_all(&ldb).unwrap();
     fs::create_dir_all(blob_dir.join("2/00")).unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", &home);
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+    }
 
     let me_oid = "aaaaaaaa-0000-0000-0000-000000000001";
     let ada_oid = "bbbbbbbb-0000-0000-0000-000000000002";
@@ -393,7 +395,9 @@ fn urlencoding_decode_handles_multibyte_utf8_after_percent() {
 fn fetch_disambiguates_200_char_filenames_and_downloads_over_http() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
 
     let long_stem = "a".repeat(196);
     let first = td.path().join(format!("{long_stem}.pdf"));
@@ -491,15 +495,21 @@ fn df_pk_parser_and_command_timeout() {
 
 #[test]
 fn timeutil_iso_offsets_and_overflow() {
-    assert!(timeutil::parse_when(Some("2026-11-01T14:00Z"), false)
-        .unwrap()
-        .is_some());
-    assert!(timeutil::parse_when(Some("2026-11-01T14:00+05:30"), false)
-        .unwrap()
-        .is_some());
-    assert!(timeutil::parse_when(Some("2026-11-01 14:00+05:30"), false)
-        .unwrap()
-        .is_some());
+    assert!(
+        timeutil::parse_when(Some("2026-11-01T14:00Z"), false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        timeutil::parse_when(Some("2026-11-01T14:00+05:30"), false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        timeutil::parse_when(Some("2026-11-01 14:00+05:30"), false)
+            .unwrap()
+            .is_some()
+    );
     assert!(timeutil::parse_when(Some("9999999999999999w"), false).is_err());
     assert_eq!(
         timeutil::parse_iso_ms("2026-11-01T14:00Z"),
@@ -511,7 +521,9 @@ fn timeutil_iso_offsets_and_overflow() {
 fn backups_detect_corrupt_record_versions_and_bad_restore_file() {
     let _g = env_lock();
     let td = tempfile::tempdir().unwrap();
-    std::env::set_var("TEAMS_CLI_HOME", td.path());
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
 
     let db_path = td.path().join("archive.sqlite3");
     let conn = archive::connect(Some(&db_path)).unwrap();

@@ -30,7 +30,7 @@ jobs:
             rust: stable
             lint: true
           - os: macos-latest
-            rust: "1.89.0"
+            rust: "1.95.0"
             lint: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -8,8 +8,8 @@ pub use auth::{
     bearer_token, create_named_token, extract_host, is_allowed, is_allowed_headers, list_named_tokens,
     prune_expired_tokens, revoke_named_token,
 };
-pub use pool::{FileSig, PoolAcquireError, ReadConnPool, IDLE_CONN_TTL};
-pub use sync_loop::{recover_interrupted_sync_runs, run_sync_subprocess, SyncConfig, SyncFailure, SyncRunner};
+pub use pool::{FileSig, IDLE_CONN_TTL, PoolAcquireError, ReadConnPool};
+pub use sync_loop::{SyncConfig, SyncFailure, SyncRunner, recover_interrupted_sync_runs, run_sync_subprocess};
 
 use crate::json_codec;
 use crate::live::error::LiveError;
@@ -23,7 +23,7 @@ use crate::timeutil;
 use auth::{ApiToken, UNAUTHORIZED_MESSAGE};
 use http::{HttpRequest, LoopbackListener};
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::OsString;
@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use sync_loop::{ensure_migrated_in_subprocess, terminate_active_sync_child, SyncCoordinator, SYNC_CANCELLED};
+use sync_loop::{SYNC_CANCELLED, SyncCoordinator, ensure_migrated_in_subprocess, terminate_active_sync_child};
 use url::Url;
 
 pub const VERSION: &str = crate::VERSION;
@@ -643,33 +643,35 @@ fn spawn_http_worker(
     thread::Builder::new()
         .name(format!("teams-http-{worker_id}"))
         .stack_size(WORKER_STACK_SIZE)
-        .spawn(move || loop {
-            let stream = {
-                let (m, cv) = &*shared;
-                let mut st = m.lock().unwrap_or_else(|p| p.into_inner());
-                loop {
-                    if let Some(s) = st.queue.pop_front() {
-                        break Some(s);
+        .spawn(move || {
+            loop {
+                let stream = {
+                    let (m, cv) = &*shared;
+                    let mut st = m.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if let Some(s) = st.queue.pop_front() {
+                            break Some(s);
+                        }
+                        if st.shutting_down {
+                            st.active_workers = st.active_workers.saturating_sub(1);
+                            break None;
+                        }
+                        st.idle_workers += 1;
+                        let (guard, timeout) = cv.wait_timeout(st, IDLE_CONN_TTL).unwrap_or_else(|p| p.into_inner());
+                        st = guard;
+                        st.idle_workers = st.idle_workers.saturating_sub(1);
+                        if st.queue.is_empty() && (st.shutting_down || timeout.timed_out()) {
+                            st.active_workers = st.active_workers.saturating_sub(1);
+                            break None;
+                        }
                     }
-                    if st.shutting_down {
-                        st.active_workers = st.active_workers.saturating_sub(1);
-                        break None;
-                    }
-                    st.idle_workers += 1;
-                    let (guard, timeout) = cv.wait_timeout(st, IDLE_CONN_TTL).unwrap_or_else(|p| p.into_inner());
-                    st = guard;
-                    st.idle_workers = st.idle_workers.saturating_sub(1);
-                    if st.queue.is_empty() && (st.shutting_down || timeout.timed_out()) {
-                        st.active_workers = st.active_workers.saturating_sub(1);
-                        break None;
-                    }
+                };
+                let Some(stream) = stream else {
+                    break;
+                };
+                if let Ok(Some(req)) = http::read_request_head(stream) {
+                    handle(req, &pool, syncer.as_ref(), &token, &live, &write_sem, log_to_file);
                 }
-            };
-            let Some(stream) = stream else {
-                break;
-            };
-            if let Ok(Some(req)) = http::read_request_head(stream) {
-                handle(req, &pool, syncer.as_ref(), &token, &live, &write_sem, log_to_file);
             }
         })
 }
@@ -820,47 +822,47 @@ fn start_inner(
         .map_err(|e| format!("failed spawning accept thread: {e}"))?;
     threads.push(accept_thread);
 
-    if let (Some(cfg), Some(s)) = (sync, syncer.as_ref()) {
-        if let Some(interval) = cfg.interval {
-            let bg = Arc::clone(s);
-            let stop_bg = Arc::clone(&stop);
-            let pool_bg = Arc::clone(&pool);
-            let sync_interval = Duration::from_secs(interval.max(1));
-            match thread::Builder::new()
-                .name("teams-sync".to_string())
-                .stack_size(WORKER_STACK_SIZE)
-                .spawn(move || {
-                    let mut next_sync = Instant::now();
-                    while !stop_bg.load(Ordering::SeqCst) {
-                        let now = Instant::now();
-                        if now >= next_sync {
-                            let delay = bg.periodic_tick(sync_interval);
-                            pool_bg.reap_idle();
-                            next_sync = Instant::now() + delay;
-                        } else {
-                            pool_bg.reap_idle();
-                        }
-                        if stop_bg.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let until_sync = next_sync.saturating_duration_since(Instant::now());
-                        let sleep_for = if pool_bg.has_idle() {
-                            until_sync.min(IDLE_CONN_TTL)
-                        } else {
-                            until_sync
-                        };
-                        bg.wait_for(sleep_for, &stop_bg);
+    if let (Some(cfg), Some(s)) = (sync, syncer.as_ref())
+        && let Some(interval) = cfg.interval
+    {
+        let bg = Arc::clone(s);
+        let stop_bg = Arc::clone(&stop);
+        let pool_bg = Arc::clone(&pool);
+        let sync_interval = Duration::from_secs(interval.max(1));
+        match thread::Builder::new()
+            .name("teams-sync".to_string())
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn(move || {
+                let mut next_sync = Instant::now();
+                while !stop_bg.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if now >= next_sync {
+                        let delay = bg.periodic_tick(sync_interval);
+                        pool_bg.reap_idle();
+                        next_sync = Instant::now() + delay;
+                    } else {
+                        pool_bg.reap_idle();
                     }
-                }) {
-                Ok(t) => threads.push(t),
-                Err(e) => {
-                    stop.store(true, Ordering::SeqCst);
-                    LoopbackListener::wake(bound);
-                    for t in threads {
-                        let _ = t.join();
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
                     }
-                    return Err(format!("failed spawning sync loop thread: {e}"));
+                    let until_sync = next_sync.saturating_duration_since(Instant::now());
+                    let sleep_for = if pool_bg.has_idle() {
+                        until_sync.min(IDLE_CONN_TTL)
+                    } else {
+                        until_sync
+                    };
+                    bg.wait_for(sleep_for, &stop_bg);
                 }
+            }) {
+            Ok(t) => threads.push(t),
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst);
+                LoopbackListener::wake(bound);
+                for t in threads {
+                    let _ = t.join();
+                }
+                return Err(format!("failed spawning sync loop thread: {e}"));
             }
         }
     }

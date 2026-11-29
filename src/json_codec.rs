@@ -1,7 +1,7 @@
-use serde::ser::{SerializeMap, SerializeSeq};
 use serde::Serialize;
-use serde_json::ser::{Formatter, Serializer};
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde_json::Value;
+use serde_json::ser::{Formatter, Serializer};
 use std::io;
 
 #[derive(Clone, Copy)]
@@ -221,18 +221,18 @@ impl Serialize for FilteredRootRef<'_> {
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let mut m = s.serialize_map(Some(entries.len()))?;
         for (k, v) in entries {
-            if let Value::Object(sub) = v {
-                if has_nested_volatile(self.volatile, k) {
-                    m.serialize_entry(
-                        k,
-                        &FilteredSubObjRef {
-                            parent: k,
-                            map: sub,
-                            volatile: self.volatile,
-                        },
-                    )?;
-                    continue;
-                }
+            if let Value::Object(sub) = v
+                && has_nested_volatile(self.volatile, k)
+            {
+                m.serialize_entry(
+                    k,
+                    &FilteredSubObjRef {
+                        parent: k,
+                        map: sub,
+                        volatile: self.volatile,
+                    },
+                )?;
+                continue;
             }
             m.serialize_entry(k, &SortedRef(v))?;
         }

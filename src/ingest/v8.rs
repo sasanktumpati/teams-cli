@@ -321,10 +321,10 @@ impl<'a> Deserializer<'a> {
                 while self.peek_tag() != Some(K_END_SPARSE_JS_ARRAY) {
                     let k = self.read_object()?;
                     let v = self.read_object()?;
-                    if let Some(idx) = value_to_index(&k) {
-                        if idx < length {
-                            entries.push((idx, v));
-                        }
+                    if let Some(idx) = value_to_index(&k)
+                        && idx < length
+                    {
+                        entries.push((idx, v));
                     }
                 }
                 let _ = self.read_tag()?;
@@ -357,10 +357,10 @@ impl<'a> Deserializer<'a> {
                 while self.peek_tag() != Some(K_END_DENSE_JS_ARRAY) {
                     let k = self.read_object()?;
                     let v = self.read_object()?;
-                    if let Some(idx) = value_to_index(&k) {
-                        if idx < arr.len() {
-                            arr[idx] = v;
-                        }
+                    if let Some(idx) = value_to_index(&k)
+                        && idx < arr.len()
+                    {
+                        arr[idx] = v;
                     }
                 }
                 let _ = self.read_tag()?;
