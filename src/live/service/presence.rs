@@ -22,6 +22,18 @@ fn normalize_availability(raw: &str) -> Result<Option<(&'static str, &'static st
     }
 }
 
+fn normalize_work_location(raw: &str) -> Result<(u8, &'static str), LiveError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "office" | "in-office" => Ok((1, "Office")),
+        "remote" | "wfh" | "home" => Ok((2, "Remote")),
+        "time-off" | "timeoff" | "ooo" | "out-of-office" => Ok((3, "TimeOff")),
+        "clear" | "none" | "unknown" | "reset" => Ok((0, "Unknown")),
+        other => Err(LiveError::bad(format!(
+            "Invalid work location '{other}'. Use one of: office, remote, time-off, clear."
+        ))),
+    }
+}
+
 pub const MAX_PRESENCE_PEOPLE: usize = 50;
 
 fn parse_expiry_iso(raw: Option<&str>) -> Result<Option<String>, LiveError> {
@@ -208,6 +220,50 @@ impl LiveService {
             "status": status,
             "cleared": clear,
             "message": text,
+            "expiresAt": expiry_iso,
+        }))
+    }
+
+    pub fn set_work_location(
+        &self,
+        principal: &Principal,
+        location: &str,
+        expires: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Value, LiveError> {
+        policy::authorize_principal(principal, Action::SetWorkLocation, None)?;
+        let (code, label) = normalize_work_location(location)?;
+        let expiry_iso = if code == 0 { None } else { parse_expiry_iso(expires)? };
+        let auth_check = policy::authorize(principal, Action::SetWorkLocation, None, self.daemon_writes_enabled);
+
+        if dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "applied": false,
+                "location": label,
+                "expiresAt": expiry_iso,
+            }));
+        }
+
+        auth_check?;
+        self.check_write_rate_limit(principal, Action::SetWorkLocation)?;
+
+        let tok = self.session.bearer_token()?;
+        let status = self.track_upstream(presence_client::set_work_location(
+            &self.transport,
+            &tok,
+            code,
+            expiry_iso.as_deref(),
+        ))?;
+        policy::append_audit_entry(principal, Action::SetWorkLocation, None, None, None);
+
+        Ok(json!({
+            "ok": true,
+            "dryRun": false,
+            "applied": true,
+            "status": status,
+            "location": label,
             "expiresAt": expiry_iso,
         }))
     }

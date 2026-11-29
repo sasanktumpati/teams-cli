@@ -445,6 +445,7 @@ fn test_auth_cookies_onedrive_fetch_and_restricted_send() {
                 files: Vec::new(),
                 client_message_id: Some("12345".into()),
                 idempotency_key: None,
+                send_at: None,
                 dry_run: true,
             },
         )
@@ -469,6 +470,7 @@ fn test_auth_cookies_onedrive_fetch_and_restricted_send() {
                 files: Vec::new(),
                 client_message_id: None,
                 idempotency_key: None,
+                send_at: None,
                 dry_run: false,
             },
         )

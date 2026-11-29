@@ -418,6 +418,28 @@ const PinnedOutput = object({
   truncated: boolean(),
 });
 
+const DraftsOutput = object({
+  chat: Chat.optional(),
+  drafts: array(
+    object({
+      draftId: string(),
+      chatId: string().optional(),
+      chatName: string().optional(),
+      chatKind: string().optional(),
+      draftType: string(),
+      scheduled: boolean(),
+      scheduledAt: string().optional(),
+      scheduledAtMs: number().optional(),
+      updatedAt: string().optional(),
+      updatedAtMs: number().optional(),
+      subject: string().optional(),
+      text: string(),
+    }),
+  ),
+  matched: number(),
+  truncated: boolean(),
+});
+
 const SyncRun = object({
   status: string(),
   startedAt: string().optional(),
@@ -538,7 +560,7 @@ every earlier version of edited or deleted messages. Read-only, except \`sync\`.
 - \`person({person})\`: profile, first/last contact, shared chats and files. \`people\` lists everyone.
 - \`attachments\`: files, images and links shared (filter kind, type: "pdf", sender, chat).
 - \`changes({since, what})\`: messages edited or deleted, with their earlier text in history.
-- \`calls\` (missedOnly, person), \`meetings\` (calendar; chatId reads the meeting chat), \`saved\`, \`pinned\`.
+- \`calls\` (missedOnly, person), \`meetings\` (calendar; chatId reads the meeting chat), \`saved\`, \`pinned\`, \`drafts\`.
 - \`records()\` lists raw Teams stores; \`records({source})\` returns their raw JSON. Use only when no typed tool fits.
 - Text is plain: "> Name: ..." lines are quoted replies, @Name is a mention, [file: x] / [image] mark
   attachments (URLs are in attachments).
@@ -773,6 +795,19 @@ export default defineApp({ app: { accounts: { archive: teamsArchive } } }, {
           output: PinnedOutput,
         },
         async (ctx, input) => PinnedOutput.parse(await call(ctx, "/v1/pinned", input)),
+      ),
+
+      drafts: query(
+        {
+          description: "Archived drafts and scheduled messages, most recently updated first.",
+          input: object({
+            chat: string({ description: "Limit to one chat (id or name fragment)" }).optional(),
+            scheduledOnly: boolean({ description: "Only show scheduled messages" }).optional(),
+            limit: limit("50"),
+          }),
+          output: DraftsOutput,
+        },
+        async (ctx, input) => DraftsOutput.parse(await call(ctx, "/v1/drafts", input)),
       ),
 
       records: query(

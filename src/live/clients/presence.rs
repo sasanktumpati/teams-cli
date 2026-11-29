@@ -80,3 +80,21 @@ pub fn publish_status_message(
     let resp = transport.request_json("PUT", &url, &[("Authorization", &auth)], Some(&payload), &[&tok.token])?;
     Ok(resp.status)
 }
+
+pub fn set_work_location(
+    transport: &Transport,
+    tok: &TeamsBearerToken,
+    location_code: u8,
+    expiry_iso: Option<&str>,
+) -> Result<u16, LiveError> {
+    let url = format!("{}/v1/me/workLocation/", base(transport));
+    let auth = bearer_header(tok);
+    let mut payload = json!({
+        "location": location_code,
+    });
+    if let Some(exp) = expiry_iso {
+        payload["expirationTime"] = Value::String(exp.to_string());
+    }
+    let resp = transport.request_json("PUT", &url, &[("Authorization", &auth)], Some(&payload), &[&tok.token])?;
+    Ok(resp.status)
+}

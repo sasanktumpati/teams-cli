@@ -14,6 +14,7 @@ pub const FEED: &str = "activity-manager/feed-items";
 pub const CALLS: &str = "call-history-manager/call-history";
 pub const CALENDAR: &str = "calendar/calendar";
 pub const SAVED: &str = "streams-replychain-manager/saved";
+pub const DRAFTS: &str = "streams-replychain-manager/drafts";
 pub const PINNED: &[&str] = &[
     "channel-info-pane-manager/pinnedchannelmessages",
     "chat-info-pane-manager/pinned-messages-store",
@@ -1577,4 +1578,107 @@ pub fn pinned(conn: &Connection, chat: Option<&str>, limit: usize) -> Result<Val
     }
     let (shown, total) = page_items(out, "timeMs", limit);
     Ok(json!({"chat": chat_json, "pinned": shown, "matched": total, "truncated": total > shown.len()}))
+}
+
+pub fn draft_conversation_id(conn: &Connection, draft_id: &str) -> Option<String> {
+    let key = format!("48:drafts/{draft_id}");
+    let raw = conn
+        .query_row(
+            "SELECT data FROM record_versions WHERE source = ?1 AND record_key = ?2 ORDER BY id DESC LIMIT 1",
+            rusqlite::params![DRAFTS, key],
+            |r| Ok(archive::decode_record_ref(r.get_ref(0)?).ok()),
+        )
+        .ok()
+        .flatten()?;
+    let chain = as_obj(Some(&raw))?;
+    let mm = chain.get("messageMap").and_then(Value::as_object)?;
+    for mv in mm.values() {
+        let Some(m) = as_obj(Some(mv)) else { continue };
+        let props = as_obj(m.get("properties")).unwrap_or_default();
+        let act = as_obj(props.get("activity")).unwrap_or_default();
+        if let Some(cid) = non_empty_str(act.get("sourceThreadId")) {
+            return Some(cid);
+        }
+    }
+    None
+}
+
+pub fn drafts(conn: &Connection, chat: Option<&str>, scheduled_only: bool, limit: usize) -> Result<Value, ApiError> {
+    let (chat_json, chat_id) = if let Some(c) = chat.filter(|s| !s.is_empty()) {
+        let (r, _) = api::resolve_chat(conn, c)?;
+        (r.to_json(), Some(r.id))
+    } else {
+        (Value::Null, None)
+    };
+    let look = Lookup::new(conn)?;
+    let mut out = Vec::new();
+    for (_, key, data) in latest(conn, &[DRAFTS])? {
+        let Some(chain) = as_obj(Some(&data)) else { continue };
+        let Some(mm) = chain.get("messageMap").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for mv in mm.values() {
+            let Some(m) = as_obj(Some(mv)) else { continue };
+            let props = as_obj(m.get("properties")).unwrap_or_default();
+            let act = as_obj(props.get("activity")).unwrap_or_default();
+            let draft_id = non_empty_str(m.get("id"))
+                .or_else(|| non_empty_str(chain.get("replyChainId")))
+                .unwrap_or_else(|| key.strip_prefix("48:drafts/").unwrap_or(&key).to_string());
+            let cid = non_empty_str(act.get("sourceThreadId")).or_else(|| {
+                draft_id
+                    .strip_prefix("-4.")
+                    .filter(|s| s.starts_with("19:") || *s == "48:notes")
+                    .map(String::from)
+            });
+            if let Some(ref want) = chat_id {
+                if cid.as_deref() != Some(want.as_str()) {
+                    continue;
+                }
+            }
+            let draft_type = non_empty_str(m.get("draftType")).unwrap_or_else(|| "RegularDraft".to_string());
+            let details = as_obj(m.get("draftDetails")).unwrap_or_default();
+            let client_props = as_obj(details.get("clientDraftProperties")).unwrap_or_default();
+            let sched_ms = props
+                .get("sendAt")
+                .and_then(to_ms)
+                .or_else(|| details.get("sendAt").and_then(to_ms))
+                .or_else(|| client_props.get("scheduledSendTime").and_then(to_ms));
+            let is_scheduled = draft_type.eq_ignore_ascii_case("ScheduledDraft") || sched_ms.is_some();
+            if scheduled_only && !is_scheduled {
+                continue;
+            }
+            let mtype = non_empty_str(m.get("messageType")).unwrap_or_else(|| "RichText/Html".to_string());
+            let raw_content = non_empty_str(m.get("content")).unwrap_or_default();
+            let text = if raw_content.is_empty() {
+                String::new()
+            } else {
+                render_text(&mtype, &raw_content, &Value::Null, &|mri| look.name_of(mri)).1
+            };
+            let subject = non_empty_str(props.get("subject"));
+            if text.trim().is_empty() && subject.is_none() && !is_scheduled {
+                continue;
+            }
+            let updated_ms = props
+                .get("timestamp")
+                .and_then(to_ms)
+                .or_else(|| m.get("originalArrivalTime").and_then(ms))
+                .or_else(|| chain.get("originalArrivalTime").and_then(ms));
+            out.push(json!({
+                "draftId": draft_id,
+                "chatId": cid,
+                "chatName": look.chat_name(cid.as_deref()),
+                "chatKind": look.chat_kind(cid.as_deref()),
+                "draftType": draft_type,
+                "scheduled": is_scheduled,
+                "scheduledAt": iso(sched_ms),
+                "scheduledAtMs": sched_ms,
+                "updatedAt": iso(updated_ms),
+                "updatedAtMs": updated_ms,
+                "subject": subject,
+                "text": text,
+            }));
+        }
+    }
+    let (shown, total) = page_items(out, "updatedAtMs", limit);
+    Ok(json!({"chat": chat_json, "drafts": shown, "matched": total, "truncated": total > shown.len()}))
 }

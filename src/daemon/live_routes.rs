@@ -4,8 +4,9 @@ use crate::live::error::LiveError;
 use crate::live::policy::{Action, Principal, Scope};
 use crate::live::service::chats::{ChatStateRequest, CreateChatRequest, MemberChangeRequest, RenameChatRequest};
 use crate::live::service::messages::{
-    EditMessageRequest, ForwardMessageRequest, MediaUpload, MessageActionRequest, ReactMessageRequest,
-    SendMessageRequest, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE,
+    DeleteDraftRequest, DraftRequest, EditMessageRequest, FileUpload, ForwardMessageRequest, MediaUpload,
+    MessageActionRequest, ReactMessageRequest, ReminderRequest, SendMessageRequest, MAX_FILES_PER_MESSAGE,
+    MAX_IMAGES_PER_MESSAGE,
 };
 use crate::live::service::{ArchiveSource, LiveService};
 use base64::Engine;
@@ -50,6 +51,80 @@ struct SendBody {
     files: Vec<InlineMediaBody>,
     #[serde(default)]
     client_message_id: Option<String>,
+    #[serde(default)]
+    send_at: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReminderBody {
+    #[serde(default)]
+    chat: Option<String>,
+    message_id: String,
+    at: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DraftCreateBody {
+    target: String,
+    text: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    importance: Option<String>,
+    #[serde(default)]
+    mentions: Vec<String>,
+    #[serde(default)]
+    send_at: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DraftUpdateBody {
+    draft_id: String,
+    target: String,
+    text: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    importance: Option<String>,
+    #[serde(default)]
+    mentions: Vec<String>,
+    #[serde(default)]
+    send_at: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DraftDeleteBody {
+    draft_id: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SetWorkLocationBody {
+    location: String,
+    #[serde(default)]
+    expires: Option<String>,
     #[serde(default)]
     dry_run: bool,
 }
@@ -177,9 +252,16 @@ pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
         ("POST", "/v1/live/messages/unpin") => Some((Action::Unpin.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/messages/save") => Some((Action::Save.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/messages/unsave") => Some((Action::Unsave.required_scope(), true, SMALL_JSON_BODY_CAP)),
+        ("POST", "/v1/live/messages/remind") => Some((Action::SetReminder.required_scope(), true, SMALL_JSON_BODY_CAP)),
+        ("POST", "/v1/live/messages/unremind") => {
+            Some((Action::DeleteReminder.required_scope(), true, SMALL_JSON_BODY_CAP))
+        }
         ("POST", "/v1/live/messages/forward") => {
             Some((Action::ForwardMessage.required_scope(), true, SMALL_JSON_BODY_CAP))
         }
+        ("POST", "/v1/live/drafts/create") => Some((Action::CreateDraft.required_scope(), true, SMALL_JSON_BODY_CAP)),
+        ("POST", "/v1/live/drafts/update") => Some((Action::UpdateDraft.required_scope(), true, SMALL_JSON_BODY_CAP)),
+        ("POST", "/v1/live/drafts/delete") => Some((Action::DeleteDraft.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/chats/create") => Some((Action::CreateChat.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/chats/rename") => Some((Action::RenameChat.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/chats/add-member") => Some((Action::AddMember.required_scope(), true, SMALL_JSON_BODY_CAP)),
@@ -193,6 +275,9 @@ pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
         ("POST", "/v1/live/presence/set") => Some((Action::SetPresence.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/presence/message") => {
             Some((Action::SetStatusMessage.required_scope(), true, SMALL_JSON_BODY_CAP))
+        }
+        ("POST", "/v1/live/presence/location") => {
+            Some((Action::SetWorkLocation.required_scope(), true, SMALL_JSON_BODY_CAP))
         }
         _ => None,
     }
@@ -315,7 +400,10 @@ pub fn dispatch(
             }
             let mut total_decoded = 0usize;
             let images = decode_media(b.images, &mut total_decoded)?;
-            let files = decode_media(b.files, &mut total_decoded)?;
+            let files: Vec<FileUpload> = decode_media(b.files, &mut total_decoded)?
+                .into_iter()
+                .map(|m| FileUpload::from_bytes(m.filename, m.content_type, m.bytes))
+                .collect();
             live.send_message(
                 archive,
                 principal,
@@ -332,6 +420,7 @@ pub fn dispatch(
                     files,
                     client_message_id: b.client_message_id,
                     idempotency_key,
+                    send_at: b.send_at,
                     dry_run: b.dry_run,
                 },
             )
@@ -441,6 +530,87 @@ pub fn dispatch(
                     dry_run: b.dry_run,
                 },
                 false,
+            )
+        }
+        ("POST", "/v1/live/messages/remind") => {
+            let b: ReminderBody = parse_json_body(body)?;
+            live.set_reminder(
+                archive,
+                principal,
+                ReminderRequest {
+                    chat: b.chat,
+                    message_id: b.message_id,
+                    remind_at: Some(b.at),
+                    dry_run: b.dry_run,
+                },
+            )
+        }
+        ("POST", "/v1/live/messages/unremind") => {
+            let b: MessageActionBody = parse_json_body(body)?;
+            live.set_reminder(
+                archive,
+                principal,
+                ReminderRequest {
+                    chat: b.chat,
+                    message_id: b.message_id,
+                    remind_at: None,
+                    dry_run: b.dry_run,
+                },
+            )
+        }
+        ("POST", "/v1/live/drafts/create") => {
+            let b: DraftCreateBody = parse_json_body(body)?;
+            let format = parse_format(b.format.as_deref())?;
+            let importance = parse_importance(b.importance.as_deref())?;
+            live.save_draft(
+                archive,
+                principal,
+                DraftRequest {
+                    draft_id: None,
+                    target: b.target,
+                    text: b.text,
+                    format,
+                    reply_to: b.reply_to,
+                    subject: b.subject,
+                    importance,
+                    mentions: b.mentions,
+                    send_at: b.send_at,
+                    idempotency_key,
+                    dry_run: b.dry_run,
+                },
+            )
+        }
+        ("POST", "/v1/live/drafts/update") => {
+            let b: DraftUpdateBody = parse_json_body(body)?;
+            let format = parse_format(b.format.as_deref())?;
+            let importance = parse_importance(b.importance.as_deref())?;
+            live.save_draft(
+                archive,
+                principal,
+                DraftRequest {
+                    draft_id: Some(b.draft_id),
+                    target: b.target,
+                    text: b.text,
+                    format,
+                    reply_to: b.reply_to,
+                    subject: b.subject,
+                    importance,
+                    mentions: b.mentions,
+                    send_at: b.send_at,
+                    idempotency_key,
+                    dry_run: b.dry_run,
+                },
+            )
+        }
+        ("POST", "/v1/live/drafts/delete") => {
+            let b: DraftDeleteBody = parse_json_body(body)?;
+            live.delete_draft(
+                archive,
+                principal,
+                DeleteDraftRequest {
+                    draft_id: b.draft_id,
+                    dry_run: b.dry_run,
+                },
             )
         }
         ("POST", "/v1/live/messages/forward") => {
@@ -571,6 +741,10 @@ pub fn dispatch(
                 b.expires.as_deref(),
                 b.dry_run,
             )
+        }
+        ("POST", "/v1/live/presence/location") => {
+            let b: SetWorkLocationBody = parse_json_body(body)?;
+            live.set_work_location(principal, &b.location, b.expires.as_deref(), b.dry_run)
         }
         _ => Err(LiveError::not_found(format!("No live route {method} {path}"))),
     }

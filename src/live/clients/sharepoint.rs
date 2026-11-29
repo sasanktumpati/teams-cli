@@ -3,8 +3,38 @@ use crate::live::refs::UploadedFile;
 use crate::live::session::SharePointSession;
 use crate::live::transport::{Transport, WRITE_TIMEOUT};
 use serde_json::{json, Value};
+use std::io::{Cursor, Read};
+use std::time::{Duration, Instant};
 
 pub const MAX_SIMPLE_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const CHUNK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 250 * 1024 * 1024 * 1024;
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
+const DIGEST_REFRESH_SECS: u64 = 15 * 60;
+
+fn random_uuid_v4() -> Result<String, LiveError> {
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).map_err(|e| LiveError::internal(format!("Could not generate upload id: {e}")))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
+}
+
+fn read_chunk_exact<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, LiveError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(LiveError::bad(format!("Failed reading upload stream: {e}"))),
+        }
+    }
+    Ok(filled)
+}
 
 fn encode_odata_string(s: &str) -> String {
     let escaped = s.replace('\'', "''");
@@ -111,7 +141,7 @@ fn create_share_link(
 ) -> (Option<String>, Option<String>) {
     let enc_file = encode_odata_string(server_relative_url);
     let url = format!(
-        "{}/_api/web/GetFileByServerRelativeUrl('{enc_file}')/ListItemAllFields/ShareLink",
+        "{}/_api/web/GetFileByServerRelativePath(decodedurl='{enc_file}')/ListItemAllFields/ShareLink",
         site_url.trim_end_matches('/')
     );
     let body = json!({
@@ -173,14 +203,24 @@ pub fn upload_file(
     filename: &str,
     bytes: &[u8],
 ) -> Result<UploadedFile, LiveError> {
-    if bytes.is_empty() {
+    let mut cursor = Cursor::new(bytes);
+    upload_file_reader(transport, sp, channel_folder, filename, bytes.len() as u64, &mut cursor)
+}
+
+pub fn upload_file_reader<R: Read>(
+    transport: &Transport,
+    sp: &SharePointSession,
+    channel_folder: Option<&str>,
+    filename: &str,
+    total_bytes: u64,
+    reader: &mut R,
+) -> Result<UploadedFile, LiveError> {
+    if total_bytes == 0 {
         return Err(LiveError::bad(format!("File '{filename}' is empty.")));
     }
-    if bytes.len() > MAX_SIMPLE_FILE_BYTES {
+    if total_bytes > MAX_FILE_BYTES {
         return Err(LiveError::bad(format!(
-            "File '{filename}' is {} bytes (max {} bytes for upload).",
-            bytes.len(),
-            MAX_SIMPLE_FILE_BYTES
+            "File '{filename}' is {total_bytes} bytes (max {MAX_FILE_BYTES} bytes for SharePoint/OneDrive upload)."
         )));
     }
 
@@ -219,27 +259,175 @@ pub fn upload_file(
         (origin, site, folder)
     };
 
-    let digest = fetch_digest(transport, &site_url, cookie_header)?;
+    let mut digest = fetch_digest(transport, &site_url, cookie_header)?;
+    let mut digest_at = Instant::now();
     let enc_folder = encode_odata_string(&folder_rel);
     let enc_file = encode_odata_string(filename);
-    let upload_url = format!(
-        "{}/_api/web/GetFolderByServerRelativeUrl('{enc_folder}')/Files/add(url='{enc_file}',overwrite=true)",
+    let add_url = format!(
+        "{}/_api/web/GetFolderByServerRelativePath(decodedurl='{enc_folder}')/Files/AddUsingPath(decodedurl='{enc_file}',overwrite=true)",
         site_url.trim_end_matches('/')
     );
-    let resp = transport.request_bytes(
-        "POST",
-        &upload_url,
-        &[
-            ("Cookie", cookie_header),
-            ("Accept", "application/json;odata=nometadata"),
-            ("X-RequestDigest", &digest),
-        ],
-        Some(bytes),
-        &[cookie_header],
-        WRITE_TIMEOUT,
-    )?;
 
-    let body_json = resp.json().unwrap_or(Value::Null);
+    let (body_json, uploaded_bytes) = if total_bytes <= MAX_SIMPLE_FILE_BYTES as u64 {
+        let mut buf = vec![0u8; total_bytes as usize];
+        let n = read_chunk_exact(reader, &mut buf)?;
+        buf.truncate(n);
+        if buf.is_empty() {
+            return Err(LiveError::bad(format!("File '{filename}' is empty.")));
+        }
+        let resp = transport.request_bytes(
+            "POST",
+            &add_url,
+            &[
+                ("Cookie", cookie_header),
+                ("Accept", "application/json;odata=nometadata"),
+                ("X-RequestDigest", &digest),
+            ],
+            Some(&buf),
+            &[cookie_header],
+            WRITE_TIMEOUT,
+        )?;
+        (resp.json().unwrap_or(Value::Null), buf.len() as u64)
+    } else {
+        let stub_resp = transport.request_bytes(
+            "POST",
+            &add_url,
+            &[
+                ("Cookie", cookie_header),
+                ("Accept", "application/json;odata=nometadata"),
+                ("X-RequestDigest", &digest),
+            ],
+            Some(b""),
+            &[cookie_header],
+            WRITE_TIMEOUT,
+        )?;
+        let stub_json = stub_resp.json().unwrap_or(Value::Null);
+        let stub_server_rel = stub_json
+            .get("ServerRelativeUrl")
+            .or_else(|| stub_json.get("serverRelativeUrl"))
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("{}/{filename}", folder_rel.trim_end_matches('/')));
+        let enc_file_rel = encode_odata_string(&stub_server_rel);
+        let file_base = format!(
+            "{}/_api/web/GetFileByServerRelativePath(decodedurl='{enc_file_rel}')",
+            site_url.trim_end_matches('/')
+        );
+        let upload_id = random_uuid_v4()?;
+        let first_cap = if total_bytes <= CHUNK_SIZE_BYTES as u64 {
+            (total_bytes / 2).max(1) as usize
+        } else {
+            CHUNK_SIZE_BYTES
+        };
+        let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+        let mut offset: u64 = 0;
+        let mut started = false;
+        let mut final_json: Option<Value> = None;
+
+        let cancel_upload = |digest_now: &str| {
+            let cancel_url = format!("{file_base}/CancelUpload(uploadId=guid'{upload_id}')");
+            let _ = transport.request_bytes(
+                "POST",
+                &cancel_url,
+                &[
+                    ("Cookie", cookie_header),
+                    ("Accept", "application/json;odata=nometadata"),
+                    ("X-RequestDigest", digest_now),
+                ],
+                Some(b""),
+                &[cookie_header],
+                WRITE_TIMEOUT,
+            );
+        };
+
+        let mut limited = reader.take(total_bytes);
+        while offset < total_bytes {
+            if digest_at.elapsed() >= Duration::from_secs(DIGEST_REFRESH_SECS) {
+                if let Ok(fresh) = fetch_digest(transport, &site_url, cookie_header) {
+                    digest = fresh;
+                    digest_at = Instant::now();
+                }
+            }
+            let remaining = total_bytes - offset;
+            let cap = if !started {
+                first_cap.min(remaining as usize)
+            } else {
+                CHUNK_SIZE_BYTES.min(remaining as usize)
+            };
+            let n = match read_chunk_exact(&mut limited, &mut buf[..cap]) {
+                Ok(n) => n,
+                Err(e) => {
+                    if started {
+                        cancel_upload(&digest);
+                    }
+                    return Err(e);
+                }
+            };
+            if n == 0 {
+                if started {
+                    let finish_url =
+                        format!("{file_base}/FinishUpload(uploadId=guid'{upload_id}',fileOffset={offset})");
+                    let resp = transport.request_bytes(
+                        "POST",
+                        &finish_url,
+                        &[
+                            ("Cookie", cookie_header),
+                            ("Accept", "application/json;odata=nometadata"),
+                            ("X-RequestDigest", &digest),
+                        ],
+                        Some(b""),
+                        &[cookie_header],
+                        CHUNK_TIMEOUT,
+                    )?;
+                    final_json = Some(resp.json().unwrap_or(Value::Null));
+                }
+                break;
+            }
+            let chunk = &buf[..n];
+            let is_last = offset + (n as u64) >= total_bytes;
+            let chunk_url = if !started {
+                format!("{file_base}/StartUpload(uploadId=guid'{upload_id}')")
+            } else if is_last {
+                format!("{file_base}/FinishUpload(uploadId=guid'{upload_id}',fileOffset={offset})")
+            } else {
+                format!("{file_base}/ContinueUpload(uploadId=guid'{upload_id}',fileOffset={offset})")
+            };
+            let resp = match transport.request_bytes(
+                "POST",
+                &chunk_url,
+                &[
+                    ("Cookie", cookie_header),
+                    ("Accept", "application/json;odata=nometadata"),
+                    ("X-RequestDigest", &digest),
+                ],
+                Some(chunk),
+                &[cookie_header],
+                CHUNK_TIMEOUT,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    if started {
+                        cancel_upload(&digest);
+                    }
+                    return Err(e);
+                }
+            };
+            if !started {
+                started = true;
+            }
+            offset += n as u64;
+            if is_last {
+                final_json = Some(resp.json().unwrap_or(Value::Null));
+            }
+        }
+
+        let merged = match final_json {
+            Some(v) if v.get("UniqueId").or_else(|| v.get("uniqueId")).is_some() => v,
+            _ => stub_json,
+        };
+        (merged, offset)
+    };
+
     let item_id = body_json
         .get("UniqueId")
         .or_else(|| body_json.get("uniqueId"))
@@ -281,6 +469,6 @@ pub fn upload_file(
         share_url,
         share_id,
         is_channel,
-        size_bytes: bytes.len(),
+        size_bytes: uploaded_bytes,
     })
 }

@@ -397,6 +397,12 @@ fn dispatch_get(
             api::as_int(gs("limit"), 50, "limit")?,
         ),
         "/v1/pinned" => views::pinned(conn, gs("chat"), api::as_int(gs("limit"), 50, "limit")?),
+        "/v1/drafts" => views::drafts(
+            conn,
+            gs("chat"),
+            api::as_bool(gs("scheduledOnly")),
+            api::as_int(gs("limit"), 50, "limit")?,
+        ),
         _ => Err(ApiError::with_status("not_found", format!("No route GET {path}"), 404)),
     }
 }

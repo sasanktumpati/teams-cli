@@ -408,7 +408,9 @@ fn complete_for_arg(path: &[String], arg: &Arg, current: &str, shell: &str) -> C
     let p1 = path.get(1).map(String::as_str).unwrap_or("");
 
     let (items, file_mode) = if matches!(long, Some("chat" | "chats" | "from-chat"))
-        || (long.is_none() && (matches!(id, "chat" | "to_chat") || (p0 == "message" && p1 == "send" && id == "target")))
+        || (long.is_none()
+            && (matches!(id, "chat" | "to_chat")
+                || (p0 == "message" && matches!(p1, "send" | "draft") && id == "target")))
     {
         (complete_chats(), FileMode::NoFiles)
     } else if matches!(long, Some("from" | "member" | "with" | "mention"))
@@ -423,7 +425,7 @@ fn complete_for_arg(path: &[String], arg: &Arg, current: &str, shell: &str) -> C
         (complete_times(), FileMode::NoFiles)
     } else if long == Some("expires") {
         (complete_expires(), FileMode::NoFiles)
-    } else if long == Some("for") {
+    } else if matches!(long, Some("for" | "at")) || (long.is_none() && id == "at") {
         (complete_presence_durations(), FileMode::NoFiles)
     } else if long == Some("type") && p0 == "file" {
         (complete_file_types(), FileMode::NoFiles)

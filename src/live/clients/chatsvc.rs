@@ -228,6 +228,137 @@ pub fn set_saved(transport: &Transport, tok: &SkypeToken, target: &MessageRef, s
     Ok(resp.status)
 }
 
+pub fn set_reminder(
+    transport: &Transport,
+    tok: &SkypeToken,
+    target: &MessageRef,
+    remind_at_ms: Option<i64>,
+) -> Result<u16, LiveError> {
+    let conv_seg = percent_encode_conv(&target.conversation_id);
+    let root_id = target.thread_root.as_deref().unwrap_or(&target.message_id);
+    let root_seg = percent_encode_segment(root_id);
+    let url = format!(
+        "{}/users/ME/conversations/{conv_seg}/rcmetadata/{root_seg}",
+        chatsvc_base(transport, &tok.region)
+    );
+    let mid_val: Value = target
+        .message_id
+        .parse::<i64>()
+        .map(Value::from)
+        .unwrap_or_else(|_| Value::String(target.message_id.clone()));
+    let body = match remind_at_ms {
+        Some(ms) => json!({ "r": ms, "mid": mid_val }),
+        None => json!({ "dr": true, "mid": mid_val }),
+    };
+    let auth = auth_header(tok);
+    let resp = transport.request_json("PUT", &url, &[("Authentication", &auth)], Some(&body), &[&tok.token])?;
+    Ok(resp.status)
+}
+
+fn build_draft_envelope(
+    conv_id: &str,
+    reply_to: Option<&str>,
+    send_at_ms: Option<i64>,
+    message_payload: &Value,
+) -> Value {
+    let inner_thread_id = match reply_to.filter(|s| !s.is_empty()) {
+        Some(rt) => format!("{conv_id};messageid={rt}"),
+        None => conv_id.to_string(),
+    };
+    match send_at_ms {
+        Some(ms) => json!({
+            "draftDetails": { "sendAt": ms.to_string() },
+            "draftType": "ScheduledDraft",
+            "innerThreadId": inner_thread_id,
+            "message": message_payload,
+        }),
+        None => json!({
+            "draftType": "RegularDraft",
+            "innerThreadId": inner_thread_id,
+            "message": message_payload,
+        }),
+    }
+}
+
+pub fn create_draft(
+    transport: &Transport,
+    tok: &SkypeToken,
+    conv_id: &str,
+    reply_to: Option<&str>,
+    send_at_ms: Option<i64>,
+    message_payload: &Value,
+) -> Result<(u16, Option<String>), LiveError> {
+    let url = format!("{}/users/ME/drafts", chatsvc_base(transport, &tok.region));
+    let payload = build_draft_envelope(conv_id, reply_to, send_at_ms, message_payload);
+    let auth = auth_header(tok);
+    let resp = transport.request_json(
+        "POST",
+        &url,
+        &[("Authentication", &auth)],
+        Some(&payload),
+        &[&tok.token],
+    )?;
+    let draft_id = resp
+        .json()
+        .and_then(|v| {
+            v.get("id")
+                .or_else(|| v.get("messageId"))
+                .or_else(|| v.get("OriginalArrivalTime"))
+                .or_else(|| v.get("originalArrivalTime"))
+                .or_else(|| v.get("message").and_then(|m| m.get("id")))
+                .and_then(|x| {
+                    if x.is_null() || x.is_boolean() {
+                        None
+                    } else if let Some(s) = x.as_str() {
+                        Some(s.to_string())
+                    } else {
+                        Some(x.to_string())
+                    }
+                })
+        })
+        .or_else(|| {
+            resp.location.as_deref().and_then(|loc| {
+                let clean = loc.split(['?', '#']).next().unwrap_or(loc);
+                clean
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(crate::live::cookies::urlencoding_decode)
+            })
+        });
+    Ok((resp.status, draft_id))
+}
+
+pub fn update_draft(
+    transport: &Transport,
+    tok: &SkypeToken,
+    draft_id: &str,
+    conv_id: &str,
+    reply_to: Option<&str>,
+    send_at_ms: Option<i64>,
+    message_payload: &Value,
+) -> Result<u16, LiveError> {
+    let id_seg = percent_encode_segment(draft_id);
+    let url = format!("{}/users/ME/drafts/{id_seg}", chatsvc_base(transport, &tok.region));
+    let mut msg = message_payload.clone();
+    if let Some(obj) = msg.as_object_mut() {
+        obj.insert("id".to_string(), Value::String(draft_id.to_string()));
+    }
+    let payload = build_draft_envelope(conv_id, reply_to, send_at_ms, &msg);
+    let auth = auth_header(tok);
+    let resp = transport.request_json("PUT", &url, &[("Authentication", &auth)], Some(&payload), &[&tok.token])?;
+    Ok(resp.status)
+}
+
+pub fn delete_draft(transport: &Transport, tok: &SkypeToken, draft_id: &str) -> Result<u16, LiveError> {
+    let id_seg = percent_encode_segment(draft_id);
+    let url = format!("{}/users/ME/drafts/{id_seg}", chatsvc_base(transport, &tok.region));
+    let auth = auth_header(tok);
+    let resp = transport.request_json("DELETE", &url, &[("Authentication", &auth)], None, &[&tok.token])?;
+    Ok(resp.status)
+}
+
 pub fn set_consumption_horizon(
     transport: &Transport,
     tok: &SkypeToken,

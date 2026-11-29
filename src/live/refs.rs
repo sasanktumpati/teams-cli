@@ -81,5 +81,5 @@ pub struct UploadedFile {
     pub share_url: Option<String>,
     pub share_id: Option<String>,
     pub is_channel: bool,
-    pub size_bytes: usize,
+    pub size_bytes: u64,
 }

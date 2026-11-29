@@ -7,6 +7,8 @@ use crate::live::service::{resolve_scope, ArchiveSource, LiveService};
 use crate::query::resolve::{self, Strictness};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::fs::File;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 static REPLY_TO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+$").unwrap());
@@ -22,6 +24,44 @@ pub struct MediaUpload {
 }
 
 #[derive(Debug, Clone)]
+pub enum FileSource {
+    Bytes(Vec<u8>),
+    Path { path: PathBuf, size_bytes: u64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct FileUpload {
+    pub filename: String,
+    pub content_type: String,
+    pub source: FileSource,
+}
+
+impl FileUpload {
+    pub fn from_bytes(filename: String, content_type: String, bytes: Vec<u8>) -> Self {
+        Self {
+            filename,
+            content_type,
+            source: FileSource::Bytes(bytes),
+        }
+    }
+
+    pub fn from_path(filename: String, content_type: String, path: PathBuf, size_bytes: u64) -> Self {
+        Self {
+            filename,
+            content_type,
+            source: FileSource::Path { path, size_bytes },
+        }
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        match &self.source {
+            FileSource::Bytes(b) => b.len() as u64,
+            FileSource::Path { size_bytes, .. } => *size_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SendMessageRequest {
     pub target: String,
     pub text: String,
@@ -32,9 +72,39 @@ pub struct SendMessageRequest {
     pub importance: Importance,
     pub mentions: Vec<String>,
     pub images: Vec<MediaUpload>,
-    pub files: Vec<MediaUpload>,
+    pub files: Vec<FileUpload>,
     pub client_message_id: Option<String>,
     pub idempotency_key: Option<String>,
+    pub send_at: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReminderRequest {
+    pub chat: Option<String>,
+    pub message_id: String,
+    pub remind_at: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DraftRequest {
+    pub draft_id: Option<String>,
+    pub target: String,
+    pub text: String,
+    pub format: BodyFormat,
+    pub reply_to: Option<String>,
+    pub subject: Option<String>,
+    pub importance: Importance,
+    pub mentions: Vec<String>,
+    pub send_at: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteDraftRequest {
+    pub draft_id: String,
     pub dry_run: bool,
 }
 
@@ -74,7 +144,7 @@ pub struct ForwardMessageRequest {
     pub dry_run: bool,
 }
 
-fn validate_uploads(images: &[MediaUpload], files: &[MediaUpload]) -> Result<(), LiveError> {
+fn validate_uploads(images: &[MediaUpload], files: &[FileUpload]) -> Result<(), LiveError> {
     if images.len() > MAX_IMAGES_PER_MESSAGE {
         return Err(LiveError::bad(format!(
             "Too many images ({}; max {MAX_IMAGES_PER_MESSAGE} per message).",
@@ -106,18 +176,35 @@ fn validate_uploads(images: &[MediaUpload], files: &[MediaUpload]) -> Result<(),
         }
     }
     for f in files {
-        if f.bytes.is_empty() {
+        let size = f.size_bytes();
+        if size == 0 {
             return Err(LiveError::bad(format!("File '{}' is empty.", f.filename)));
         }
-        if f.bytes.len() > sharepoint::MAX_SIMPLE_FILE_BYTES {
+        if size > sharepoint::MAX_FILE_BYTES {
             return Err(LiveError::bad(format!(
                 "File '{}' exceeds max size of {} bytes.",
                 f.filename,
-                sharepoint::MAX_SIMPLE_FILE_BYTES
+                sharepoint::MAX_FILE_BYTES
             )));
         }
     }
     Ok(())
+}
+
+fn parse_future_time_ms(raw: &str, label: &str) -> Result<i64, LiveError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("never") {
+        return Err(LiveError::bad(format!(
+            "{label} requires a future time (e.g. 30m, 2h, 1d, or 2026-12-01T09:00)."
+        )));
+    }
+    crate::timeutil::parse_expiry(Some(trimmed))
+        .map_err(LiveError::bad)?
+        .ok_or_else(|| {
+            LiveError::bad(format!(
+                "{label} requires a future time (e.g. 30m, 2h, 1d, or 2026-12-01T09:00)."
+            ))
+        })
 }
 
 impl LiveService {
@@ -127,7 +214,16 @@ impl LiveService {
         principal: &Principal,
         req: SendMessageRequest,
     ) -> Result<Value, LiveError> {
-        policy::authorize_principal(principal, Action::SendMessage, None)?;
+        let send_at_ms = match req.send_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_future_time_ms(raw, "sendAt")?),
+            None => None,
+        };
+        let action = if send_at_ms.is_some() {
+            Action::ScheduleMessage
+        } else {
+            Action::SendMessage
+        };
+        policy::authorize_principal(principal, action, None)?;
         if !principal.is_cli && req.format == BodyFormat::Html {
             return Err(LiveError::bad(
                 "Raw HTML mode is CLI-only; use plain or markdown over HTTP.",
@@ -154,7 +250,12 @@ impl LiveService {
         let scope = resolve_scope(principal);
         let (resolved, display_name, mentions, quote) = archive.with_conn(|conn| {
             let (chat, _) = resolve::resolve_chat_scoped(conn, &req.target, Strictness::Strict, scope)?;
-            policy::authorize_principal(principal, Action::SendMessage, Some(&chat.id))?;
+            policy::authorize_principal(principal, action, Some(&chat.id))?;
+            if send_at_ms.is_some() && chat.id.starts_with("48:") {
+                return Err(LiveError::bad(
+                    "Scheduled messages are only supported in chats and channels (not '48:notes' or system feeds).",
+                ));
+            }
             let disp = resolve::me_display_name(conn);
             let mut mspecs: Vec<MentionSpec> = Vec::with_capacity(req.mentions.len());
             for mq in &req.mentions {
@@ -199,12 +300,7 @@ impl LiveService {
             Ok((chat, disp, mspecs, qspec))
         })?;
 
-        let auth_check = policy::authorize(
-            principal,
-            Action::SendMessage,
-            Some(&resolved.id),
-            self.daemon_writes_enabled,
-        );
+        let auth_check = policy::authorize(principal, action, Some(&resolved.id), self.daemon_writes_enabled);
         let allowed_conv = if principal.is_cli {
             policy::is_conversation_globally_allowed(&resolved.id)
         } else {
@@ -259,7 +355,7 @@ impl LiveService {
                     share_url: None,
                     share_id: None,
                     is_channel: resolved.kind == "channel",
-                    size_bytes: f.bytes.len(),
+                    size_bytes: f.size_bytes(),
                 })
                 .collect();
             let composed = compose::compose_message(&ComposeInput {
@@ -280,6 +376,9 @@ impl LiveService {
                 "ok": true,
                 "dryRun": true,
                 "sent": false,
+                "scheduled": send_at_ms.is_some(),
+                "scheduledAt": send_at_ms.and_then(|ms| crate::timeutil::iso(Some(ms))),
+                "scheduledAtMs": send_at_ms,
                 "archiveVisible": false,
                 "restricted": !writes_enabled,
                 "allowed": allowed_conv,
@@ -292,7 +391,7 @@ impl LiveService {
                 "importance": req.importance.as_teams_str(),
                 "mentions": mentions.iter().map(|m| json!({"mri": m.mri, "name": m.display_name})).collect::<Vec<_>>(),
                 "images": req.images.iter().map(|i| json!({"name": i.filename, "contentType": i.content_type, "sizeBytes": i.bytes.len()})).collect::<Vec<_>>(),
-                "files": req.files.iter().map(|f| json!({"name": f.filename, "contentType": f.content_type, "sizeBytes": f.bytes.len()})).collect::<Vec<_>>(),
+                "files": req.files.iter().map(|f| json!({"name": f.filename, "contentType": f.content_type, "sizeBytes": f.size_bytes()})).collect::<Vec<_>>(),
                 "text": req.text,
                 "content": composed.content_html,
                 "clientMessageId": composed.client_message_id,
@@ -300,7 +399,7 @@ impl LiveService {
         }
 
         auth_check?;
-        self.check_write_rate_limit(principal, Action::SendMessage)?;
+        self.check_write_rate_limit(principal, action)?;
 
         let tok = self.session.skypetoken()?;
         let eff_display = if display_name.is_empty() {
@@ -327,13 +426,27 @@ impl LiveService {
         if !req.files.is_empty() {
             let sp = self.session.sharepoint_session_for(ch_folder.is_some())?;
             for f in &req.files {
-                let up = self.track_upstream(sharepoint::upload_file(
-                    &self.transport,
-                    &sp,
-                    ch_folder,
-                    &f.filename,
-                    &f.bytes,
-                ))?;
+                let up = match &f.source {
+                    FileSource::Bytes(bytes) => self.track_upstream(sharepoint::upload_file(
+                        &self.transport,
+                        &sp,
+                        ch_folder,
+                        &f.filename,
+                        bytes,
+                    ))?,
+                    FileSource::Path { path, size_bytes } => {
+                        let mut file = File::open(path)
+                            .map_err(|e| LiveError::bad(format!("Cannot open file '{}': {e}", path.display())))?;
+                        self.track_upstream(sharepoint::upload_file_reader(
+                            &self.transport,
+                            &sp,
+                            ch_folder,
+                            &f.filename,
+                            *size_bytes,
+                            &mut file,
+                        ))?
+                    }
+                };
                 uploaded_files.push(up);
             }
         }
@@ -362,30 +475,39 @@ impl LiveService {
             idempotency_key: req.idempotency_key.clone(),
         })?;
 
-        let (status, msg_id) = self.track_upstream(chatsvc::send_message(
-            &self.transport,
-            &tok,
-            &resolved.id,
-            req.reply_to.as_deref(),
-            &composed.payload,
-        ))?;
+        let (status, msg_id) = if let Some(at_ms) = send_at_ms {
+            self.track_upstream(chatsvc::create_draft(
+                &self.transport,
+                &tok,
+                &resolved.id,
+                req.reply_to.as_deref(),
+                Some(at_ms),
+                &composed.payload,
+            ))?
+        } else {
+            self.track_upstream(chatsvc::send_message(
+                &self.transport,
+                &tok,
+                &resolved.id,
+                req.reply_to.as_deref(),
+                &composed.payload,
+            ))?
+        };
 
         let hash = policy::content_sha256_hex(&composed.content_html);
-        policy::append_audit_entry(
-            principal,
-            Action::SendMessage,
-            Some(&resolved.id),
-            msg_id.as_deref(),
-            Some(&hash),
-        );
+        policy::append_audit_entry(principal, action, Some(&resolved.id), msg_id.as_deref(), Some(&hash));
 
         Ok(json!({
             "ok": true,
             "dryRun": false,
-            "sent": true,
+            "sent": send_at_ms.is_none(),
+            "scheduled": send_at_ms.is_some(),
+            "scheduledAt": send_at_ms.and_then(|ms| crate::timeutil::iso(Some(ms))),
+            "scheduledAtMs": send_at_ms,
             "archiveVisible": false,
             "status": status,
             "messageId": msg_id,
+            "draftId": send_at_ms.and_then(|_| msg_id.clone()),
             "conversationId": resolved.id,
             "chatName": resolved.name,
             "chatKind": resolved.kind,
@@ -917,6 +1039,309 @@ impl LiveService {
             "toConversationId": dest.id,
             "toChatName": dest.name,
             "clientMessageId": composed.client_message_id,
+        }))
+    }
+
+    pub fn set_reminder(
+        &self,
+        archive: ArchiveSource<'_>,
+        principal: &Principal,
+        req: ReminderRequest,
+    ) -> Result<Value, LiveError> {
+        let remind_at_ms = match req.remind_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_future_time_ms(raw, "remindAt")?),
+            None => None,
+        };
+        let action = if remind_at_ms.is_some() {
+            Action::SetReminder
+        } else {
+            Action::DeleteReminder
+        };
+        policy::authorize_principal(principal, action, None)?;
+        let scope = resolve_scope(principal);
+        let msg_ref = archive.with_conn(|conn| {
+            let m = resolve::resolve_message_scoped(conn, req.chat.as_deref(), &req.message_id, scope)?;
+            Ok(MessageRef::from_resolved(&m))
+        })?;
+        policy::authorize_principal(principal, action, Some(&msg_ref.conversation_id))?;
+        let auth_check = policy::authorize(
+            principal,
+            action,
+            Some(&msg_ref.conversation_id),
+            self.daemon_writes_enabled,
+        );
+
+        if req.dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "applied": false,
+                "archiveVisible": false,
+                "cleared": remind_at_ms.is_none(),
+                "remindAt": remind_at_ms.and_then(|ms| crate::timeutil::iso(Some(ms))),
+                "remindAtMs": remind_at_ms,
+                "conversationId": msg_ref.conversation_id,
+                "chatName": msg_ref.chat_name,
+                "messageId": msg_ref.message_id,
+            }));
+        }
+
+        auth_check?;
+        self.check_write_rate_limit(principal, action)?;
+
+        let tok = self.session.skypetoken()?;
+        let status = self.track_upstream(chatsvc::set_reminder(&self.transport, &tok, &msg_ref, remind_at_ms))?;
+        policy::append_audit_entry(
+            principal,
+            action,
+            Some(&msg_ref.conversation_id),
+            Some(&msg_ref.message_id),
+            None,
+        );
+
+        Ok(json!({
+            "ok": true,
+            "dryRun": false,
+            "applied": true,
+            "archiveVisible": false,
+            "status": status,
+            "cleared": remind_at_ms.is_none(),
+            "remindAt": remind_at_ms.and_then(|ms| crate::timeutil::iso(Some(ms))),
+            "remindAtMs": remind_at_ms,
+            "conversationId": msg_ref.conversation_id,
+            "chatName": msg_ref.chat_name,
+            "messageId": msg_ref.message_id,
+        }))
+    }
+
+    pub fn save_draft(
+        &self,
+        archive: ArchiveSource<'_>,
+        principal: &Principal,
+        req: DraftRequest,
+    ) -> Result<Value, LiveError> {
+        let is_update = req.draft_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let send_at_ms = match req.send_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_future_time_ms(raw, "sendAt")?),
+            None => None,
+        };
+        let action = if send_at_ms.is_some() {
+            Action::ScheduleMessage
+        } else if is_update {
+            Action::UpdateDraft
+        } else {
+            Action::CreateDraft
+        };
+        policy::authorize_principal(principal, action, None)?;
+        if is_update {
+            policy::authorize_principal(principal, Action::UpdateDraft, None)?;
+        }
+        if !principal.is_cli && req.format == BodyFormat::Html {
+            return Err(LiveError::bad(
+                "Raw HTML mode is CLI-only; use plain or markdown over HTTP.",
+            ));
+        }
+        if let Some(ref rt) = req.reply_to {
+            if !REPLY_TO_RE.is_match(rt) {
+                return Err(LiveError::bad("reply_to must be a numeric message id."));
+            }
+        }
+        if req.text.trim().is_empty() {
+            return Err(LiveError::bad("Draft message text cannot be empty."));
+        }
+
+        let scope = resolve_scope(principal);
+        let (resolved, display_name, mentions) = archive.with_conn(|conn| {
+            let (chat, _) = resolve::resolve_chat_scoped(conn, &req.target, Strictness::Strict, scope)?;
+            policy::authorize_principal(principal, action, Some(&chat.id))?;
+            if chat.id.starts_with("48:") {
+                return Err(LiveError::bad(
+                    "Drafts and scheduled messages are only supported in chats and channels (not '48:notes' or system feeds).",
+                ));
+            }
+            let disp = resolve::me_display_name(conn);
+            let mut mspecs: Vec<MentionSpec> = Vec::with_capacity(req.mentions.len());
+            for mq in &req.mentions {
+                let (p, _) = resolve::resolve_person_scoped(conn, mq, Strictness::Strict, scope)?;
+                if !mspecs
+                    .iter()
+                    .any(|existing| crate::identity::same_person(Some(&existing.mri), Some(&p.mri)))
+                {
+                    mspecs.push(MentionSpec::person(p.mri, p.name));
+                }
+            }
+            Ok((chat, disp, mspecs))
+        })?;
+
+        let auth_check = policy::authorize(principal, action, Some(&resolved.id), self.daemon_writes_enabled);
+        let composed = compose::compose_message(&ComposeInput {
+            text: req.text.clone(),
+            format: req.format,
+            display_name,
+            subject: req.subject.clone(),
+            importance: req.importance,
+            mentions,
+            quote: None,
+            forward: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            client_message_id: None,
+            idempotency_key: req.idempotency_key.clone(),
+        })?;
+
+        if req.dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "saved": false,
+                "updated": false,
+                "scheduled": send_at_ms.is_some(),
+                "scheduledAt": send_at_ms.and_then(|ms| crate::timeutil::iso(Some(ms))),
+                "scheduledAtMs": send_at_ms,
+                "archiveVisible": false,
+                "draftId": req.draft_id,
+                "conversationId": resolved.id,
+                "chatName": resolved.name,
+                "replyTo": req.reply_to,
+                "subject": req.subject,
+                "importance": req.importance.as_teams_str(),
+                "text": req.text,
+                "content": composed.content_html,
+                "clientMessageId": composed.client_message_id,
+            }));
+        }
+
+        auth_check?;
+        self.check_write_rate_limit(principal, action)?;
+
+        let tok = self.session.skypetoken()?;
+        let mut payload = composed.payload;
+        if payload["imdisplayname"].as_str().unwrap_or("").is_empty() && !tok.display_name.is_empty() {
+            payload["imdisplayname"] = Value::String(tok.display_name.clone());
+        }
+
+        let (status, out_id) = if let Some(did) = req.draft_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let st = self.track_upstream(chatsvc::update_draft(
+                &self.transport,
+                &tok,
+                did,
+                &resolved.id,
+                req.reply_to.as_deref(),
+                send_at_ms,
+                &payload,
+            ))?;
+            (st, Some(did.to_string()))
+        } else {
+            self.track_upstream(chatsvc::create_draft(
+                &self.transport,
+                &tok,
+                &resolved.id,
+                req.reply_to.as_deref(),
+                send_at_ms,
+                &payload,
+            ))?
+        };
+
+        let hash = policy::content_sha256_hex(&composed.content_html);
+        policy::append_audit_entry(principal, action, Some(&resolved.id), out_id.as_deref(), Some(&hash));
+
+        Ok(json!({
+            "ok": true,
+            "dryRun": false,
+            "saved": !is_update,
+            "updated": is_update,
+            "scheduled": send_at_ms.is_some(),
+            "scheduledAt": send_at_ms.and_then(|ms| crate::timeutil::iso(Some(ms))),
+            "scheduledAtMs": send_at_ms,
+            "archiveVisible": false,
+            "status": status,
+            "draftId": out_id,
+            "conversationId": resolved.id,
+            "chatName": resolved.name,
+            "replyTo": req.reply_to,
+            "subject": req.subject,
+            "importance": req.importance.as_teams_str(),
+            "clientMessageId": composed.client_message_id,
+            "text": req.text,
+        }))
+    }
+
+    pub fn delete_draft(
+        &self,
+        archive: ArchiveSource<'_>,
+        principal: &Principal,
+        req: DeleteDraftRequest,
+    ) -> Result<Value, LiveError> {
+        policy::authorize_principal(principal, Action::DeleteDraft, None)?;
+        let draft_id = req.draft_id.trim();
+        if draft_id.is_empty() {
+            return Err(LiveError::bad("Draft id is required."));
+        }
+
+        let target_conv = archive.with_conn(|conn| {
+            let found = conn.and_then(|db| crate::query::views::draft_conversation_id(db, draft_id));
+            let inferred = found.or_else(|| {
+                draft_id
+                    .strip_prefix("-4.")
+                    .filter(|s| s.starts_with("19:") || *s == "48:notes")
+                    .map(String::from)
+            });
+            Ok(inferred)
+        })?;
+
+        if !principal.is_cli && principal.allow_chats.is_some() {
+            match target_conv.as_deref() {
+                Some(cid) => policy::authorize_principal(principal, Action::DeleteDraft, Some(cid))?,
+                None => {
+                    return Err(LiveError::forbidden(
+                        "chat_not_allowed",
+                        format!(
+                            "Token '{}' has a --chats allowlist and draft {:?} could not be matched to an allowed conversation.",
+                            principal.name, draft_id
+                        ),
+                    ));
+                }
+            }
+        }
+        let auth_check = policy::authorize(
+            principal,
+            Action::DeleteDraft,
+            target_conv.as_deref(),
+            self.daemon_writes_enabled,
+        );
+
+        if req.dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "deleted": false,
+                "archiveVisible": false,
+                "draftId": draft_id,
+                "conversationId": target_conv,
+            }));
+        }
+
+        auth_check?;
+        self.check_write_rate_limit(principal, Action::DeleteDraft)?;
+
+        let tok = self.session.skypetoken()?;
+        let status = self.track_upstream(chatsvc::delete_draft(&self.transport, &tok, draft_id))?;
+        policy::append_audit_entry(
+            principal,
+            Action::DeleteDraft,
+            target_conv.as_deref(),
+            Some(draft_id),
+            None,
+        );
+
+        Ok(json!({
+            "ok": true,
+            "dryRun": false,
+            "deleted": true,
+            "archiveVisible": false,
+            "status": status,
+            "draftId": draft_id,
+            "conversationId": target_conv,
         }))
     }
 }

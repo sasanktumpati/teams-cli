@@ -108,6 +108,10 @@ impl Scope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     SendMessage,
+    ScheduleMessage,
+    CreateDraft,
+    UpdateDraft,
+    DeleteDraft,
     EditMessage,
     DeleteMessage,
     React,
@@ -116,6 +120,8 @@ pub enum Action {
     Unpin,
     Save,
     Unsave,
+    SetReminder,
+    DeleteReminder,
     ForwardMessage,
     CreateChat,
     RenameChat,
@@ -129,30 +135,46 @@ pub enum Action {
     SetPresence,
     SetStatusMessage,
     ClearStatusMessage,
+    SetWorkLocation,
 }
 
 impl Action {
     pub fn required_scope(&self) -> Scope {
         match self {
-            Action::SendMessage | Action::ForwardMessage => Scope::Send,
-            Action::EditMessage | Action::DeleteMessage => Scope::Modify,
+            Action::SendMessage | Action::ScheduleMessage | Action::CreateDraft | Action::ForwardMessage => Scope::Send,
+            Action::EditMessage | Action::DeleteMessage | Action::UpdateDraft | Action::DeleteDraft => Scope::Modify,
             Action::React
             | Action::Unreact
             | Action::Pin
             | Action::Unpin
             | Action::Save
             | Action::Unsave
+            | Action::SetReminder
+            | Action::DeleteReminder
             | Action::MuteChat
             | Action::UnmuteChat => Scope::React,
             Action::MarkRead | Action::MarkUnread => Scope::MarkRead,
             Action::CreateChat | Action::RenameChat | Action::AddMember | Action::RemoveMember => Scope::ChatManage,
             Action::GetPresence => Scope::PresenceRead,
-            Action::SetPresence | Action::SetStatusMessage | Action::ClearStatusMessage => Scope::PresenceWrite,
+            Action::SetPresence | Action::SetStatusMessage | Action::ClearStatusMessage | Action::SetWorkLocation => {
+                Scope::PresenceWrite
+            }
         }
     }
 
     pub fn requires_cli_confirm(&self) -> bool {
-        matches!(self.required_scope(), Scope::Send | Scope::Modify | Scope::ChatManage)
+        matches!(
+            self,
+            Action::SendMessage
+                | Action::ScheduleMessage
+                | Action::ForwardMessage
+                | Action::EditMessage
+                | Action::DeleteMessage
+                | Action::CreateChat
+                | Action::RenameChat
+                | Action::AddMember
+                | Action::RemoveMember
+        )
     }
 
     pub fn is_write(&self) -> bool {
@@ -162,6 +184,10 @@ impl Action {
     pub fn audit_name(&self) -> &'static str {
         match self {
             Action::SendMessage => "message.send",
+            Action::ScheduleMessage => "message.schedule",
+            Action::CreateDraft => "draft.create",
+            Action::UpdateDraft => "draft.update",
+            Action::DeleteDraft => "draft.delete",
             Action::EditMessage => "message.edit",
             Action::DeleteMessage => "message.delete",
             Action::React => "message.react",
@@ -170,6 +196,8 @@ impl Action {
             Action::Unpin => "message.unpin",
             Action::Save => "message.save",
             Action::Unsave => "message.unsave",
+            Action::SetReminder => "message.remind",
+            Action::DeleteReminder => "message.unremind",
             Action::ForwardMessage => "message.forward",
             Action::CreateChat => "chat.create",
             Action::RenameChat => "chat.rename",
@@ -183,6 +211,7 @@ impl Action {
             Action::SetPresence => "presence.set",
             Action::SetStatusMessage => "presence.message.set",
             Action::ClearStatusMessage => "presence.message.clear",
+            Action::SetWorkLocation => "presence.location.set",
         }
     }
 }

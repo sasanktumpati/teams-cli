@@ -12,8 +12,8 @@ use crate::live::fetch;
 use crate::live::policy::{self, Principal, Scope};
 use crate::live::service::chats::{ChatStateRequest, CreateChatRequest, MemberChangeRequest, RenameChatRequest};
 use crate::live::service::messages::{
-    EditMessageRequest, ForwardMessageRequest, MediaUpload, MessageActionRequest, ReactMessageRequest,
-    SendMessageRequest,
+    DeleteDraftRequest, DraftRequest, EditMessageRequest, FileUpload, ForwardMessageRequest, MediaUpload,
+    MessageActionRequest, ReactMessageRequest, ReminderRequest, SendMessageRequest,
 };
 use crate::live::service::{ArchiveSource, LiveService};
 use crate::live::session;
@@ -590,6 +590,8 @@ pub enum MessageAction {
         client_message_id: Option<String>,
         #[arg(long, help = "Idempotency key hashed to a stable client message id")]
         idempotency_key: Option<String>,
+        #[arg(long, help = "Schedule message for a future time (e.g. 30m, 2h, 2026-12-01T09:00)")]
+        at: Option<String>,
         #[command(flatten)]
         write: WriteConfirmArgs,
     },
@@ -676,6 +678,31 @@ pub enum MessageAction {
         chat: Option<String>,
         #[command(flatten)]
         flags: LightWriteArgs,
+    },
+    #[command(about = "[LIVE] Set a reminder on a message")]
+    Remind {
+        #[arg(help = "Message id (msgId or chatId/msgId)")]
+        message: String,
+        #[arg(help = "When to remind (e.g. 30m, 2h, 1d, or 2026-12-01T09:00)")]
+        at: String,
+        #[arg(long, help = "Chat name or id")]
+        chat: Option<String>,
+        #[command(flatten)]
+        flags: LightWriteArgs,
+    },
+    #[command(about = "[LIVE] Remove a reminder from a message")]
+    Unremind {
+        #[arg(help = "Message id (msgId or chatId/msgId)")]
+        message: String,
+        #[arg(long, help = "Chat name or id")]
+        chat: Option<String>,
+        #[command(flatten)]
+        flags: LightWriteArgs,
+    },
+    #[command(about = "List, create, update, or delete drafts and scheduled messages")]
+    Draft {
+        #[command(subcommand)]
+        action: DraftAction,
     },
     #[command(about = "[LIVE] Forward an existing message to another chat")]
     Forward {
@@ -775,6 +802,110 @@ pub enum PresenceAction {
     Message {
         #[command(subcommand)]
         action: PresenceMessageAction,
+    },
+    #[command(about = "[LIVE] Set or clear your Teams work location (office, remote, time-off, clear)")]
+    Location {
+        #[arg(
+            value_parser = ["office", "remote", "time-off", "clear"],
+            help = "Work location"
+        )]
+        location: String,
+        #[arg(long = "for", help = "Optional duration or expiry (e.g. 4h, 1d)")]
+        expires: Option<String>,
+        #[command(flatten)]
+        flags: LightWriteArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DraftAction {
+    #[command(about = "List archived drafts and scheduled messages")]
+    List {
+        #[arg(long, help = "Limit to one chat (name fragment or id)")]
+        chat: Option<String>,
+        #[arg(long, help = "Only show scheduled messages")]
+        scheduled: bool,
+        #[arg(
+            long,
+            default_value_t = 50,
+            value_parser = nonneg_int,
+            allow_negative_numbers = true,
+            help = "Maximum drafts to return (0 = all)"
+        )]
+        limit: usize,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "[LIVE] Create a draft or scheduled message")]
+    Create {
+        #[arg(help = "Target conversation id or unambiguous chat name")]
+        target: String,
+        #[arg(help = "Draft body text")]
+        message: Vec<String>,
+        #[arg(long, help = "Read draft body from stdin")]
+        stdin: bool,
+        #[arg(long, help = "Reply to a numeric channel thread root message id")]
+        reply_to: Option<String>,
+        #[arg(long, help = "Optional post subject line")]
+        subject: Option<String>,
+        #[arg(long, conflicts_with = "urgent", help = "Mark message as important")]
+        important: bool,
+        #[arg(long, conflicts_with = "important", help = "Mark message as urgent")]
+        urgent: bool,
+        #[arg(long, conflicts_with = "html", help = "Render body from Markdown")]
+        markdown: bool,
+        #[arg(long, conflicts_with = "markdown", help = "Send body as raw HTML")]
+        html: bool,
+        #[arg(long, help = "Real @mention for a person (repeatable; name, email, or MRI)")]
+        mention: Vec<String>,
+        #[arg(
+            long,
+            help = "Schedule draft to send at a future time (e.g. 30m, 2h, 2026-12-01T09:00)"
+        )]
+        at: Option<String>,
+        #[arg(long, help = "Idempotency key hashed to a stable client message id")]
+        idempotency_key: Option<String>,
+        #[command(flatten)]
+        write: WriteConfirmArgs,
+    },
+    #[command(about = "[LIVE] Update an existing draft or scheduled message")]
+    Update {
+        #[arg(help = "Draft id (from `teams msg draft list` or create output)")]
+        draft_id: String,
+        #[arg(help = "Target conversation id or unambiguous chat name")]
+        target: String,
+        #[arg(help = "Updated draft body text")]
+        message: Vec<String>,
+        #[arg(long, help = "Read draft body from stdin")]
+        stdin: bool,
+        #[arg(long, help = "Reply to a numeric channel thread root message id")]
+        reply_to: Option<String>,
+        #[arg(long, help = "Optional post subject line")]
+        subject: Option<String>,
+        #[arg(long, conflicts_with = "urgent", help = "Mark message as important")]
+        important: bool,
+        #[arg(long, conflicts_with = "important", help = "Mark message as urgent")]
+        urgent: bool,
+        #[arg(long, conflicts_with = "html", help = "Render body from Markdown")]
+        markdown: bool,
+        #[arg(long, conflicts_with = "markdown", help = "Send body as raw HTML")]
+        html: bool,
+        #[arg(long, help = "Real @mention for a person (repeatable; name, email, or MRI)")]
+        mention: Vec<String>,
+        #[arg(
+            long,
+            help = "Schedule draft to send at a future time (e.g. 30m, 2h, 2026-12-01T09:00)"
+        )]
+        at: Option<String>,
+        #[command(flatten)]
+        write: WriteConfirmArgs,
+    },
+    #[command(about = "[LIVE] Delete a draft or cancel a scheduled message")]
+    Delete {
+        #[arg(help = "Draft id to delete")]
+        draft_id: String,
+        #[command(flatten)]
+        flags: LightWriteArgs,
     },
 }
 
@@ -1010,7 +1141,9 @@ impl Commands {
             Commands::Presence { action, json } => match action {
                 None => *json,
                 Some(PresenceAction::Get { json: gj, .. }) => *gj || *json,
-                Some(PresenceAction::Set { flags, .. }) => flags.json || *json,
+                Some(PresenceAction::Set { flags, .. }) | Some(PresenceAction::Location { flags, .. }) => {
+                    flags.json || *json
+                }
                 Some(PresenceAction::Message { action: ma }) => match ma {
                     PresenceMessageAction::Set { flags, .. } | PresenceMessageAction::Clear { flags } => {
                         flags.json || *json
@@ -1042,7 +1175,14 @@ impl Commands {
                 | MessageAction::Pin { flags, .. }
                 | MessageAction::Unpin { flags, .. }
                 | MessageAction::Save { flags, .. }
-                | MessageAction::Unsave { flags, .. } => flags.json,
+                | MessageAction::Unsave { flags, .. }
+                | MessageAction::Remind { flags, .. }
+                | MessageAction::Unremind { flags, .. } => flags.json,
+                MessageAction::Draft { action: da } => match da {
+                    DraftAction::List { json, .. } => *json,
+                    DraftAction::Create { write, .. } | DraftAction::Update { write, .. } => write.json,
+                    DraftAction::Delete { flags, .. } => flags.json,
+                },
             },
             Commands::File { action } => match action {
                 FileAction::List { json, .. } | FileAction::Fetch { json, .. } => *json,
@@ -1169,6 +1309,51 @@ fn read_text_arg(words: Vec<String>, stdin: bool) -> Result<String, CliError> {
     } else {
         Ok(words.join(" "))
     }
+}
+
+fn load_file_paths(paths_list: &[PathBuf], max_count: usize, max_bytes: u64) -> Result<Vec<FileUpload>, CliError> {
+    if paths_list.len() > max_count {
+        return Err(CliError::Live(LiveError::bad(format!(
+            "Too many Files ({}; max {max_count} per message).",
+            paths_list.len()
+        ))));
+    }
+    let mut out = Vec::with_capacity(paths_list.len());
+    for raw_path in paths_list {
+        let expanded = paths::expanduser(&raw_path.to_string_lossy());
+        let meta = fs::metadata(&expanded)
+            .map_err(|e| CliError::Live(LiveError::bad(format!("Cannot stat '{}': {e}", expanded.display()))))?;
+        if !meta.is_file() {
+            return Err(CliError::Live(LiveError::bad(format!(
+                "File '{}' is not a regular file.",
+                expanded.display()
+            ))));
+        }
+        if meta.len() == 0 {
+            return Err(CliError::Live(LiveError::bad(format!(
+                "File '{}' is empty.",
+                expanded.display()
+            ))));
+        }
+        if meta.len() > max_bytes {
+            return Err(CliError::Live(LiveError::bad(format!(
+                "File '{}' is {} bytes (max {max_bytes} bytes).",
+                expanded.display(),
+                meta.len()
+            ))));
+        }
+        let _ = fs::File::open(&expanded)
+            .map_err(|e| CliError::Live(LiveError::bad(format!("Cannot read '{}': {e}", expanded.display()))))?;
+        let name = expanded
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CliError::Live(LiveError::bad(format!("Invalid file path '{}'.", expanded.display()))))?
+            .to_string();
+        let ct = compose::guess_mime_from_filename(&name).to_string();
+        out.push(FileUpload::from_path(name, ct, expanded, meta.len()));
+    }
+    Ok(out)
 }
 
 fn load_media_paths(
@@ -2314,6 +2499,7 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
             file,
             client_message_id,
             idempotency_key,
+            at,
             write,
         } => {
             let text = read_text_arg(message, stdin)?;
@@ -2323,11 +2509,10 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                 ams::MAX_IMAGE_BYTES,
                 "Image",
             )?;
-            let files = load_media_paths(
+            let files = load_file_paths(
                 &file,
                 crate::live::service::messages::MAX_FILES_PER_MESSAGE,
-                sharepoint::MAX_SIMPLE_FILE_BYTES,
-                "File",
+                sharepoint::MAX_FILE_BYTES,
             )?;
             let format = if html {
                 BodyFormat::Html
@@ -2361,6 +2546,7 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                     files,
                     client_message_id,
                     idempotency_key,
+                    send_at: at,
                     dry_run: write.is_dry_run(),
                 },
             )?;
@@ -2410,19 +2596,37 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                     let names: Vec<&str> = fs.iter().filter_map(|f| f["name"].as_str()).collect();
                     println!("  Files:   {}", names.join(", "));
                 }
+                if let Some(at) = res["scheduledAt"].as_str() {
+                    println!("  Send at: {at}");
+                }
                 println!("  Text:    {}", res["text"].as_str().unwrap_or(""));
                 println!(
-                    "Nothing was sent. Re-run with {}=1 and --yes to send.",
-                    policy::ENABLE_WRITES_ENV
+                    "Nothing was sent. Re-run with {}=1 and --yes to {}.",
+                    policy::ENABLE_WRITES_ENV,
+                    if res["scheduled"].as_bool().unwrap_or(false) {
+                        "schedule"
+                    } else {
+                        "send"
+                    }
                 );
                 return Ok(0);
             }
-            println!(
-                "Sent message {} to {} ({}).",
-                res["messageId"].as_str().unwrap_or("?"),
-                res["chatName"].as_str().unwrap_or(""),
-                res["conversationId"].as_str().unwrap_or("")
-            );
+            if res["scheduled"].as_bool().unwrap_or(false) {
+                println!(
+                    "Scheduled message {} for {} in {} ({}).",
+                    res["draftId"].as_str().or(res["messageId"].as_str()).unwrap_or("?"),
+                    res["scheduledAt"].as_str().unwrap_or("?"),
+                    res["chatName"].as_str().unwrap_or(""),
+                    res["conversationId"].as_str().unwrap_or("")
+                );
+            } else {
+                println!(
+                    "Sent message {} to {} ({}).",
+                    res["messageId"].as_str().unwrap_or("?"),
+                    res["chatName"].as_str().unwrap_or(""),
+                    res["conversationId"].as_str().unwrap_or("")
+                );
+            }
             Ok(0)
         }
         MessageAction::Edit {
@@ -2529,6 +2733,16 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
         MessageAction::Unsave { message, chat, flags } => {
             run_message_save(&live, &principal, message, chat, flags, false)
         }
+        MessageAction::Remind {
+            message,
+            at,
+            chat,
+            flags,
+        } => run_message_remind(&live, &principal, message, Some(at), chat, flags),
+        MessageAction::Unremind { message, chat, flags } => {
+            run_message_remind(&live, &principal, message, None, chat, flags)
+        }
+        MessageAction::Draft { action: da } => run_draft(&live, &principal, da),
         MessageAction::Forward {
             message,
             to_chat,
@@ -2707,6 +2921,286 @@ fn run_message_save(
         );
     }
     Ok(0)
+}
+
+fn run_message_remind(
+    live: &LiveService,
+    principal: &Principal,
+    message: String,
+    remind_at: Option<String>,
+    chat: Option<String>,
+    flags: LightWriteArgs,
+) -> Result<i32, CliError> {
+    let conn = open_optional_archive()?;
+    let archive = conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
+    let res = live.set_reminder(
+        archive,
+        principal,
+        ReminderRequest {
+            chat,
+            message_id: message,
+            remind_at,
+            dry_run: flags.dry_run,
+        },
+    )?;
+    if flags.json {
+        fmt::print_json(&res);
+        return Ok(0);
+    }
+    let cleared = res["cleared"].as_bool().unwrap_or(false);
+    if res["dryRun"].as_bool().unwrap_or(false) {
+        if cleared {
+            println!(
+                "[dry run] Would clear reminder on message {}.",
+                res["messageId"].as_str().unwrap_or("")
+            );
+        } else {
+            println!(
+                "[dry run] Would set reminder on message {} for {}.",
+                res["messageId"].as_str().unwrap_or(""),
+                res["remindAt"].as_str().unwrap_or("")
+            );
+        }
+    } else if cleared {
+        println!(
+            "Cleared reminder on message {} in {}.",
+            res["messageId"].as_str().unwrap_or(""),
+            res["chatName"].as_str().unwrap_or("")
+        );
+    } else {
+        println!(
+            "Set reminder on message {} in {} for {}.",
+            res["messageId"].as_str().unwrap_or(""),
+            res["chatName"].as_str().unwrap_or(""),
+            res["remindAt"].as_str().unwrap_or("")
+        );
+    }
+    Ok(0)
+}
+
+fn run_draft(live: &LiveService, principal: &Principal, action: DraftAction) -> Result<i32, CliError> {
+    match action {
+        DraftAction::List {
+            chat,
+            scheduled,
+            limit,
+            json,
+        } => {
+            let conn = api::open_archive_readonly()?;
+            api::require_data(&conn)?;
+            let r = views::drafts(&conn, chat.as_deref(), scheduled, limit)?;
+            if json {
+                fmt::print_json(&r);
+                return Ok(0);
+            }
+            let items = r["drafts"].as_array().cloned().unwrap_or_default();
+            for x in &items {
+                let id = x["draftId"].as_str().unwrap_or("?");
+                let where_s = x["chatName"].as_str().or(x["chatId"].as_str()).unwrap_or("?");
+                let sched = x["scheduledAt"]
+                    .as_str()
+                    .map(|s| format!("  [scheduled {s}]"))
+                    .unwrap_or_default();
+                let preview = x["text"].as_str().unwrap_or("").replace('\n', " ");
+                println!(
+                    "[{}] {where_s}{sched}  (id {id})\n    {preview}",
+                    short(x["updatedAtMs"].as_i64())
+                );
+            }
+            fmt::print_more(&r, "drafts", "drafts");
+            Ok(0)
+        }
+        DraftAction::Create {
+            target,
+            message,
+            stdin,
+            reply_to,
+            subject,
+            important,
+            urgent,
+            markdown,
+            html,
+            mention,
+            at,
+            idempotency_key,
+            write,
+        } => {
+            let text = read_text_arg(message, stdin)?;
+            let format = if html {
+                BodyFormat::Html
+            } else if markdown {
+                BodyFormat::Markdown
+            } else {
+                BodyFormat::Plain
+            };
+            let importance = if urgent {
+                Importance::Urgent
+            } else if important {
+                Importance::High
+            } else {
+                Importance::Normal
+            };
+            let dry_run = if at.is_some() {
+                write.is_dry_run()
+            } else {
+                write.dry_run
+            };
+            let conn = open_optional_archive()?;
+            let archive = conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
+            let res = live.save_draft(
+                archive,
+                principal,
+                DraftRequest {
+                    draft_id: None,
+                    target,
+                    text,
+                    format,
+                    reply_to,
+                    subject,
+                    importance,
+                    mentions: mention,
+                    send_at: at,
+                    idempotency_key,
+                    dry_run,
+                },
+            )?;
+            if write.json {
+                fmt::print_json(&res);
+                return Ok(0);
+            }
+            if res["dryRun"].as_bool().unwrap_or(false) {
+                if let Some(s) = res["scheduledAt"].as_str() {
+                    println!(
+                        "[dry run] Would schedule message in {} for {s}.",
+                        res["chatName"].as_str().unwrap_or("")
+                    );
+                    println!("Re-run with {}=1 and --yes to schedule.", policy::ENABLE_WRITES_ENV);
+                } else {
+                    println!(
+                        "[dry run] Would save draft in {}.",
+                        res["chatName"].as_str().unwrap_or("")
+                    );
+                }
+                return Ok(0);
+            }
+            if let Some(s) = res["scheduledAt"].as_str() {
+                println!(
+                    "Scheduled draft {} for {} in {}.",
+                    res["draftId"].as_str().unwrap_or("?"),
+                    s,
+                    res["chatName"].as_str().unwrap_or("")
+                );
+            } else {
+                println!(
+                    "Saved draft {} in {}.",
+                    res["draftId"].as_str().unwrap_or("?"),
+                    res["chatName"].as_str().unwrap_or("")
+                );
+            }
+            Ok(0)
+        }
+        DraftAction::Update {
+            draft_id,
+            target,
+            message,
+            stdin,
+            reply_to,
+            subject,
+            important,
+            urgent,
+            markdown,
+            html,
+            mention,
+            at,
+            write,
+        } => {
+            let text = read_text_arg(message, stdin)?;
+            let format = if html {
+                BodyFormat::Html
+            } else if markdown {
+                BodyFormat::Markdown
+            } else {
+                BodyFormat::Plain
+            };
+            let importance = if urgent {
+                Importance::Urgent
+            } else if important {
+                Importance::High
+            } else {
+                Importance::Normal
+            };
+            let dry_run = if at.is_some() {
+                write.is_dry_run()
+            } else {
+                write.dry_run
+            };
+            let conn = open_optional_archive()?;
+            let archive = conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
+            let res = live.save_draft(
+                archive,
+                principal,
+                DraftRequest {
+                    draft_id: Some(draft_id),
+                    target,
+                    text,
+                    format,
+                    reply_to,
+                    subject,
+                    importance,
+                    mentions: mention,
+                    send_at: at,
+                    idempotency_key: None,
+                    dry_run,
+                },
+            )?;
+            if write.json {
+                fmt::print_json(&res);
+                return Ok(0);
+            }
+            if res["dryRun"].as_bool().unwrap_or(false) {
+                println!(
+                    "[dry run] Would update draft {} in {}.",
+                    res["draftId"].as_str().unwrap_or(""),
+                    res["chatName"].as_str().unwrap_or("")
+                );
+                if res["scheduled"].as_bool().unwrap_or(false) {
+                    println!("Re-run with {}=1 and --yes to schedule.", policy::ENABLE_WRITES_ENV);
+                }
+                return Ok(0);
+            }
+            println!(
+                "Updated draft {} in {}.",
+                res["draftId"].as_str().unwrap_or("?"),
+                res["chatName"].as_str().unwrap_or("")
+            );
+            Ok(0)
+        }
+        DraftAction::Delete { draft_id, flags } => {
+            let conn = open_optional_archive()?;
+            let archive = conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
+            let res = live.delete_draft(
+                archive,
+                principal,
+                DeleteDraftRequest {
+                    draft_id,
+                    dry_run: flags.dry_run,
+                },
+            )?;
+            if flags.json {
+                fmt::print_json(&res);
+                return Ok(0);
+            }
+            if res["dryRun"].as_bool().unwrap_or(false) {
+                println!(
+                    "[dry run] Would delete draft {}.",
+                    res["draftId"].as_str().unwrap_or("")
+                );
+            } else {
+                println!("Deleted draft {}.", res["draftId"].as_str().unwrap_or(""));
+            }
+            Ok(0)
+        }
+    }
 }
 
 fn run_file(action: FileAction) -> Result<i32, CliError> {
@@ -2930,6 +3424,26 @@ fn run_presence(action: Option<PresenceAction>, top_json: bool) -> Result<i32, C
                 Ok(0)
             }
         },
+        Some(PresenceAction::Location {
+            location,
+            expires,
+            flags,
+        }) => {
+            let res = live.set_work_location(&principal, &location, expires.as_deref(), flags.dry_run)?;
+            if flags.json || top_json {
+                fmt::print_json(&res);
+                return Ok(0);
+            }
+            if res["dryRun"].as_bool().unwrap_or(false) {
+                println!(
+                    "[dry run] Would set work location to {}.",
+                    res["location"].as_str().unwrap_or("")
+                );
+            } else {
+                println!("Work location set to {}.", res["location"].as_str().unwrap_or(""));
+            }
+            Ok(0)
+        }
     }
 }
 

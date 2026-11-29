@@ -14,7 +14,7 @@ use teams_cli::live::policy::{Principal, Scope, WriteRateLimiter};
 use teams_cli::live::refs::{UploadedFile, UploadedImage};
 use teams_cli::live::service::chats::{ChatStateRequest, CreateChatRequest, MemberChangeRequest, RenameChatRequest};
 use teams_cli::live::service::messages::{
-    EditMessageRequest, ForwardMessageRequest, MediaUpload, MessageActionRequest, ReactMessageRequest,
+    EditMessageRequest, FileUpload, ForwardMessageRequest, MediaUpload, MessageActionRequest, ReactMessageRequest,
     SendMessageRequest,
 };
 use teams_cli::live::service::{ArchiveSource, LiveService};
@@ -260,7 +260,7 @@ fn live_service_uploads_image_and_file_and_executes_all_actions() {
         if req.url.ends_with("/_api/contextinfo") {
             return (200, vec![], r#"{"FormDigestValue":"digest-xyz"}"#.to_string());
         }
-        if req.url.contains("/Files/add(") {
+        if req.url.contains("/Files/AddUsingPath(") {
             return (
                 200,
                 vec![],
@@ -337,13 +337,14 @@ fn live_service_uploads_image_and_file_and_executes_all_actions() {
                     content_type: "image/png".to_string(),
                     bytes: vec![137, 80, 78, 71, 1, 2, 3],
                 }],
-                files: vec![MediaUpload {
-                    filename: "spec.pdf".to_string(),
-                    content_type: "application/pdf".to_string(),
-                    bytes: b"%PDF-1.7 test".to_vec(),
-                }],
+                files: vec![FileUpload::from_bytes(
+                    "spec.pdf".to_string(),
+                    "application/pdf".to_string(),
+                    b"%PDF-1.7 test".to_vec(),
+                )],
                 client_message_id: None,
                 idempotency_key: Some("k-1".to_string()),
+                send_at: None,
                 dry_run: false,
             },
         )
@@ -541,7 +542,10 @@ fn live_service_uploads_image_and_file_and_executes_all_actions() {
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("X-Client-Version") && v.starts_with("1415/")));
     assert!(ams_create.body.contains("pish/image"));
-    let sp_upload = recorded.iter().find(|r| r.url.contains("/Files/add(")).unwrap();
+    let sp_upload = recorded
+        .iter()
+        .find(|r| r.url.contains("/Files/AddUsingPath("))
+        .unwrap();
     assert!(sp_upload
         .headers
         .iter()
@@ -1211,7 +1215,7 @@ fn channel_file_upload_uses_team_cookie_and_fails_without_folder() {
         if req.url.ends_with("/_api/contextinfo") {
             return (200, vec![], r#"{"FormDigestValue":"chan-digest"}"#.to_string());
         }
-        if req.url.contains("/Files/add(") {
+        if req.url.contains("/Files/AddUsingPath(") {
             return (
                 200,
                 vec![],
@@ -1249,13 +1253,14 @@ fn channel_file_upload_uses_team_cookie_and_fails_without_folder() {
                 importance: Importance::Normal,
                 mentions: Vec::new(),
                 images: Vec::new(),
-                files: vec![MediaUpload {
-                    filename: "doc.txt".to_string(),
-                    content_type: "text/plain".to_string(),
-                    bytes: b"hello".to_vec(),
-                }],
+                files: vec![FileUpload::from_bytes(
+                    "doc.txt".to_string(),
+                    "text/plain".to_string(),
+                    b"hello".to_vec(),
+                )],
                 client_message_id: None,
                 idempotency_key: None,
+                send_at: None,
                 dry_run: true,
             },
         )
@@ -1276,13 +1281,14 @@ fn channel_file_upload_uses_team_cookie_and_fails_without_folder() {
                 importance: Importance::Normal,
                 mentions: Vec::new(),
                 images: Vec::new(),
-                files: vec![MediaUpload {
-                    filename: "doc.txt".to_string(),
-                    content_type: "text/plain".to_string(),
-                    bytes: b"hello".to_vec(),
-                }],
+                files: vec![FileUpload::from_bytes(
+                    "doc.txt".to_string(),
+                    "text/plain".to_string(),
+                    b"hello".to_vec(),
+                )],
                 client_message_id: None,
                 idempotency_key: None,
+                send_at: None,
                 dry_run: false,
             },
         )
@@ -1303,13 +1309,14 @@ fn channel_file_upload_uses_team_cookie_and_fails_without_folder() {
                 importance: Importance::Normal,
                 mentions: Vec::new(),
                 images: Vec::new(),
-                files: vec![MediaUpload {
-                    filename: "doc.txt".to_string(),
-                    content_type: "text/plain".to_string(),
-                    bytes: b"hello".to_vec(),
-                }],
+                files: vec![FileUpload::from_bytes(
+                    "doc.txt".to_string(),
+                    "text/plain".to_string(),
+                    b"hello".to_vec(),
+                )],
                 client_message_id: None,
                 idempotency_key: None,
+                send_at: None,
                 dry_run: false,
             },
         )
@@ -1318,7 +1325,10 @@ fn channel_file_upload_uses_team_cookie_and_fails_without_folder() {
 
     h.join().unwrap();
     let recorded = seen.lock().unwrap();
-    let sp_upload = recorded.iter().find(|r| r.url.contains("/Files/add(")).unwrap();
+    let sp_upload = recorded
+        .iter()
+        .find(|r| r.url.contains("/Files/AddUsingPath("))
+        .unwrap();
     assert!(
         sp_upload
             .headers
@@ -1713,4 +1723,322 @@ fn transport_allows_regional_subdomain_redirects_and_blocks_unsafe_targets() {
         "https://contoso.sharepoint.com/_api/contextinfo",
     )
     .is_none());
+}
+
+#[test]
+fn sharepoint_chunked_upload_streams_large_file_from_disk() {
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+    std::env::set_var("TEAMS_CLI_HOME", &home);
+    std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+
+    let big_path = home.join("bundle.zip");
+    let total_size: usize = 17 * 1024 * 1024;
+    std::fs::write(&big_path, vec![0x5Au8; total_size]).unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let calls: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_bg = Arc::clone(&calls);
+    let h = thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok(mut req) = server.recv() else { break };
+            let mut body_len = 0usize;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match req.as_reader().read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body_len += n,
+                }
+            }
+            let method = req.method().as_str().to_string();
+            let url = req.url().to_string();
+            calls_bg.lock().unwrap().push((method.clone(), url.clone(), body_len));
+            let resp_body = if url == "/_api/web/currentuser" {
+                r#"{"Email":"me@contoso.com"}"#
+            } else if url.ends_with("/_api/contextinfo") {
+                r#"{"FormDigestValue":"chunk-digest"}"#
+            } else if url.contains("/Files/AddUsingPath(") {
+                r#"{"UniqueId":"stub-guid","Name":"bundle.zip","ServerRelativeUrl":"/personal/me_contoso_com/Documents/Microsoft Teams Chat Files/bundle.zip"}"#
+            } else if url.contains("/StartUpload(") {
+                r#"{"value":"8388608"}"#
+            } else if url.contains("/ContinueUpload(") {
+                r#"{"value":"16777216"}"#
+            } else if url.contains("/FinishUpload(") {
+                r#"{"UniqueId":"final-guid-17m","Name":"bundle.zip","ServerRelativeUrl":"/personal/me_contoso_com/Documents/Microsoft Teams Chat Files/bundle.zip"}"#
+            } else if url.contains("/ShareLink") {
+                r#"{"sharingLinkInfo":{"Url":"https://contoso-my.sharepoint.com/:u:/g/biglink","ShareId":"sh-big"}}"#
+            } else {
+                r#"{"OriginalArrivalTime":1799999999888}"#
+            };
+            let status = if url.ends_with("/messages") { 201 } else { 200 };
+            let _ = req.respond(tiny_http::Response::from_string(resp_body).with_status_code(status));
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let live = LiveService::with_session(
+        fake_session(),
+        ServiceEndpoints {
+            chatsvc_base: base.clone(),
+            ams_base: base.clone(),
+            presence_base: base.clone(),
+            sharepoint_base_override: Some(base),
+        },
+        true,
+    );
+    let conn = teams_cli::storage::archive::connect_readonly(Some(&home.join("archive.sqlite3"))).unwrap();
+    let cli_p = Principal::cli();
+
+    let sent = live
+        .send_message(
+            ArchiveSource::Conn(&conn),
+            &cli_p,
+            SendMessageRequest {
+                target: "48:notes".to_string(),
+                text: "big zip".to_string(),
+                format: BodyFormat::Plain,
+                reply_to: None,
+                quote: None,
+                subject: None,
+                importance: Importance::Normal,
+                mentions: Vec::new(),
+                images: Vec::new(),
+                files: vec![FileUpload::from_path(
+                    "bundle.zip".to_string(),
+                    "application/zip".to_string(),
+                    big_path,
+                    total_size as u64,
+                )],
+                client_message_id: None,
+                idempotency_key: None,
+                send_at: None,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(sent["sent"], true);
+    assert_eq!(sent["filesUploaded"][0]["itemId"], "final-guid-17m");
+    assert_eq!(sent["filesUploaded"][0]["sizeBytes"], total_size as u64);
+
+    h.join().unwrap();
+    let seen = calls.lock().unwrap();
+    assert_eq!(seen.len(), 8);
+    assert!(seen
+        .iter()
+        .any(|(_, u, n)| u.contains("/Files/AddUsingPath(") && *n == 0));
+    assert!(seen
+        .iter()
+        .any(|(_, u, n)| u.contains("/StartUpload(uploadId=guid'") && *n == 8 * 1024 * 1024));
+    assert!(seen.iter().any(|(_, u, n)| u.contains("/ContinueUpload(uploadId=guid'")
+        && u.contains("fileOffset=8388608")
+        && *n == 8 * 1024 * 1024));
+    assert!(seen.iter().any(|(_, u, n)| u.contains("/FinishUpload(uploadId=guid'")
+        && u.contains("fileOffset=16777216")
+        && *n == 1024 * 1024));
+    std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+}
+
+#[test]
+fn drafts_reminders_scheduled_send_and_work_location_work() {
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+    std::env::set_var("TEAMS_CLI_HOME", &home);
+    std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+    std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+
+    {
+        let conn = teams_cli::storage::archive::connect(Some(&home.join("archive.sqlite3"))).unwrap();
+        let draft_doc = json!({
+            "conversationId": "48:drafts",
+            "replyChainId": "draft-1",
+            "originalArrivalTime": 1796000000000i64,
+            "messageMap": {
+                "m1": {
+                    "id": "draft-1",
+                    "content": "<p>Queued update</p>",
+                    "draftType": "ScheduledDraft",
+                    "draftDetails": { "sendAt": "1896000000000" },
+                    "properties": {
+                        "timestamp": "1796000000000",
+                        "subject": "Weekly",
+                        "sendAt": "1896000000000",
+                        "activity": { "sourceThreadId": GROUP }
+                    }
+                }
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO record_versions (source, record_key, hash, data, captured_at) \
+             VALUES (?1, '48:drafts/draft-1', 'h-draft-1', ?2, 1)",
+            rusqlite::params![teams_cli::query::views::DRAFTS, draft_doc],
+        )
+        .unwrap();
+    }
+
+    let (base, seen, h) = mock_upstream(7, |req| {
+        if req.url == "/api/chatsvc/amer/v1/users/ME/drafts" && req.method == "POST" {
+            return (201, vec![], r#"{"id":"draft-created-1"}"#.to_string());
+        }
+        (200, vec![], "{}".to_string())
+    });
+
+    let live = Arc::new(LiveService::with_session(
+        fake_session(),
+        ServiceEndpoints {
+            chatsvc_base: base.clone(),
+            ams_base: base.clone(),
+            presence_base: base,
+            sharepoint_base_override: None,
+        },
+        true,
+    ));
+    let daemon_handle = daemon::start_with_live(0, None, false, live).unwrap();
+    let addr = daemon_handle.addr();
+
+    let full_tok = daemon::create_named_token(
+        "full-ops",
+        None,
+        &[
+            Scope::Read,
+            Scope::Send,
+            Scope::Modify,
+            Scope::React,
+            Scope::PresenceWrite,
+        ],
+        None,
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let notes_only_tok =
+        daemon::create_named_token("notes-mod", None, &[Scope::Modify], Some(vec!["48:notes".to_string()])).unwrap()
+            ["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let (code, listed) = get_with(addr, "/v1/drafts?scheduledOnly=true", &full_tok);
+    assert_eq!(code, 200, "{listed}");
+    assert_eq!(listed["drafts"][0]["draftId"], "draft-1");
+    assert_eq!(listed["drafts"][0]["scheduled"], true);
+
+    let (code, err) = post_json_with(
+        addr,
+        "/v1/live/drafts/delete",
+        &notes_only_tok,
+        &[],
+        r#"{"draftId":"draft-1","dryRun":true}"#,
+    );
+    assert_eq!(
+        code, 403,
+        "draft belonging to GROUP must be blocked for 48:notes token: {err}"
+    );
+    assert_eq!(err["error"]["code"], "chat_not_allowed");
+
+    let (code, err) = post_json_with(
+        addr,
+        "/v1/live/messages/send",
+        &full_tok,
+        &[],
+        r#"{"target":"48:notes","text":"later","sendAt":"2h"}"#,
+    );
+    assert_eq!(code, 400, "48:notes scheduled send must fail with bad_param: {err}");
+
+    let (code, sched) = post_json_with(
+        addr,
+        "/v1/live/messages/send",
+        &full_tok,
+        &[],
+        &json!({"target": GROUP, "text": "later", "sendAt": "2h"}).to_string(),
+    );
+    assert_eq!(code, 200, "{sched}");
+    assert_eq!(sched["scheduled"], true);
+    assert_eq!(sched["draftId"], "draft-created-1");
+
+    let (code, draft) = post_json_with(
+        addr,
+        "/v1/live/drafts/create",
+        &full_tok,
+        &[],
+        &json!({"target": GROUP, "text": "wip"}).to_string(),
+    );
+    assert_eq!(code, 200, "{draft}");
+    assert_eq!(draft["saved"], true);
+
+    let (code, upd) = post_json_with(
+        addr,
+        "/v1/live/drafts/update",
+        &full_tok,
+        &[],
+        &json!({"draftId": "draft-created-1", "target": GROUP, "text": "wip v2"}).to_string(),
+    );
+    assert_eq!(code, 200, "{upd}");
+    assert_eq!(upd["updated"], true);
+
+    let (code, del) = post_json_with(
+        addr,
+        "/v1/live/drafts/delete",
+        &full_tok,
+        &[],
+        r#"{"draftId":"draft-created-1"}"#,
+    );
+    assert_eq!(code, 200, "{del}");
+    assert_eq!(del["deleted"], true);
+
+    let (code, rem) = post_json_with(
+        addr,
+        "/v1/live/messages/remind",
+        &full_tok,
+        &[],
+        &json!({"messageId": format!("{GROUP}/{MID}"), "at": "1h"}).to_string(),
+    );
+    assert_eq!(code, 200, "{rem}");
+    assert_eq!(rem["cleared"], false);
+
+    let (code, unrem) = post_json_with(
+        addr,
+        "/v1/live/messages/unremind",
+        &full_tok,
+        &[],
+        &json!({"messageId": format!("{GROUP}/{MID}")}).to_string(),
+    );
+    assert_eq!(code, 200, "{unrem}");
+    assert_eq!(unrem["cleared"], true);
+
+    let (code, loc) = post_json_with(
+        addr,
+        "/v1/live/presence/location",
+        &full_tok,
+        &[],
+        r#"{"location":"remote","expires":"4h"}"#,
+    );
+    assert_eq!(code, 200, "{loc}");
+    assert_eq!(loc["location"], "Remote");
+
+    h.join().unwrap();
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 7);
+    let sched_body: Value = serde_json::from_str(&recorded[0].body).unwrap();
+    assert_eq!(sched_body["draftType"], "ScheduledDraft");
+    assert!(sched_body["draftDetails"]["sendAt"].as_str().is_some());
+    let reg_body: Value = serde_json::from_str(&recorded[1].body).unwrap();
+    assert_eq!(reg_body["draftType"], "RegularDraft");
+    assert_eq!(recorded[2].method, "PUT");
+    assert!(recorded[2].url.ends_with("/users/ME/drafts/draft-created-1"));
+    assert_eq!(recorded[3].method, "DELETE");
+    let rem_body: Value = serde_json::from_str(&recorded[4].body).unwrap();
+    assert!(rem_body["r"].as_i64().is_some());
+    let unrem_body: Value = serde_json::from_str(&recorded[5].body).unwrap();
+    assert_eq!(unrem_body["dr"], true);
+    let loc_body: Value = serde_json::from_str(&recorded[6].body).unwrap();
+    assert_eq!(loc_body["location"], 2);
+    assert!(loc_body["expirationTime"].as_str().is_some());
+
+    daemon_handle.shutdown();
+    std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
 }

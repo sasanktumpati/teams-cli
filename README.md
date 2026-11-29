@@ -2,7 +2,7 @@
 
 Local-first archive, CLI, and scoped loopback HTTP API for Microsoft Teams (v2) on macOS.
 
-Reads the Teams desktop IndexedDB/LevelDB cache into an append-only SQLite archive (`~/Library/Application Support/teams-cli/archive.sqlite3`) so messages, edits, deletions, attachments, calls, and meetings are kept permanently even after Teams evicts them — and supports live Teams actions (sending messages with Markdown, `@mentions`, quotes, inline images, and OneDrive/SharePoint file attachments; reactions, edits, deletes, pins, saves, forwards, chat management, and live presence) protected by explicit guardrails and scoped bearer tokens.
+Reads the Teams desktop IndexedDB/LevelDB cache into an append-only SQLite archive (`~/Library/Application Support/teams-cli/archive.sqlite3`) so messages, edits, deletions, attachments, calls, and meetings are kept permanently even after Teams evicts them — and supports live Teams actions (sending and scheduling messages with Markdown, `@mentions`, quotes, inline images, and streaming chunked OneDrive/SharePoint file uploads; drafts, reminders, reactions, edits, deletes, pins, saves, forwards, chat management, live presence, and work location) protected by explicit guardrails and scoped bearer tokens.
 
 ## Install
 
@@ -73,6 +73,10 @@ teams meetings --since today
 teams chat export "Project" --out ~/project.md
 
 teams msg send 48:notes "**Shipped!**" --markdown --file ./report.pdf --image ./shot.png --dry-run
+teams msg send "Project" "Morning standup notes" --at 2h --dry-run
+teams msg draft list
+teams msg draft create "Project" "WIP release notes"
+teams msg remind 48:notes/1795219003436 2h
 teams msg react 48:notes/1795219003436 👍
 teams msg edit 48:notes/1795219003436 "Updated copy" --dry-run
 teams msg forward 1795219003436 48:notes --comment "FYI" --dry-run
@@ -81,6 +85,7 @@ teams chat read "Project"
 teams presence
 teams presence set dnd --for 2h
 teams presence message set "Heads down" --for 2h
+teams presence location remote --for 4h
 ```
 
 Add `--json` to commands for machine-readable output matching the HTTP API.

@@ -101,6 +101,8 @@ const HAPPY_CASES: [string, Record<string, unknown>][] = [
   ["saved", { includeUnsaved: true }],
   ["pinned", {}],
   ["pinned", { chat: "Launch" }],
+  ["drafts", {}],
+  ["drafts", { scheduledOnly: true }],
   ["records", {}],
   ["records", { source: "call-history-manager/call-history" }],
   ["records", { source: "call-history-manager/call-history", key: "c2", allVersions: true }],

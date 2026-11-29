@@ -696,6 +696,7 @@ fn send_via(
             files: Vec::new(),
             client_message_id: client_message_id.map(String::from),
             idempotency_key: None,
+            send_at: None,
             dry_run,
         },
     )
