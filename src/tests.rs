@@ -402,6 +402,100 @@ fn test_auth_cookies_onedrive_fetch_and_restricted_send() {
     assert_eq!(cookies::build_cookie_header(&cks, "https://evil.com/steal", None), "");
 
     assert_eq!(
+        cookies::sharepoint_sibling_host("contoso-my.sharepoint.com").as_deref(),
+        Some("contoso.sharepoint.com")
+    );
+    assert_eq!(
+        cookies::sharepoint_sibling_host("contoso.sharepoint.com").as_deref(),
+        Some("contoso-my.sharepoint.com")
+    );
+    assert_eq!(
+        cookies::sharepoint_sibling_host(".CONTOSO.sharepoint.com.").as_deref(),
+        Some("contoso-my.sharepoint.com")
+    );
+    assert_eq!(cookies::sharepoint_sibling_host("contoso-admin.sharepoint.com"), None);
+    assert_eq!(
+        cookies::sharepoint_sibling_host("contoso-admin-my.sharepoint.com"),
+        None
+    );
+    assert_eq!(cookies::sharepoint_sibling_host("contoso-my-my.sharepoint.com"), None);
+    assert_eq!(cookies::sharepoint_sibling_host("sub.contoso.sharepoint.com"), None);
+    assert_eq!(cookies::sharepoint_sibling_host("sharepoint.com"), None);
+    assert_eq!(cookies::sharepoint_sibling_host("-my.sharepoint.com"), None);
+    assert_eq!(cookies::sharepoint_sibling_host("evil.com"), None);
+
+    let sp_cks = vec![
+        cookies::Cookie {
+            host_key: "contoso-my.sharepoint.com".into(),
+            name: "SPOIDCRL".into(),
+            value: "MY_SPO".into(),
+            path: "/".into(),
+            expires_utc: 0,
+            partitioned: true,
+        },
+        cookies::Cookie {
+            host_key: "contoso-my.sharepoint.com".into(),
+            name: "FedAuth".into(),
+            value: "MY_FED".into(),
+            path: "/".into(),
+            expires_utc: 0,
+            partitioned: false,
+        },
+        cookies::Cookie {
+            host_key: "contoso.sharepoint.com".into(),
+            name: "MSFPC".into(),
+            value: "TEAM_FPC".into(),
+            path: "/".into(),
+            expires_utc: 0,
+            partitioned: true,
+        },
+    ];
+    assert_eq!(
+        cookies::build_cookie_header(&sp_cks, "https://contoso.sharepoint.com/sites/Eng/file.zip", None),
+        "MSFPC=TEAM_FPC; SPOIDCRL=MY_SPO"
+    );
+    assert_eq!(
+        cookies::build_cookie_header(&sp_cks, "https://other.sharepoint.com/sites/Eng/file.zip", None),
+        ""
+    );
+    assert_eq!(
+        cookies::build_cookie_header(&sp_cks, "https://contoso-admin.sharepoint.com/", None),
+        ""
+    );
+
+    let mut sp_direct = sp_cks.clone();
+    sp_direct.push(cookies::Cookie {
+        host_key: "contoso.sharepoint.com".into(),
+        name: "SPOIDCRL".into(),
+        value: "TEAM_SPO".into(),
+        path: "/".into(),
+        expires_utc: 0,
+        partitioned: true,
+    });
+    assert_eq!(
+        cookies::build_cookie_header(&sp_direct, "https://contoso.sharepoint.com/sites/Eng/file.zip", None),
+        "MSFPC=TEAM_FPC; SPOIDCRL=TEAM_SPO"
+    );
+
+    let mut sp_empty_direct = sp_cks;
+    sp_empty_direct.push(cookies::Cookie {
+        host_key: "contoso.sharepoint.com".into(),
+        name: "SPOIDCRL".into(),
+        value: String::new(),
+        path: "/".into(),
+        expires_utc: 0,
+        partitioned: false,
+    });
+    assert_eq!(
+        cookies::build_cookie_header(
+            &sp_empty_direct,
+            "https://contoso.sharepoint.com/sites/Eng/file.zip",
+            None
+        ),
+        "MSFPC=TEAM_FPC; SPOIDCRL=MY_SPO"
+    );
+
+    assert_eq!(
         fetch::rewrite_download_url("https://contoso.sharepoint.com/:x:/g/personal/doc"),
         "https://contoso.sharepoint.com/:x:/g/personal/doc?download=1"
     );

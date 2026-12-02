@@ -1570,7 +1570,7 @@ fn session_extraction_and_cache_reloads_missing_credentials() {
         },
         Cookie {
             host_key: "contoso-my.sharepoint.com".to_string(),
-            name: "SPOIDCRL".to_string(),
+            name: "FedAuth".to_string(),
             value: "personal-auth".to_string(),
             path: "/".to_string(),
             expires_utc: 0,
@@ -1592,9 +1592,42 @@ fn session_extraction_and_cache_reloads_missing_credentials() {
     assert!(sp.personal_cookie_header.is_some());
     assert!(
         sp.team_cookie_header.is_none(),
-        "telemetry .sharepoint.com cookie must not mark team SharePoint auth ready: {:?}",
+        "telemetry .sharepoint.com cookie and host-bound FedAuth must not mark team SharePoint auth ready: {:?}",
         sp.team_cookie_header
     );
+
+    let cookies_spoidcrl_personal = vec![
+        Cookie {
+            host_key: "contoso-my.sharepoint.com".to_string(),
+            name: "SPOIDCRL".to_string(),
+            value: "tenant-spoidcrl".to_string(),
+            path: "/".to_string(),
+            expires_utc: 0,
+            partitioned: true,
+        },
+        Cookie {
+            host_key: "contoso.sharepoint.com".to_string(),
+            name: "MSFPC".to_string(),
+            value: "guid=1".to_string(),
+            path: "/".to_string(),
+            expires_utc: 0,
+            partitioned: true,
+        },
+    ];
+    let extracted_sp = extract_session_from_cookies(&cookies_spoidcrl_personal, now);
+    let sp_shared = extracted_sp.sharepoint.as_ref().unwrap();
+    assert_eq!(sp_shared.personal_host, "contoso-my.sharepoint.com");
+    assert_eq!(sp_shared.team_host, "contoso.sharepoint.com");
+    assert!(
+        sp_shared
+            .personal_cookie_header
+            .as_deref()
+            .unwrap()
+            .contains("SPOIDCRL=tenant-spoidcrl")
+    );
+    let team_hdr = sp_shared.team_cookie_header.as_deref().unwrap();
+    assert!(team_hdr.contains("MSFPC=guid=1"), "{team_hdr}");
+    assert!(team_hdr.contains("SPOIDCRL=tenant-spoidcrl"), "{team_hdr}");
 
     let phase = Arc::new(AtomicUsize::new(0));
     let phase_bg = Arc::clone(&phase);

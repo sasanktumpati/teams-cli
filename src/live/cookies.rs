@@ -451,6 +451,37 @@ pub fn cookie_matches_host(host_key: &str, req_host: &str) -> bool {
     domain_matches(host_key, req_host)
 }
 
+pub fn sharepoint_sibling_host(host: &str) -> Option<String> {
+    let h = host.trim().to_ascii_lowercase();
+    let h = h.trim_end_matches('.').trim_start_matches('.');
+    if let Some(tenant) = h.strip_suffix("-my.sharepoint.com") {
+        if !tenant.is_empty() && !tenant.contains('.') && !tenant.ends_with("-admin") && !tenant.ends_with("-my") {
+            return Some(format!("{tenant}.sharepoint.com"));
+        }
+        return None;
+    }
+    if let Some(tenant) = h.strip_suffix(".sharepoint.com")
+        && !tenant.is_empty()
+        && !tenant.contains('.')
+        && !tenant.ends_with("-admin")
+    {
+        return Some(format!("{tenant}-my.sharepoint.com"));
+    }
+    None
+}
+
+pub fn cookie_matches_sharepoint_sibling(cookie: &Cookie, req_host: &str) -> bool {
+    if cookie.name != "SPOIDCRL" || cookie.value.trim().is_empty() {
+        return false;
+    }
+    let Some(sibling) = sharepoint_sibling_host(req_host) else {
+        return false;
+    };
+    let hk = cookie.host_key.trim().to_ascii_lowercase();
+    let hk = hk.trim_end_matches('.').trim_start_matches('.');
+    hk == sibling
+}
+
 fn domain_matches(host_key: &str, req_host: &str) -> bool {
     let req = req_host.trim().to_ascii_lowercase();
     let req = req.trim_end_matches('.');
@@ -492,15 +523,28 @@ pub fn build_cookie_header(cookies: &[Cookie], url_str: &str, now_opt: Option<f6
     let req_path = u.path();
     let now_ts = now_opt.unwrap_or_else(now_unix_f64);
 
-    let mut matched: Vec<&Cookie> = cookies
+    let mut matched: Vec<(bool, &Cookie)> = cookies
         .iter()
-        .filter(|c| {
-            !is_expired(c.expires_utc, now_ts) && domain_matches(&c.host_key, &host) && path_matches(&c.path, req_path)
+        .filter_map(|c| {
+            if is_expired(c.expires_utc, now_ts) || !path_matches(&c.path, req_path) {
+                return None;
+            }
+            if c.name == "SPOIDCRL" && c.value.trim().is_empty() {
+                return None;
+            }
+            if domain_matches(&c.host_key, &host) {
+                Some((false, c))
+            } else if cookie_matches_sharepoint_sibling(c, &host) {
+                Some((true, c))
+            } else {
+                None
+            }
         })
         .collect();
-    matched.sort_by(|a, b| {
-        a.partitioned
-            .cmp(&b.partitioned)
+    matched.sort_by(|(a_sib, a), (b_sib, b)| {
+        a_sib
+            .cmp(b_sib)
+            .then_with(|| a.partitioned.cmp(&b.partitioned))
             .then_with(|| b.path.len().cmp(&a.path.len()))
             .then_with(|| a.host_key.starts_with('.').cmp(&b.host_key.starts_with('.')))
             .then_with(|| b.host_key.len().cmp(&a.host_key.len()))
@@ -508,7 +552,7 @@ pub fn build_cookie_header(cookies: &[Cookie], url_str: &str, now_opt: Option<f6
 
     let mut seen = HashSet::new();
     let mut parts = Vec::new();
-    for c in matched {
+    for (_, c) in matched {
         let bad = |s: &str| s.contains(['\r', '\n', '\0']);
         if bad(&c.name) || bad(&c.value) {
             continue;

@@ -307,7 +307,7 @@ fn extract_sharepoint_session(loaded: &[Cookie], now_ts: f64) -> Option<SharePoi
         }
         let host = c.host_key.trim_start_matches('.').to_ascii_lowercase();
         if let Some(prefix) = host.strip_suffix("-my.sharepoint.com") {
-            if !prefix.is_empty() && !prefix.contains('.') {
+            if !prefix.is_empty() && !prefix.contains('.') && !prefix.ends_with("-admin") && !prefix.ends_with("-my") {
                 personal_host.get_or_insert_with(|| host.clone());
                 team_host.get_or_insert_with(|| format!("{prefix}.sharepoint.com"));
             }
@@ -327,7 +327,8 @@ fn extract_sharepoint_session(loaded: &[Cookie], now_ts: f64) -> Option<SharePoi
             matches!(c.name.as_str(), "SPOIDCRL" | "FedAuth")
                 && !c.value.trim().is_empty()
                 && !cookies::is_expired(c.expires_utc, now_ts)
-                && cookies::cookie_matches_host(&c.host_key, target_host)
+                && (cookies::cookie_matches_host(&c.host_key, target_host)
+                    || cookies::cookie_matches_sharepoint_sibling(c, target_host))
         })
     };
     let personal_cookie_header = if has_auth_for(&personal_host) {

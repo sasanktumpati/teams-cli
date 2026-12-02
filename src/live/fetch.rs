@@ -629,6 +629,8 @@ pub fn fetch_attachment_with_limit(
 
     let mut current_url = rewrite_download_url(&att.url);
     let mut final_resp = None;
+    let mut last_sp_host: Option<String> = None;
+    let mut last_sp_had_auth = false;
     for hop in 0..=MAX_REDIRECTS {
         let parsed =
             Url::parse(&current_url).map_err(|e| FetchError(format!("Invalid URL {}: {e}", Quoted(&current_url))))?;
@@ -639,14 +641,33 @@ pub fn fetch_attachment_with_limit(
             )));
         }
         if cookies::is_login_host(parsed.host_str()) {
+            if let Some(ref sp_host) = last_sp_host
+                && !last_sp_had_auth
+            {
+                return Err(FetchError(format!(
+                    "SharePoint session cookie for '{sp_host}' is missing or expired (redirected to Microsoft login). \
+                     Open a file or Files tab in Microsoft Teams to refresh your SharePoint session, then try again."
+                )));
+            }
             return Err(FetchError(
                 "Teams session cookies have expired (redirected to Microsoft login). \
                  Open Microsoft Teams to refresh your session, then try again."
                     .to_string(),
             ));
         }
-        let mut req = agent.get(&current_url).header("User-Agent", cookies::USER_AGENT);
-        let hdr = cookies::build_cookie_header(&cookies, &current_url, None);
+        let req_url = parsed.as_str();
+        let mut req = agent.get(req_url).header("User-Agent", cookies::USER_AGENT);
+        let hdr = cookies::build_cookie_header(&cookies, req_url, None);
+        if let Some(h) = parsed.host_str() {
+            let h_lc = h.trim_end_matches('.').to_ascii_lowercase();
+            if h_lc == "sharepoint.com" || h_lc.ends_with(".sharepoint.com") {
+                last_sp_host = Some(h_lc);
+                last_sp_had_auth = hdr
+                    .split(';')
+                    .map(str::trim)
+                    .any(|p| p.starts_with("SPOIDCRL=") || p.starts_with("FedAuth="));
+            }
+        }
         if !hdr.is_empty() {
             req = req.header("Cookie", &hdr);
         }
