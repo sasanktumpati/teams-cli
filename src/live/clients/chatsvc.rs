@@ -448,3 +448,76 @@ pub fn remove_member(
     let resp = transport.request_json("DELETE", &url, &[("Authentication", &auth)], None, &[&tok.token])?;
     Ok(resp.status)
 }
+
+pub fn list_conversations(
+    transport: &Transport,
+    tok: &SkypeToken,
+    page_size: usize,
+    next_url: Option<&str>,
+) -> Result<Value, LiveError> {
+    let url = match next_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => u.to_string(),
+        None => {
+            let ps = page_size.clamp(1, 500);
+            format!(
+                "{}/users/ME/conversations?view=msnp24Equivalent&pageSize={ps}&targetType=Passport|Skype|Lync|Thread|PSTN|Agent",
+                chatsvc_base(transport, &tok.region)
+            )
+        }
+    };
+    let auth = auth_header(tok);
+    let resp = transport.request_json("GET", &url, &[("Authentication", &auth)], None, &[&tok.token])?;
+    resp.json()
+        .ok_or_else(|| LiveError::upstream("Teams conversations endpoint returned non-JSON response."))
+}
+
+pub fn list_messages(
+    transport: &Transport,
+    tok: &SkypeToken,
+    conv_id: &str,
+    page_size: usize,
+    start_time_ms: Option<i64>,
+    backward_link: Option<&str>,
+) -> Result<Value, LiveError> {
+    let url = match backward_link.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => u.to_string(),
+        None => {
+            let conv_seg = percent_encode_conv(conv_id);
+            let ps = page_size.clamp(1, 200);
+            let start = start_time_ms.unwrap_or(1).max(1);
+            format!(
+                "{}/users/ME/conversations/{conv_seg}/messages?view=msnp24Equivalent&pageSize={ps}&startTime={start}",
+                chatsvc_base(transport, &tok.region)
+            )
+        }
+    };
+    let auth = auth_header(tok);
+    let resp = transport.request_json("GET", &url, &[("Authentication", &auth)], None, &[&tok.token])?;
+    resp.json()
+        .ok_or_else(|| LiveError::upstream("Teams messages endpoint returned non-JSON response."))
+}
+
+pub fn get_message(transport: &Transport, tok: &SkypeToken, target: &MessageRef) -> Result<Value, LiveError> {
+    let conv_seg = target.conversation_segment();
+    let msg_seg = percent_encode_segment(&target.message_id);
+    let url = format!(
+        "{}/users/ME/conversations/{conv_seg}/messages/{msg_seg}?view=msnp24Equivalent",
+        chatsvc_base(transport, &tok.region)
+    );
+    let auth = auth_header(tok);
+    let resp = transport.request_json("GET", &url, &[("Authentication", &auth)], None, &[&tok.token])?;
+    resp.json()
+        .ok_or_else(|| LiveError::upstream("Teams message lookup returned non-JSON response."))
+}
+
+pub fn get_thread(transport: &Transport, tok: &SkypeToken, conv_id: &str) -> Result<Value, LiveError> {
+    let conv_seg = percent_encode_conv(conv_id);
+    let url = format!(
+        "{}/threads/{conv_seg}?view=msnp24Equivalent",
+        chatsvc_base(transport, &tok.region)
+    );
+    let auth = auth_header(tok);
+    let resp = transport.request_json("GET", &url, &[("Authentication", &auth)], None, &[&tok.token])?;
+    resp.json()
+        .ok_or_else(|| LiveError::upstream("Teams thread lookup returned non-JSON response."))
+}

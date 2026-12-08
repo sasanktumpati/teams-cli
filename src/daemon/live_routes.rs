@@ -2,6 +2,7 @@ use crate::daemon::pool::ReadConnPool;
 use crate::live::compose::{self, BodyFormat, Importance};
 use crate::live::error::LiveError;
 use crate::live::policy::{Action, Principal, Scope};
+use crate::live::service::backfill::{BackfillRequest, DEFAULT_BACKFILL_MAX_PAGES, DEFAULT_BACKFILL_PAGE_SIZE};
 use crate::live::service::chats::{ChatStateRequest, CreateChatRequest, MemberChangeRequest, RenameChatRequest};
 use crate::live::service::messages::{
     DeleteDraftRequest, DraftRequest, EditMessageRequest, FileUpload, ForwardMessageRequest, MAX_FILES_PER_MESSAGE,
@@ -237,6 +238,23 @@ struct SetStatusMessageBody {
     dry_run: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct BackfillBody {
+    #[serde(default)]
+    chat: Option<String>,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    max_pages: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+    #[serde(default)]
+    conversations_only: bool,
+}
+
 pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
     match (method, path) {
         ("GET", "/v1/live/status") => Some((Scope::Read, false, 0)),
@@ -279,6 +297,7 @@ pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
         ("POST", "/v1/live/presence/location") => {
             Some((Action::SetWorkLocation.required_scope(), true, SMALL_JSON_BODY_CAP))
         }
+        ("POST", "/v1/live/backfill") => Some((Action::Backfill.required_scope(), true, SMALL_JSON_BODY_CAP)),
         _ => None,
     }
 }
@@ -745,6 +764,21 @@ pub fn dispatch(
         ("POST", "/v1/live/presence/location") => {
             let b: SetWorkLocationBody = parse_json_body(body)?;
             live.set_work_location(principal, &b.location, b.expires.as_deref(), b.dry_run)
+        }
+        ("POST", "/v1/live/backfill") => {
+            let b: BackfillBody = parse_json_body(body)?;
+            live.backfill(
+                archive,
+                principal,
+                BackfillRequest {
+                    chat: b.chat,
+                    all: b.all,
+                    since: b.since,
+                    max_pages: b.max_pages.unwrap_or(DEFAULT_BACKFILL_MAX_PAGES),
+                    page_size: b.page_size.unwrap_or(DEFAULT_BACKFILL_PAGE_SIZE),
+                    conversations_only: b.conversations_only,
+                },
+            )
         }
         _ => Err(LiveError::not_found(format!("No live route {method} {path}"))),
     }

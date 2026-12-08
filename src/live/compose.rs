@@ -611,8 +611,18 @@ pub fn normalize_reaction_key(raw: &str) -> Result<String, LiveError> {
             {
                 return Ok(trimmed.to_ascii_lowercase());
             }
+            let cps: Vec<String> = trimmed
+                .chars()
+                .filter(|&c| !matches!(c, '\u{fe0f}' | '\u{fe0e}' | '\u{200d}'))
+                .map(|c| c as u32)
+                .filter(|&cp| cp > 0x7f)
+                .map(|cp| format!("{cp:x}"))
+                .collect();
+            if !cps.is_empty() && cps.len() <= 4 && !trimmed.chars().any(char::is_whitespace) {
+                return Ok(cps.join("_"));
+            }
             return Err(LiveError::bad(format!(
-                "Unsupported reaction '{trimmed}'. Use a standard emoji (👍, ❤️, 😂, 😮, 😢, 😡, 🎉, 👏, 🙏, 💯, 🔥, 👀, 🚀, ✅) or Teams emotion key (e.g. like, heart, 1f389_partypopper)."
+                "Unsupported reaction '{trimmed}'. Use any emoji (e.g. 👍, ❤️, 🔥, 🤖) or Teams emotion key (e.g. like, heart, 1f389_partypopper)."
             )));
         }
     };

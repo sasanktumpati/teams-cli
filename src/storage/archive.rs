@@ -315,7 +315,7 @@ fn message_unchanged(m: &Message, p: &PreparedMsg, c: &CachedMsg) -> bool {
         && m.edited_at == c.edited_at
         && m.deleted_at == c.deleted_at
         && (m.thread_id.is_none() || m.thread_id == c.thread_id)
-        && (m.sender_name.is_empty() || c.sender_name.as_deref() == Some(m.sender_name.as_str()))
+        && (identity::is_placeholder_name(&m.sender_name) || c.sender_name.as_deref() == Some(m.sender_name.as_str()))
         && (m.importance.is_empty() || c.importance.as_deref() == Some(m.importance.as_str()))
         && c.reactions.as_deref() == Some(p.reactions_json.as_str())
         && c.properties.as_deref() == Some(p.props_json.as_str())
@@ -392,7 +392,7 @@ fn batch_touch_messages(conn: &Connection, pks: &[i64], now: i64) -> Result<(), 
     Ok(())
 }
 
-fn schema_capabilities(conn: &Connection) -> Result<(bool, bool, bool), ArchiveError> {
+fn schema_capabilities(conn: &Connection) -> Result<(bool, bool, bool, bool), ArchiveError> {
     let schema_ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
     let has_member_table = schema_ver >= 5 || db::table_exists(conn, "conversation_members");
     let has_mention_table = schema_ver >= 6 || db::table_exists(conn, "message_mentions");
@@ -408,7 +408,19 @@ fn schema_capabilities(conn: &Connection) -> Result<(bool, bool, bool), ArchiveE
         }
         found
     };
-    Ok((has_member_table, has_mention_table, has_read_cols))
+    let has_departed_col = if schema_ver >= 10 {
+        true
+    } else {
+        let mut found = false;
+        let mut stmt = conn.prepare("PRAGMA table_info(people)")?;
+        for c in stmt.query_map([], |r| r.get::<_, String>(1))? {
+            if c? == "departed_at" {
+                found = true;
+            }
+        }
+        found
+    };
+    Ok((has_member_table, has_mention_table, has_read_cols, has_departed_col))
 }
 
 fn apply_message_slice(
@@ -529,6 +541,7 @@ struct StreamingApplier<'a> {
     has_member_table: bool,
     has_mention_table: bool,
     has_read_cols: bool,
+    has_departed_col: bool,
     st: BTreeMap<String, i64>,
     conv_new: i64,
     rv_new: i64,
@@ -595,7 +608,7 @@ impl ExtractSink for StreamingApplier<'_> {
     }
 
     fn on_person(&mut self, person: Person) -> Result<(), Self::Error> {
-        upsert_person(self.conn, &person, self.now)
+        upsert_person(self.conn, &person, self.now, self.has_departed_col)
     }
 
     fn on_conversation(&mut self, conv: Conversation) -> Result<(), Self::Error> {
@@ -629,6 +642,9 @@ pub fn load_extract_seed(conn: &Connection, me_mri: Option<String>) -> Result<Ex
         let mut stmt = conn.prepare("SELECT mri, name FROM people WHERE name IS NOT NULL AND name != ''")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (mri, name) = row?;
+            if identity::is_placeholder_name(&name) {
+                continue;
+            }
             let o = identity::oid(&mri);
             if !o.is_empty() {
                 by_oid.insert(o, name.clone());
@@ -691,7 +707,7 @@ fn apply_cache_with_seed(
 ) -> Result<ApplyCacheResult, ApplyCacheError> {
     let incremental = seed.incremental;
     let now = now_override.unwrap_or_else(timeutil::now_ms);
-    let (has_member_table, has_mention_table, has_read_cols) =
+    let (has_member_table, has_mention_table, has_read_cols, has_departed_col) =
         schema_capabilities(conn).map_err(ApplyCacheError::Archive)?;
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| ApplyCacheError::Archive(ArchiveError::from(e)))?;
@@ -702,6 +718,7 @@ fn apply_cache_with_seed(
         has_member_table,
         has_mention_table,
         has_read_cols,
+        has_departed_col,
         st: BTreeMap::new(),
         conv_new: 0,
         rv_new: 0,
@@ -747,7 +764,7 @@ pub fn apply_snapshot(
 ) -> Result<BTreeMap<String, i64>, ArchiveError> {
     let now = now_override.unwrap_or_else(timeutil::now_ms);
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
-    let (has_member_table, has_mention_table, has_read_cols) = schema_capabilities(conn)?;
+    let (has_member_table, has_mention_table, has_read_cols, has_departed_col) = schema_capabilities(conn)?;
 
     let record_hashes: Vec<String> = snap.records.iter().map(|r| record_hash(&r.source, &r.data)).collect();
 
@@ -755,7 +772,7 @@ pub fn apply_snapshot(
     conn.execute_batch("BEGIN IMMEDIATE;")?;
     let res = (|| -> Result<(), ArchiveError> {
         for p in snap.people.values() {
-            upsert_person(conn, p, now)?;
+            upsert_person(conn, p, now, has_departed_col)?;
         }
         let mut conv_new = 0i64;
         for c in snap.conversations.values() {
@@ -840,28 +857,69 @@ fn keep_version(
     Ok(rc)
 }
 
-fn upsert_person(conn: &Connection, p: &Person, now: i64) -> Result<(), ArchiveError> {
-    let mut stmt = conn.prepare_cached(
-        "INSERT INTO people (mri, name, email, job_title, department, kind, raw, first_seen_at, last_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
-         ON CONFLICT (mri) DO UPDATE SET
-             name       = COALESCE(NULLIF(excluded.name, ''), name),
-             email      = COALESCE(NULLIF(excluded.email, ''), email),
-             job_title  = COALESCE(NULLIF(excluded.job_title, ''), job_title),
-             department = COALESCE(NULLIF(excluded.department, ''), department),
-             kind       = COALESCE(NULLIF(excluded.kind, ''), kind),
-             last_seen_at = excluded.last_seen_at",
-    )?;
-    stmt.execute(params![
-        p.mri,
-        p.name,
-        p.email,
-        p.job_title,
-        p.department,
-        p.kind,
-        now,
-        now
-    ])?;
+fn upsert_person(conn: &Connection, p: &Person, now: i64, has_departed_col: bool) -> Result<(), ArchiveError> {
+    let incoming_real: i64 = if identity::is_placeholder_name(&p.name) { 0 } else { 1 };
+    let clean_name = if incoming_real == 1 {
+        p.name.trim()
+    } else {
+        p.name.as_str()
+    };
+    if has_departed_col {
+        let departed_at: Option<i64> = if p.departed { Some(now) } else { None };
+        let clear_departed: i64 = if !p.departed && incoming_real == 1 { 1 } else { 0 };
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO people (mri, name, email, job_title, department, kind, raw, departed_at, first_seen_at, last_seen_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+             ON CONFLICT (mri) DO UPDATE SET
+                 name        = CASE WHEN ? THEN excluded.name WHEN name IS NULL OR trim(name) = '' THEN excluded.name ELSE name END,
+                 email       = COALESCE(NULLIF(excluded.email, ''), email),
+                 job_title   = COALESCE(NULLIF(excluded.job_title, ''), job_title),
+                 department  = COALESCE(NULLIF(excluded.department, ''), department),
+                 kind        = COALESCE(NULLIF(excluded.kind, ''), kind),
+                 departed_at = CASE
+                     WHEN excluded.departed_at IS NOT NULL THEN COALESCE(departed_at, excluded.departed_at)
+                     WHEN ? THEN NULL
+                     ELSE departed_at
+                 END,
+                 last_seen_at = excluded.last_seen_at",
+        )?;
+        stmt.execute(params![
+            p.mri,
+            clean_name,
+            p.email,
+            p.job_title,
+            p.department,
+            p.kind,
+            departed_at,
+            now,
+            now,
+            incoming_real,
+            clear_departed,
+        ])?;
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO people (mri, name, email, job_title, department, kind, raw, first_seen_at, last_seen_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+             ON CONFLICT (mri) DO UPDATE SET
+                 name       = CASE WHEN ? THEN excluded.name WHEN name IS NULL OR trim(name) = '' THEN excluded.name ELSE name END,
+                 email      = COALESCE(NULLIF(excluded.email, ''), email),
+                 job_title  = COALESCE(NULLIF(excluded.job_title, ''), job_title),
+                 department = COALESCE(NULLIF(excluded.department, ''), department),
+                 kind       = COALESCE(NULLIF(excluded.kind, ''), kind),
+                 last_seen_at = excluded.last_seen_at",
+        )?;
+        stmt.execute(params![
+            p.mri,
+            clean_name,
+            p.email,
+            p.job_title,
+            p.department,
+            p.kind,
+            now,
+            now,
+            incoming_real,
+        ])?;
+    }
     Ok(())
 }
 
@@ -883,7 +941,11 @@ fn upsert_conversation(
     } else {
         0
     };
-    let fb: i64 = if c.name_is_fallback { 1 } else { 0 };
+    let fb: i64 = if c.name_is_fallback || identity::is_placeholder_name(&c.name) {
+        1
+    } else {
+        0
+    };
     if has_read_cols {
         let (horizon, is_read, last_from_me) = extract_conv_read_state(&c.raw);
         let mut stmt = conn.prepare_cached(
@@ -893,7 +955,7 @@ fn upsert_conversation(
              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
                 kind         = CASE WHEN ? THEN excluded.kind ELSE kind END,
-                name         = CASE WHEN ? AND name IS NOT NULL THEN name ELSE excluded.name END,
+                name         = CASE WHEN ? AND name IS NOT NULL AND trim(name) != '' THEN name ELSE excluded.name END,
                 topic        = COALESCE(NULLIF(excluded.topic, ''), topic),
                 team_id      = COALESCE(excluded.team_id, team_id),
                 members      = CASE WHEN excluded.members = '[]' THEN members ELSE excluded.members END,
@@ -993,8 +1055,25 @@ fn upsert_message(
 
     let text_opt = if m.text.is_empty() { None } else { Some(m.text.as_str()) };
 
+    let lookup_real_person_name = |mri: &str| -> Option<String> {
+        if mri.is_empty() {
+            return None;
+        }
+        conn.prepare_cached("SELECT name FROM people WHERE mri = ?")
+            .ok()
+            .and_then(|mut s| s.query_row([mri], |r| r.get::<_, Option<String>>(0)).optional().ok())
+            .flatten()
+            .flatten()
+            .filter(|n| !identity::is_placeholder_name(n))
+    };
+
     match existing {
         None => {
+            let effective_sender_name = if !identity::is_placeholder_name(&m.sender_name) {
+                m.sender_name.clone()
+            } else {
+                lookup_real_person_name(&m.sender_mri).unwrap_or_else(|| m.sender_name.clone())
+            };
             let html_opt = if has_content {
                 Some(m.content_html.as_str())
             } else {
@@ -1016,7 +1095,7 @@ fn upsert_message(
                 m.edited_at,
                 m.deleted_at,
                 m.sender_mri,
-                m.sender_name,
+                effective_sender_name,
                 m.message_type,
                 m.kind,
                 html_opt,
@@ -1049,6 +1128,7 @@ fn upsert_message(
                 version: old_ver,
                 content_hash: old_hash,
                 deleted_at: old_deleted,
+                sender_name: old_sender_name,
                 properties: old_props,
                 reactions: old_reacts,
                 ..
@@ -1065,6 +1145,16 @@ fn upsert_message(
                 }
             }
             if newer {
+                let effective_sender_name = if !identity::is_placeholder_name(&m.sender_name) {
+                    m.sender_name.clone()
+                } else if old_sender_name
+                    .as_deref()
+                    .is_some_and(|s| !identity::is_placeholder_name(s))
+                {
+                    String::new()
+                } else {
+                    lookup_real_person_name(&m.sender_mri).unwrap_or_else(|| m.sender_name.clone())
+                };
                 let merged_props = if !has_content {
                     let mp = merge_json_object(old_props.as_deref(), &m.properties, true);
                     props_json = json_codec::to_compact(&mp);
@@ -1099,7 +1189,7 @@ fn upsert_message(
                     m.edited_at,
                     m.deleted_at,
                     m.sender_mri,
-                    m.sender_name,
+                    effective_sender_name,
                     hc,
                     m.message_type,
                     hc,
@@ -1232,6 +1322,9 @@ pub fn rerender(conn: &Connection, force: bool) -> Result<i64, ArchiveError> {
         let mut stmt = conn.prepare("SELECT mri, name FROM people WHERE name IS NOT NULL AND name != ''")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (mri, name) = row?;
+            if identity::is_placeholder_name(&name) {
+                continue;
+            }
             let o = identity::oid(&mri);
             if !o.is_empty() {
                 by_oid.insert(o, name.clone());
@@ -1403,4 +1496,435 @@ pub fn last_run(conn: &Connection, ok_only: bool) -> Option<SyncRun> {
     .optional()
     .ok()
     .flatten()
+}
+
+#[derive(Default, Clone)]
+struct RecoveredProfile {
+    name: Option<String>,
+    email: Option<String>,
+    job_title: Option<String>,
+    department: Option<String>,
+    departed_at: Option<i64>,
+}
+
+impl RecoveredProfile {
+    fn absorb_name(&mut self, candidate: Option<&str>) {
+        if let Some(s) = candidate.map(str::trim)
+            && !identity::is_placeholder_name(s)
+        {
+            self.name = Some(s.to_string());
+        }
+    }
+
+    fn absorb_str(slot: &mut Option<String>, candidate: Option<&str>) {
+        if let Some(s) = candidate.map(str::trim)
+            && !s.is_empty()
+            && !s.starts_with("8:")
+            && !s.starts_with("28:")
+        {
+            *slot = Some(s.to_string());
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RepairPeopleStats {
+    pub people_repaired: i64,
+    pub people_marked_departed: i64,
+    pub messages_repaired: i64,
+    pub conversations_repaired: i64,
+    pub rerendered: i64,
+}
+
+impl RepairPeopleStats {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "peopleRepaired": self.people_repaired,
+            "peopleMarkedDeparted": self.people_marked_departed,
+            "messagesRepaired": self.messages_repaired,
+            "conversationsRepaired": self.conversations_repaired,
+            "rerendered": self.rerendered,
+        })
+    }
+}
+
+pub(crate) fn repair_people_in_tx(conn: &Connection, now: i64) -> Result<RepairPeopleStats, ArchiveError> {
+    let mut stats = RepairPeopleStats::default();
+    let (_, _, _, has_departed_col) = schema_capabilities(conn)?;
+    let mut profiles: HashMap<String, RecoveredProfile> = HashMap::new();
+    let mut by_oid: HashMap<String, String> = HashMap::new();
+    let mut departed_mris: HashMap<String, i64> = HashMap::new();
+
+    {
+        let mut stmt = conn.prepare("SELECT mri, name, email, job_title, department FROM people")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })? {
+            let (mri, name, email, job, dept) = row?;
+            let entry = profiles.entry(mri.clone()).or_default();
+            entry.absorb_name(name.as_deref());
+            RecoveredProfile::absorb_str(&mut entry.email, email.as_deref());
+            RecoveredProfile::absorb_str(&mut entry.job_title, job.as_deref());
+            RecoveredProfile::absorb_str(&mut entry.department, dept.as_deref());
+            if let Some(ref n) = entry.name {
+                let o = identity::oid(&mri);
+                if !o.is_empty() {
+                    by_oid.insert(o, n.clone());
+                }
+            }
+        }
+    }
+
+    if db::table_exists(conn, "record_versions") {
+        let mut scratch = Vec::with_capacity(16 * 1024);
+        let mut stmt = conn.prepare(
+            "SELECT record_key, data, captured_at FROM record_versions WHERE source = 'person' ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let rkey: String = r.get(0)?;
+            let cap: i64 = r.get(2)?;
+            let Ok(val) = decode_record_ref_into::<Value>(r.get_ref(1)?, &mut scratch) else {
+                continue;
+            };
+            let Some(po) = val.as_object() else { continue };
+            let mri = po
+                .get("mri")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| po.get("objectId").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                .unwrap_or(rkey.as_str())
+                .to_string();
+            if mri.is_empty() {
+                continue;
+            }
+            let dn = po.get("displayName").and_then(Value::as_str).unwrap_or("");
+            let departed = extract::profile_is_departed(po, dn);
+            let entry = profiles.entry(mri.clone()).or_default();
+            entry.absorb_name(Some(dn));
+            for k in ["email", "$$email", "userPrincipalName"] {
+                if let Some(em) = po.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    RecoveredProfile::absorb_str(&mut entry.email, Some(em));
+                    break;
+                }
+            }
+            RecoveredProfile::absorb_str(&mut entry.job_title, po.get("jobTitle").and_then(Value::as_str));
+            RecoveredProfile::absorb_str(&mut entry.department, po.get("department").and_then(Value::as_str));
+            if departed {
+                departed_mris.entry(mri.clone()).or_insert(cap);
+                entry.departed_at.get_or_insert(cap);
+            } else if !identity::is_placeholder_name(dn) {
+                departed_mris.remove(&mri);
+                entry.departed_at = None;
+            }
+            if let Some(ref n) = entry.name {
+                let o = identity::oid(&mri);
+                if !o.is_empty() {
+                    by_oid.insert(o, n.clone());
+                }
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT sender_mri, sender_name FROM messages \
+             WHERE sender_mri IS NOT NULL AND sender_mri != '' AND sender_name IS NOT NULL AND sender_name != '' \
+             ORDER BY pk ASC",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (mri, sname) = row?;
+            if identity::is_placeholder_name(&sname) {
+                continue;
+            }
+            let entry = profiles.entry(mri.clone()).or_default();
+            if entry.name.is_none() {
+                entry.name = Some(sname.trim().to_string());
+                let o = identity::oid(&mri);
+                if !o.is_empty() {
+                    by_oid.entry(o).or_insert_with(|| sname.trim().to_string());
+                }
+            }
+        }
+    }
+
+    if db::table_exists(conn, "record_versions") {
+        let mut scratch = Vec::with_capacity(16 * 1024);
+        let mut absorb_mri_name = |mri: &str, name: &str| {
+            if mri.is_empty() || identity::is_placeholder_name(name) {
+                return;
+            }
+            let entry = profiles.entry(mri.to_string()).or_default();
+            if entry.name.is_none() {
+                entry.name = Some(name.trim().to_string());
+                let o = identity::oid(mri);
+                if !o.is_empty() {
+                    by_oid.entry(o).or_insert_with(|| name.trim().to_string());
+                }
+            }
+        };
+        let mut stmt = conn.prepare(
+            "SELECT source, data FROM record_versions \
+             WHERE source IN ('activity-manager/feed-items', 'call-history-manager/call-history') \
+             ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let src: String = r.get(0)?;
+            let Ok(val) = decode_record_ref_into::<Value>(r.get_ref(1)?, &mut scratch) else {
+                continue;
+            };
+            let Some(obj) = val.as_object() else { continue };
+            if src == "activity-manager/feed-items" {
+                let uid = obj.get("sourceUserId").and_then(Value::as_str).unwrap_or("");
+                let dn = obj.get("sourceUserImDisplayName").and_then(Value::as_str).unwrap_or("");
+                absorb_mri_name(uid, dn);
+            } else {
+                for key in ["originatorParticipant", "targetParticipant"] {
+                    if let Some(p) = obj.get(key).and_then(Value::as_object) {
+                        let uid = p
+                            .get("id")
+                            .or_else(|| p.get("mri"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let dn = p.get("displayName").and_then(Value::as_str).unwrap_or("");
+                        absorb_mri_name(uid, dn);
+                    }
+                }
+                if let Some(arr) = obj.get("participantList").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(p) = item.as_object() {
+                            let uid = p
+                                .get("id")
+                                .or_else(|| p.get("mri"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let dn = p.get("displayName").and_then(Value::as_str).unwrap_or("");
+                            absorb_mri_name(uid, dn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct ExistingPerson {
+        name: Option<String>,
+        email: Option<String>,
+        job_title: Option<String>,
+        department: Option<String>,
+        departed_at: Option<i64>,
+    }
+    let mut existing_people: HashMap<String, ExistingPerson> = HashMap::new();
+    {
+        let sql = if has_departed_col {
+            "SELECT mri, name, email, job_title, department, departed_at FROM people"
+        } else {
+            "SELECT mri, name, email, job_title, department, NULL FROM people"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                ExistingPerson {
+                    name: r.get(1)?,
+                    email: r.get(2)?,
+                    job_title: r.get(3)?,
+                    department: r.get(4)?,
+                    departed_at: r.get(5)?,
+                },
+            ))
+        })? {
+            let (mri, ep) = row?;
+            existing_people.insert(mri, ep);
+        }
+    }
+
+    for (mri, rec) in &profiles {
+        let best_name = rec.name.clone().or_else(|| by_oid.get(&identity::oid(mri)).cloned());
+        let dep_ts = departed_mris.get(mri).copied().or(rec.departed_at);
+        if let Some(ep) = existing_people.get(mri) {
+            let cur_name_bad = ep.name.as_deref().is_none_or(identity::is_placeholder_name);
+            let new_name = if cur_name_bad { best_name.as_deref() } else { None };
+            let new_email = if ep.email.as_deref().unwrap_or("").is_empty() {
+                rec.email.as_deref()
+            } else {
+                None
+            };
+            let new_job = if ep.job_title.as_deref().unwrap_or("").is_empty() {
+                rec.job_title.as_deref()
+            } else {
+                None
+            };
+            let new_dept = if ep.department.as_deref().unwrap_or("").is_empty() {
+                rec.department.as_deref()
+            } else {
+                None
+            };
+            let mark_dep = has_departed_col && ep.departed_at.is_none() && dep_ts.is_some();
+            if new_name.is_some() || new_email.is_some() || new_job.is_some() || new_dept.is_some() || mark_dep {
+                if has_departed_col {
+                    conn.prepare_cached(
+                        "UPDATE people SET
+                            name = COALESCE(?, name),
+                            email = COALESCE(?, email),
+                            job_title = COALESCE(?, job_title),
+                            department = COALESCE(?, department),
+                            departed_at = COALESCE(departed_at, ?)
+                         WHERE mri = ?",
+                    )?
+                    .execute(params![new_name, new_email, new_job, new_dept, dep_ts, mri])?;
+                } else {
+                    conn.prepare_cached(
+                        "UPDATE people SET
+                            name = COALESCE(?, name),
+                            email = COALESCE(?, email),
+                            job_title = COALESCE(?, job_title),
+                            department = COALESCE(?, department)
+                         WHERE mri = ?",
+                    )?
+                    .execute(params![new_name, new_email, new_job, new_dept, mri])?;
+                }
+                if new_name.is_some() || new_email.is_some() || new_job.is_some() || new_dept.is_some() {
+                    stats.people_repaired += 1;
+                }
+                if mark_dep {
+                    stats.people_marked_departed += 1;
+                }
+            }
+        } else if let Some(ref name) = best_name {
+            if has_departed_col {
+                conn.prepare_cached(
+                    "INSERT OR IGNORE INTO people (mri, name, email, job_title, department, kind, raw, departed_at, first_seen_at, last_seen_at)
+                     VALUES (?, ?, ?, ?, ?, 'person', NULL, ?, ?, ?)",
+                )?
+                .execute(params![
+                    mri,
+                    name,
+                    rec.email.as_deref().unwrap_or(""),
+                    rec.job_title.as_deref().unwrap_or(""),
+                    rec.department.as_deref().unwrap_or(""),
+                    dep_ts,
+                    now,
+                    now
+                ])?;
+            } else {
+                conn.prepare_cached(
+                    "INSERT OR IGNORE INTO people (mri, name, email, job_title, department, kind, raw, first_seen_at, last_seen_at)
+                     VALUES (?, ?, ?, ?, ?, 'person', NULL, ?, ?)",
+                )?
+                .execute(params![
+                    mri,
+                    name,
+                    rec.email.as_deref().unwrap_or(""),
+                    rec.job_title.as_deref().unwrap_or(""),
+                    rec.department.as_deref().unwrap_or(""),
+                    now,
+                    now
+                ])?;
+            }
+            stats.people_repaired += 1;
+            if has_departed_col && dep_ts.is_some() {
+                stats.people_marked_departed += 1;
+            }
+        }
+    }
+
+    let mut by_mri: HashMap<String, String> = HashMap::new();
+    for (mri, rec) in &profiles {
+        if let Some(ref n) = rec.name {
+            by_mri.insert(mri.clone(), n.clone());
+        }
+    }
+    let resolve_name =
+        |mri: &str| -> Option<String> { by_mri.get(mri).or_else(|| by_oid.get(&identity::oid(mri))).cloned() };
+
+    let mut msg_fixes: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT pk, sender_mri, sender_name FROM messages WHERE sender_mri IS NOT NULL AND sender_mri != ''",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })? {
+            let (pk, mri, sname) = row?;
+            if identity::is_placeholder_name(&sname)
+                && let Some(real) = resolve_name(&mri)
+            {
+                msg_fixes.push((pk, real));
+            }
+        }
+    }
+    if !msg_fixes.is_empty() {
+        let mut upd = conn.prepare_cached("UPDATE messages SET sender_name = ? WHERE pk = ?")?;
+        for (pk, real) in msg_fixes {
+            upd.execute(params![real, pk])?;
+            stats.messages_repaired += 1;
+        }
+    }
+
+    let me = me_mri(conn);
+    let name_of = |mri: &str| -> String { resolve_name(mri).unwrap_or_else(|| mri.to_string()) };
+    let mut conv_fixes: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, name, members FROM conversations WHERE kind != 'system'")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })? {
+            let (cid, cname, members_raw) = row?;
+            if identity::is_placeholder_name(&cname) || cname == cid {
+                let members: Vec<String> = members_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let (derived, is_fb) = extract::derive_name(&cid, &members, &name_of, me.as_deref());
+                if !is_fb && !identity::is_placeholder_name(&derived) && derived != cname {
+                    conv_fixes.push((cid, derived));
+                }
+            }
+        }
+    }
+    if !conv_fixes.is_empty() {
+        let mut upd = conn.prepare_cached("UPDATE conversations SET name = ? WHERE id = ?")?;
+        for (cid, derived) in conv_fixes {
+            upd.execute(params![derived, cid])?;
+            stats.conversations_repaired += 1;
+        }
+    }
+
+    Ok(stats)
+}
+
+pub fn repair_people(conn: &Connection) -> Result<RepairPeopleStats, ArchiveError> {
+    let now = timeutil::now_ms();
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let res = repair_people_in_tx(conn, now);
+    let mut stats = match res {
+        Ok(s) => {
+            conn.execute_batch("COMMIT;")?;
+            s
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    };
+    if stats.people_repaired > 0 || stats.messages_repaired > 0 {
+        stats.rerendered = rerender(conn, true)?;
+    }
+    Ok(stats)
 }

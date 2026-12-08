@@ -946,12 +946,14 @@ pub fn search(
             format!("sort must be one of {}", SEARCH_SORTS.join(", ")),
         ));
     }
-    let words = query.unwrap_or("").trim();
+    let raw_words = query.unwrap_or("").trim();
     let since_ms = parse_when_or_error(since, false)?;
     let until_ms = parse_when_or_error(until, true)?;
     let has_sender = sender.filter(|s| !s.is_empty()).is_some();
     let has_chat = chat.filter(|s| !s.is_empty()).is_some();
-    if words.is_empty() && !(has_sender || has_chat || since_ms.is_some() || until_ms.is_some() || has_attachments) {
+    let has_filter = has_sender || has_chat || since_ms.is_some() || until_ms.is_some() || has_attachments;
+    let words = if raw_words == "*" && has_filter { "" } else { raw_words };
+    if words.is_empty() && !has_filter {
         return Err(ApiError::bad(
             "bad_query",
             "Search needs at least one word, or a filter such as a sender, chat, time, or --has-attachments.",
@@ -1883,7 +1885,128 @@ pub fn records(
     }))
 }
 
+fn has_departed_col(conn: &Connection) -> bool {
+    let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+    if ver >= 10 {
+        return true;
+    }
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(people)") else {
+        return false;
+    };
+    let Ok(iter) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    iter.flatten().any(|c| c == "departed_at")
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let m = ac.len();
+    let n = bc.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut cur = vec![0usize; n + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[n]
+}
+
+pub fn suggest_people(conn: &Connection, query: &str, limit: usize) -> Vec<(String, Option<String>)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let q_tokens: Vec<&str> = q.split_whitespace().collect();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT name, email FROM people WHERE name IS NOT NULL AND name != '' AND COALESCE(kind, '') != 'bot'",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut scored: Vec<(usize, String, Option<String>)> = Vec::new();
+    let max_dist = (q.chars().count() / 3).clamp(1, 3);
+    for (name, email) in rows.flatten() {
+        if identity::is_placeholder_name(&name) {
+            continue;
+        }
+        let nl = name.to_ascii_lowercase();
+        let words: Vec<&str> = nl.split_whitespace().collect();
+        let best = if q_tokens.len() > 1 {
+            let mut sum = 0usize;
+            let mut ok = true;
+            for qt in &q_tokens {
+                let d = words
+                    .iter()
+                    .map(|w| if w.starts_with(qt) { 0 } else { edit_distance(qt, w) })
+                    .min()
+                    .unwrap_or(99);
+                if d > 2 {
+                    ok = false;
+                    break;
+                }
+                sum += d;
+            }
+            if ok { Some(sum) } else { None }
+        } else {
+            let d_full = edit_distance(&q, &nl);
+            let d_word = words.iter().map(|w| edit_distance(&q, w)).min().unwrap_or(99);
+            let d_email = email
+                .as_deref()
+                .and_then(|e| e.split('@').next())
+                .map(|u| edit_distance(&q, &u.to_ascii_lowercase()))
+                .unwrap_or(99);
+            let best_d = d_full.min(d_word).min(d_email);
+            (best_d <= max_dist).then_some(best_d)
+        };
+        if let Some(score) = best {
+            scored.push((score, name, email));
+        }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen = HashSet::new();
+    scored
+        .into_iter()
+        .filter(|(_, n, _)| seen.insert(n.clone()))
+        .take(limit)
+        .map(|(_, n, e)| (n, e))
+        .collect()
+}
+
+pub fn format_person_suggestions(suggestions: &[(String, Option<String>)]) -> String {
+    if suggestions.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = suggestions
+        .iter()
+        .map(|(n, e)| match e {
+            Some(em) => format!("{n} ({em})"),
+            None => n.clone(),
+        })
+        .collect();
+    format!(" Did you mean: {}?", list.join(", "))
+}
+
 pub fn people(conn: &Connection, query: Option<&str>, limit: usize, include_bots: bool) -> Result<Value, ApiError> {
+    let dep_col = has_departed_col(conn);
     let mut where_parts: Vec<String> = Vec::new();
     let mut args: Vec<SqlVal> = Vec::new();
     if let Some(q) = query.filter(|s| !s.is_empty()) {
@@ -1906,22 +2029,38 @@ pub fn people(conn: &Connection, query: Option<&str>, limit: usize, include_bots
     if limit > 0 {
         args.push(SqlVal::Integer(limit as i64));
     }
+    let dep_select = if dep_col { "p.departed_at" } else { "NULL" };
     let mut stmt = conn.prepare(&format!(
         "SELECT p.mri, p.name, p.email, p.job_title, p.department, p.kind, \
-                (SELECT COUNT(*) FROM messages m WHERE m.sender_mri = p.mri) AS sent \
+                (SELECT COUNT(*) FROM messages m WHERE m.sender_mri = p.mri) AS sent, \
+                {dep_select} \
          FROM people p {where_sql} ORDER BY sent DESC, name COLLATE NOCASE {limit_sql}"
     ))?;
     let out: Vec<Value> = stmt
         .query_map(params_from_iter(args), |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "name": r.get::<_, Option<String>>(1)?,
-                "email": r.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty()),
-                "jobTitle": r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
-                "department": r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
-                "kind": r.get::<_, Option<String>>(5)?,
-                "messagesInArchive": r.get::<_, i64>(6)?,
-            }))
+            let dep_at: Option<i64> = r.get(7)?;
+            let mut obj = Map::new();
+            obj.insert("id".into(), json!(r.get::<_, String>(0)?));
+            obj.insert("name".into(), json!(r.get::<_, Option<String>>(1)?));
+            obj.insert(
+                "email".into(),
+                json!(r.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty())),
+            );
+            obj.insert(
+                "jobTitle".into(),
+                json!(r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty())),
+            );
+            obj.insert(
+                "department".into(),
+                json!(r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty())),
+            );
+            obj.insert("kind".into(), json!(r.get::<_, Option<String>>(5)?));
+            obj.insert("messagesInArchive".into(), json!(r.get::<_, i64>(6)?));
+            if let Some(ts) = dep_at {
+                obj.insert("departed".into(), json!(true));
+                obj.insert("departedAt".into(), json!(iso(Some(ts))));
+            }
+            Ok(Value::Object(obj))
         })?
         .collect::<Result<_, _>>()?;
     Ok(json!({"people": out}))
@@ -1932,6 +2071,8 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
     if q.is_empty() {
         return Err(ApiError::bad("bad_param", "person is required"));
     }
+    let dep_col = has_departed_col(conn);
+    let dep_select = if dep_col { "p.departed_at" } else { "NULL" };
     let pat = db::like_pattern(q);
     #[derive(Clone)]
     struct Cand {
@@ -1941,16 +2082,18 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
         job_title: Option<String>,
         department: Option<String>,
         kind: Option<String>,
+        departed_at: Option<i64>,
         sent: i64,
     }
     let mut cands: HashMap<String, Cand> = HashMap::new();
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT p.mri, p.name, p.email, p.job_title, p.department, p.kind, \
-                    (SELECT COUNT(*) FROM messages m WHERE m.sender_mri = p.mri AND m.kind = 'message') AS sent \
+                    (SELECT COUNT(*) FROM messages m WHERE m.sender_mri = p.mri AND m.kind = 'message') AS sent, \
+                    {dep_select} \
              FROM people p WHERE p.mri = ? OR lower(p.email) = lower(?) OR p.name LIKE ? ESCAPE '\\' \
-                OR p.email LIKE ? ESCAPE '\\' OR p.job_title LIKE ? ESCAPE '\\'",
-        )?;
+                OR p.email LIKE ? ESCAPE '\\' OR p.job_title LIKE ? ESCAPE '\\'"
+        ))?;
         for r in stmt.query_map([q, q, &pat, &pat, &pat], |r| {
             Ok(Cand {
                 id: r.get(0)?,
@@ -1960,6 +2103,7 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
                 department: r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
                 kind: r.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
                 sent: r.get(6)?,
+                departed_at: r.get(7)?,
             })
         })? {
             let c = r?;
@@ -1975,11 +2119,14 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
         let rows: Vec<(String, Option<String>, Option<i64>)> = stmt
             .query_map([q, &pat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        let dep_plain = if dep_col { "departed_at" } else { "NULL" };
         for (mri, sname, sent) in rows {
             if !cands.contains_key(&mri) {
                 let p = conn
                     .query_row(
-                        "SELECT name, email, job_title, department, kind FROM people WHERE mri = ?",
+                        &format!(
+                            "SELECT name, email, job_title, department, kind, {dep_plain} FROM people WHERE mri = ?"
+                        ),
                         [&mri],
                         |r| {
                             Ok((
@@ -1988,11 +2135,12 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
                                 r.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty()),
                                 r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
                                 r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
+                                r.get::<_, Option<i64>>(5)?,
                             ))
                         },
                     )
                     .optional()?;
-                let (pn, pe, pj, pd, pk) = p.unwrap_or((None, None, None, None, None));
+                let (pn, pe, pj, pd, pk, pdep) = p.unwrap_or((None, None, None, None, None, None));
                 cands.insert(
                     mri.clone(),
                     Cand {
@@ -2002,6 +2150,7 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
                         job_title: pj,
                         department: pd,
                         kind: pk,
+                        departed_at: pdep,
                         sent: sent.unwrap_or(0),
                     },
                 );
@@ -2009,9 +2158,10 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
         }
     }
     if cands.is_empty() {
+        let hint = format_person_suggestions(&suggest_people(conn, q, 5));
         return Err(ApiError::with_status(
             "person_not_found",
-            format!("No person matches {}.", Quoted(person_q)),
+            format!("No person matches {}.{}", Quoted(person_q), hint),
             404,
         ));
     }
@@ -2128,23 +2278,351 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
         })?
         .collect::<Result<_, _>>()?;
 
+    let mut person_obj = Map::new();
+    person_obj.insert("id".into(), json!(best.id));
+    person_obj.insert("name".into(), json!(best.name));
+    person_obj.insert("email".into(), json!(best.email));
+    person_obj.insert("jobTitle".into(), json!(best.job_title));
+    person_obj.insert("department".into(), json!(best.department));
+    person_obj.insert("kind".into(), json!(best.kind));
+    person_obj.insert("messagesInArchive".into(), json!(sent));
+    person_obj.insert("firstContact".into(), json!(iso(first)));
+    person_obj.insert("lastContact".into(), json!(iso(last)));
+    if let Some(ts) = best.departed_at {
+        person_obj.insert("departed".into(), json!(true));
+        person_obj.insert("departedAt".into(), json!(iso(Some(ts))));
+    }
     Ok(json!({
-        "person": {
-            "id": best.id,
-            "name": best.name,
-            "email": best.email,
-            "jobTitle": best.job_title,
-            "department": best.department,
-            "kind": best.kind,
-            "messagesInArchive": sent,
-            "firstContact": iso(first),
-            "lastContact": iso(last),
-        },
+        "person": Value::Object(person_obj),
         "sharedChats": shown_chats,
         "totalSharedChats": total_shared,
         "recentFiles": recent_files,
         "totalAttachments": total_atts,
         "otherMatches": ranked.iter().map(|c| json!({"id": c.id, "name": c.name, "email": c.email, "messagesInArchive": c.sent})).collect::<Vec<_>>(),
+    }))
+}
+
+pub fn chat_members(conn: &Connection, chat: &str) -> Result<Value, ApiError> {
+    let (row, others) = resolve_chat(conn, chat)?;
+    let dep_col = has_departed_col(conn);
+    let mut mri_set: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_mri = |m: String| {
+        if !m.is_empty() && seen.insert(m.clone()) {
+            mri_set.push(m);
+        }
+    };
+    if db::table_exists(conn, "conversation_members") {
+        let mut stmt = conn.prepare("SELECT mri FROM conversation_members WHERE conversation_id = ? ORDER BY mri")?;
+        for r in stmt.query_map([&row.id], |r| r.get::<_, String>(0))? {
+            push_mri(r?);
+        }
+    }
+    if let Ok(Some(raw_m)) = conn
+        .query_row("SELECT members FROM conversations WHERE id = ?", [&row.id], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()
+        && let Some(ms) = raw_m
+        && let Ok(arr) = serde_json::from_str::<Vec<String>>(&ms)
+    {
+        for m in arr {
+            push_mri(m);
+        }
+    }
+    for o in identity::one_on_one_oids(&row.id) {
+        push_mri(format!("8:orgid:{o}"));
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT sender_mri FROM messages WHERE conversation_id = ? AND sender_mri IS NOT NULL AND sender_mri != ''",
+        )?;
+        for r in stmt.query_map([&row.id], |r| r.get::<_, String>(0))? {
+            push_mri(r?);
+        }
+    }
+
+    let mut msg_counts: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT sender_mri, COUNT(*) FROM messages \
+             WHERE conversation_id = ? AND kind = 'message' AND sender_mri IS NOT NULL AND sender_mri != '' \
+             GROUP BY sender_mri",
+        )?;
+        for r in stmt.query_map([&row.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (m, cnt) = r?;
+            msg_counts.insert(m, cnt);
+        }
+    }
+
+    let dep_sel = if dep_col { "departed_at" } else { "NULL" };
+    let mut members_out: Vec<(i64, String, Value)> = Vec::with_capacity(mri_set.len());
+    for mri in mri_set {
+        let p = conn
+            .query_row(
+                &format!("SELECT name, email, job_title, department, kind, {dep_sel} FROM people WHERE mri = ?"),
+                [&mri],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?.filter(|s| !s.is_empty()),
+                        r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
+                        r.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty()),
+                        r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
+                        r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
+                        r.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (name, email, job, dept, kind, dep_at) = p.unwrap_or((None, None, None, None, None, None));
+        let sent = msg_counts.get(&mri).copied().unwrap_or(0);
+        let sort_name = name.clone().unwrap_or_else(|| mri.clone()).to_ascii_lowercase();
+        let mut obj = Map::new();
+        obj.insert("id".into(), json!(mri));
+        obj.insert("name".into(), json!(name));
+        obj.insert("email".into(), json!(email));
+        obj.insert("jobTitle".into(), json!(job));
+        obj.insert("department".into(), json!(dept));
+        obj.insert("kind".into(), json!(kind));
+        obj.insert("messagesInChat".into(), json!(sent));
+        if let Some(ts) = dep_at {
+            obj.insert("departed".into(), json!(true));
+            obj.insert("departedAt".into(), json!(iso(Some(ts))));
+        }
+        members_out.push((sent, sort_name, Value::Object(obj)));
+    }
+    members_out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total = members_out.len();
+    let members: Vec<Value> = members_out.into_iter().map(|(_, _, v)| v).collect();
+    Ok(json!({
+        "chat": row.to_json(),
+        "members": members,
+        "total": total,
+        "otherMatches": others.iter().map(|o| json!({"id": o.id, "name": o.name, "kind": o.kind})).collect::<Vec<_>>(),
+    }))
+}
+
+pub fn show_message(conn: &Connection, chat: Option<&str>, msg_spec: &str) -> Result<Value, ApiError> {
+    let spec = msg_spec.trim();
+    if spec.is_empty() {
+        return Err(ApiError::bad("bad_param", "message id is required"));
+    }
+    let (parsed_chat, mid) = if (spec.starts_with("19:") || spec.starts_with("48:"))
+        && let Some((c, m)) = spec.rsplit_once('/')
+    {
+        (Some(c.trim().to_string()), m.trim().to_string())
+    } else {
+        (
+            chat.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            spec.to_string(),
+        )
+    };
+    let resolved_cid = match parsed_chat {
+        Some(ref cq) => Some(resolve_chat(conn, cq)?.0.id),
+        None => None,
+    };
+    let sql_base = format!(
+        "SELECT {}, c.name AS chat_name, c.kind AS chat_kind \
+         FROM messages m LEFT JOIN people p ON p.mri = m.sender_mri \
+         LEFT JOIN conversations c ON c.id = m.conversation_id",
+        db::MESSAGE_COLS_SQL
+    );
+    let mut rows: Vec<MsgRow> = if let Some(ref cid) = resolved_cid {
+        let mut stmt = conn.prepare(&format!(
+            "{sql_base} WHERE m.conversation_id = ? AND m.message_id = ? LIMIT 1"
+        ))?;
+        stmt.query_map([cid.as_str(), mid.as_str()], |r| MsgRow::from_row(r, true))?
+            .collect::<Result<_, _>>()?
+    } else {
+        let mut stmt = conn.prepare(&format!("{sql_base} WHERE m.message_id = ? LIMIT 5"))?;
+        stmt.query_map([mid.as_str()], |r| MsgRow::from_row(r, true))?
+            .collect::<Result<_, _>>()?
+    };
+    if rows.is_empty() {
+        return Err(ApiError::with_status(
+            "message_not_found",
+            format!("Message {} not found in archive.", Quoted(msg_spec)),
+            404,
+        ));
+    }
+    if rows.len() > 1 {
+        let chats: Vec<Value> = rows
+            .iter()
+            .map(|r| json!({"id": r.conversation_id, "name": r.chat_name}))
+            .collect();
+        return Err(ApiError::with_status(
+            "ambiguous_message",
+            format!(
+                "Message {} exists in {} chats; pass --chat or chatId/msgId.",
+                Quoted(&mid),
+                rows.len()
+            ),
+            409,
+        )
+        .with_details(json!({"chats": chats})));
+    }
+    let row = rows.remove(0);
+    let reply_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND thread_id = ? AND message_id != ? AND kind = 'message'",
+            rusqlite::params![&row.conversation_id, row.thread_id.as_deref().unwrap_or(&row.message_id), &row.message_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let chat_row = conversation_row_fallback(conn, &row.conversation_id)?;
+    let mut extra = HashMap::new();
+    let mut ext = Map::new();
+    ext.insert("chatName".into(), json!(row.chat_name));
+    ext.insert("chatKind".into(), json!(row.chat_kind));
+    ext.insert("replyCount".into(), json!(reply_count));
+    extra.insert(row.pk, ext);
+    let mut rendered = messages_json(conn, &[row], Some(&extra), true)?;
+    let message = rendered.remove(0);
+    Ok(json!({
+        "chat": chat_row.to_json(),
+        "message": message,
+    }))
+}
+
+pub fn list_threads(
+    conn: &Connection,
+    chat: &str,
+    since: Option<&str>,
+    until: Option<&str>,
+    limit: usize,
+) -> Result<Value, ApiError> {
+    let (row, others) = resolve_chat(conn, chat)?;
+    let lo = parse_when_or_error(since, false)?;
+    let hi = parse_when_or_error(until, true)?;
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(NULLIF(m.thread_id, ''), m.message_id) AS tid, \
+                m.message_id, m.arrived_at, m.sender_mri, \
+                COALESCE(NULLIF(m.sender_name, ''), p.name, m.sender_mri) AS sender, \
+                m.subject, m.text \
+         FROM messages m LEFT JOIN people p ON p.mri = m.sender_mri \
+         WHERE m.conversation_id = ? AND m.kind = 'message' \
+         ORDER BY m.arrived_at ASC, m.pk ASC",
+    )?;
+    struct ThreadAcc {
+        thread_id: String,
+        root_sender: Option<String>,
+        root_sender_id: Option<String>,
+        subject: Option<String>,
+        root_text: String,
+        started_at: Option<i64>,
+        last_reply_at: Option<i64>,
+        last_reply_sender: Option<String>,
+        last_reply_text: Option<String>,
+        message_count: i64,
+        participants: Vec<String>,
+    }
+    let mut map: HashMap<String, ThreadAcc> = HashMap::new();
+    for r in stmt.query_map([&row.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })? {
+        let (tid, mid, arr, smri, sender, subj, text) = r?;
+        let acc = map.entry(tid.clone()).or_insert_with(|| ThreadAcc {
+            thread_id: tid.clone(),
+            root_sender: None,
+            root_sender_id: None,
+            subject: None,
+            root_text: String::new(),
+            started_at: arr,
+            last_reply_at: arr,
+            last_reply_sender: None,
+            last_reply_text: None,
+            message_count: 0,
+            participants: Vec::new(),
+        });
+        acc.message_count += 1;
+        if mid == tid || acc.root_sender.is_none() {
+            acc.root_sender = sender.clone();
+            acc.root_sender_id = smri;
+            if subj.as_deref().is_some_and(|s| !s.is_empty()) {
+                acc.subject = subj;
+            }
+            if let Some(ref t) = text
+                && !t.is_empty()
+            {
+                acc.root_text = t.clone();
+            }
+            if let Some(a) = arr {
+                acc.started_at = Some(acc.started_at.map_or(a, |cur| cur.min(a)));
+            }
+        }
+        if let Some(a) = arr
+            && acc.last_reply_at.is_none_or(|cur| a >= cur)
+        {
+            acc.last_reply_at = Some(a);
+            if mid != tid {
+                acc.last_reply_sender = sender.clone();
+                acc.last_reply_text = text.clone();
+            }
+        }
+        if let Some(s) = sender.filter(|s| !s.is_empty())
+            && !acc.participants.contains(&s)
+        {
+            acc.participants.push(s);
+        }
+    }
+
+    let mut items: Vec<(i64, Value)> = map
+        .into_values()
+        .filter(|acc| {
+            let activity = acc.last_reply_at.or(acc.started_at);
+            let lo_ok = lo.is_none_or(|l| activity.is_some_and(|a| a >= l));
+            let hi_ok = hi.is_none_or(|h| activity.is_some_and(|a| a < h));
+            lo_ok && hi_ok
+        })
+        .map(|acc| {
+            let activity = acc.last_reply_at.or(acc.started_at).unwrap_or(0);
+            let reply_count = (acc.message_count - 1).max(0);
+            let preview_str = crate::formatters::line_preview(Some(&acc.root_text), 200);
+            let last_preview = acc
+                .last_reply_text
+                .as_deref()
+                .map(|t| crate::formatters::line_preview(Some(t), 160));
+            (
+                activity,
+                json!({
+                    "threadId": acc.thread_id,
+                    "subject": acc.subject,
+                    "sender": acc.root_sender,
+                    "senderId": acc.root_sender_id,
+                    "preview": preview_str,
+                    "startedAt": iso(acc.started_at),
+                    "startedAtMs": acc.started_at,
+                    "lastReplyAt": iso(acc.last_reply_at),
+                    "lastReplyAtMs": acc.last_reply_at,
+                    "lastReplySender": acc.last_reply_sender,
+                    "lastReplyPreview": last_preview,
+                    "replyCount": reply_count,
+                    "messageCount": acc.message_count,
+                    "participants": acc.participants,
+                }),
+            )
+        })
+        .collect();
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let total = items.len();
+    if limit > 0 {
+        items.truncate(limit);
+    }
+    let shown: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+    Ok(json!({
+        "chat": row.to_json(),
+        "threads": shown,
+        "matched": total,
+        "truncated": total > shown.len(),
+        "otherMatches": others.iter().map(|o| json!({"id": o.id, "name": o.name, "kind": o.kind})).collect::<Vec<_>>(),
     }))
 }
 

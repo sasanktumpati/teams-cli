@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 static REL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(\d+)\s*(m|min|h|d|w)\s*$").unwrap());
 static EXPIRY_REL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(\d+)\s*(m|min|h|d|w|y)\s*$").unwrap());
 static DATE_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
+static TIME_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$").unwrap());
 static ISO_FRAC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\.\d{6})\d+").unwrap());
 static NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+(\.\d+)?$").unwrap());
 
@@ -152,6 +153,23 @@ pub fn parse_when_at(value: Option<&str>, end: bool, now: &ZonedDateTime) -> Res
     if let Some(ms) = parse_iso_with_offset(&normalized) {
         return Ok(Some(ms));
     }
+    if let Some(caps) = TIME_ONLY_RE.captures(trimmed) {
+        let hour: i8 = caps[1].parse().map_err(|_| bad_time_msg(raw))?;
+        let min: i8 = caps[2].parse().map_err(|_| bad_time_msg(raw))?;
+        let sec: i8 = caps
+            .get(3)
+            .map(|m| m.as_str().parse::<i8>())
+            .transpose()
+            .map_err(|_| bad_time_msg(raw))?
+            .unwrap_or(0);
+        if (0..=23).contains(&hour) && (0..=59).contains(&min) && (0..=59).contains(&sec) {
+            let dt = now.date().at(hour, min, sec, 0);
+            if let Ok(z) = now.time_zone().to_ambiguous_zoned_datetime(dt).compatible() {
+                return Ok(Some(z.timestamp().as_millisecond()));
+            }
+        }
+        return Err(bad_time_msg(raw));
+    }
     if DATE_ONLY_RE.is_match(trimmed)
         && let Ok(d) = trimmed.parse::<Date>()
     {
@@ -185,7 +203,7 @@ pub fn first_valid_local_ms(tz: &TimeZone, day: Date) -> Option<i64> {
 
 fn bad_time_msg(value: &str) -> String {
     format!(
-        "Can't read time {}. Use e.g. 30m, 12h, 7d, 2w, today, yesterday, 2026-11-01 or 2026-11-01T14:00.",
+        "Can't read time {}. Use e.g. 30m, 12h, 7d, 2w, today, yesterday, 14:30, 2026-11-01 or 2026-11-01T14:00.",
         Quoted(value)
     )
 }

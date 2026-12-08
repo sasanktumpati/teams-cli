@@ -1,3 +1,4 @@
+pub mod backfill;
 pub mod chats;
 pub mod messages;
 pub mod presence;

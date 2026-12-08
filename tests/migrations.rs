@@ -128,7 +128,7 @@ fn fresh_archive_is_current_wal_private_with_all_indexes_and_ledger() {
     let path = home.join("archive.sqlite3");
     let conn = archive::connect(Some(&path)).unwrap();
     assert_eq!(user_version(&conn), archive::SCHEMA_VERSION);
-    assert_eq!(archive::SCHEMA_VERSION, 9);
+    assert_eq!(archive::SCHEMA_VERSION, 10);
     assert!(migrations::pending(&conn).unwrap().is_empty());
     let hist = migrations::history(&conn).unwrap();
     let versions: Vec<i64> = hist.iter().map(|m| m.version).collect();
@@ -517,7 +517,7 @@ fn v8_to_v9_clears_raw_drops_sender_index_and_compacts_ephemeral_records() {
     }
 
     let conn = archive::connect(Some(&path)).unwrap();
-    assert_eq!(user_version(&conn), 9);
+    assert_eq!(user_version(&conn), archive::SCHEMA_VERSION);
     assert!(!indexes(&conn).contains("messages_by_sender"));
     for tbl in ["messages", "conversations", "people"] {
         let non_null: i64 = conn

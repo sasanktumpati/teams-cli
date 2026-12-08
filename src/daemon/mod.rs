@@ -33,7 +33,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,11 +44,13 @@ pub const VERSION: &str = crate::VERSION;
 pub const HTTP_WORKERS: usize = 4;
 pub const HTTP_QUEUE_DEPTH: usize = 64;
 pub const MAX_CONCURRENT_LIVE_WRITES: usize = 2;
+pub const MAX_SSE_CLIENTS: usize = 8;
 const WORKER_STACK_SIZE: usize = 512 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 static STOP_SIGNAL: LazyLock<(Mutex<bool>, Condvar)> = LazyLock::new(|| (Mutex::new(false), Condvar::new()));
 static SIGNAL_INSTALLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SSE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 static LOG_STATE: Mutex<Option<(Option<OsString>, PathBuf)>> = Mutex::new(None);
 
 struct WriteSemaphore {
@@ -293,6 +295,31 @@ fn dispatch_get(
             api::as_bool(gs("includeSystem")),
             gs("member"),
         ),
+        "/v1/chats/members" => {
+            let c = gs("chat")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad("bad_param", "chat is required"))?;
+            api::chat_members(conn, c)
+        }
+        "/v1/message" => {
+            let id = gs("id")
+                .or_else(|| gs("messageId"))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad("bad_param", "id is required"))?;
+            api::show_message(conn, gs("chat"), id)
+        }
+        "/v1/threads" => {
+            let c = gs("chat")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad("bad_param", "chat is required"))?;
+            api::list_threads(
+                conn,
+                c,
+                since_param(q, None),
+                gs("until"),
+                api::as_int(gs("limit"), 50, "limit")?,
+            )
+        }
         "/v1/messages" => {
             if gs("chat").filter(|s| !s.is_empty()).is_none() && gs("around").filter(|s| !s.is_empty()).is_none() {
                 return Err(ApiError::bad("bad_param", "chat or around is required"));
@@ -403,6 +430,19 @@ fn dispatch_get(
             api::as_bool(gs("scheduledOnly")),
             api::as_int(gs("limit"), 50, "limit")?,
         ),
+        "/v1/reminders" => views::reminders(conn, api::as_int(gs("limit"), 50, "limit")?),
+        "/v1/recaps" => views::recaps(
+            conn,
+            since_param(q, None),
+            gs("until"),
+            gs("query"),
+            api::as_int(gs("limit"), 50, "limit")?,
+        ),
+        "/v1/digest" => views::digest(
+            conn,
+            since_param(q, Some("24h")),
+            api::as_int(gs("limit"), 20, "limit")?,
+        ),
         _ => Err(ApiError::with_status("not_found", format!("No route GET {path}"), 404)),
     }
 }
@@ -450,14 +490,202 @@ fn finish_handler(
     }
 }
 
+fn api_err_to_live(e: ApiError) -> LiveError {
+    let kind = match e.status {
+        400 => crate::live::error::LiveErrorKind::BadInput,
+        403 => crate::live::error::LiveErrorKind::Forbidden,
+        404 => crate::live::error::LiveErrorKind::NotFound,
+        409 => crate::live::error::LiveErrorKind::Conflict,
+        503 => crate::live::error::LiveErrorKind::Unavailable,
+        _ => crate::live::error::LiveErrorKind::Internal,
+    };
+    let mut le = LiveError::new(kind, e.code, e.message);
+    if let Some(d) = e.details {
+        le = le.with_details(*d);
+    }
+    le
+}
+
+fn handle_sse_events(
+    req: HttpRequest,
+    q: &HashMap<String, String>,
+    pool: &Arc<ReadConnPool>,
+    principal: &Principal,
+    stop: &Arc<AtomicBool>,
+) {
+    if let Err(err) = check_scope(principal, Scope::Read) {
+        send_live_error(req, &err);
+        return;
+    }
+    let gs = |k: &str| q.get(k).map(String::as_str);
+    let poll_ms = match api::as_int(gs("pollMs"), 1500, "pollMs") {
+        Ok(n) => (n as u64).clamp(100, 10_000),
+        Err(e) => {
+            send_live_error(req, &api_err_to_live(e));
+            return;
+        }
+    };
+    let max_events = match gs("maxEvents").filter(|s| !s.is_empty()) {
+        Some(raw) => match api::as_int(Some(raw), 0, "maxEvents") {
+            Ok(n) => (n > 0).then_some(n),
+            Err(e) => {
+                send_live_error(req, &api_err_to_live(e));
+                return;
+            }
+        },
+        None => None,
+    };
+    let once = api::as_bool(gs("once"));
+    let mentions_only = api::as_bool(gs("mentionsOnly"));
+    let include_events = api::as_bool(gs("includeEvents"));
+    let since_ms = match api::parse_when_or_error(since_param(q, None), false) {
+        Ok(v) => v,
+        Err(e) => {
+            send_live_error(req, &api_err_to_live(e));
+            return;
+        }
+    };
+
+    let (conn, sig) = match pool.acquire() {
+        Ok(pair) => pair,
+        Err(e) => {
+            let le = match e {
+                PoolAcquireError::MissingArchive(msg) => {
+                    LiveError::new(crate::live::error::LiveErrorKind::Conflict, "empty_archive", msg)
+                }
+                PoolAcquireError::Migrating(msg) => {
+                    LiveError::new(crate::live::error::LiveErrorKind::Unavailable, "migrating", msg)
+                }
+                PoolAcquireError::Other(msg) => LiveError::internal(msg),
+            };
+            send_live_error(req, &le);
+            return;
+        }
+    };
+    let setup = (|| -> Result<(crate::watch::WatchFilter, crate::watch::WatchCursor), ApiError> {
+        api::require_data(&conn)?;
+        let filter = crate::watch::resolve_watch_filter(&conn, gs("chat"), mentions_only, include_events)?;
+        let cursor = crate::watch::WatchCursor::from_conn(&conn, since_ms)?;
+        Ok((filter, cursor))
+    })();
+    pool.release(conn, sig);
+
+    let (filter, mut cursor) = match setup {
+        Ok(pair) => pair,
+        Err(e) => {
+            send_live_error(req, &api_err_to_live(e));
+            return;
+        }
+    };
+
+    let prev = ACTIVE_SSE_CLIENTS.fetch_add(1, Ordering::SeqCst);
+    if prev >= MAX_SSE_CLIENTS {
+        ACTIVE_SSE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+        let err = LiveError::new(
+            crate::live::error::LiveErrorKind::Unavailable,
+            "sse_limit_reached",
+            "Too many concurrent event stream clients; retry shortly.",
+        )
+        .with_retry_after(5);
+        send_live_error(req, &err);
+        return;
+    }
+
+    let srv = format!("teams-cli/{VERSION}");
+    let headers = [
+        ("Content-Type", "text/event-stream; charset=utf-8"),
+        ("Cache-Control", "no-cache"),
+        ("X-Accel-Buffering", "no"),
+        ("Server", srv.as_str()),
+    ];
+    let mut stream = match req.into_sse_stream(&headers) {
+        Ok(s) => s,
+        Err(_) => {
+            ACTIVE_SSE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+    };
+
+    let pool_bg = Arc::clone(pool);
+    let stop_bg = Arc::clone(stop);
+    let spawn_res = thread::Builder::new()
+        .name("teams-sse".to_string())
+        .stack_size(WORKER_STACK_SIZE)
+        .spawn(move || {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut sent = 0usize;
+            let mut last_write = Instant::now();
+            if stream.write_all(b": connected\n\n").is_err() || stream.flush().is_err() {
+                ACTIVE_SSE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            loop {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let batch = match pool_bg.acquire() {
+                    Ok((conn, sig)) => {
+                        let res = crate::watch::poll_events(&conn, &mut cursor, &filter);
+                        pool_bg.release(conn, sig);
+                        res.unwrap_or_default()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                let mut closed = false;
+                for ev in batch {
+                    let frame = format!(
+                        "id: {}\nevent: {}\ndata: {}\n\n",
+                        ev.seq,
+                        ev.event,
+                        json_codec::to_string(&ev.data)
+                    );
+                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                        closed = true;
+                        break;
+                    }
+                    last_write = Instant::now();
+                    sent += 1;
+                    if let Some(lim) = max_events
+                        && sent >= lim
+                    {
+                        closed = true;
+                        break;
+                    }
+                }
+                if closed || once {
+                    break;
+                }
+                if last_write.elapsed() >= Duration::from_secs(15) {
+                    if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    last_write = Instant::now();
+                }
+                let step = Duration::from_millis(100);
+                let mut slept = Duration::ZERO;
+                let target = Duration::from_millis(poll_ms);
+                while slept < target && !stop_bg.load(Ordering::SeqCst) {
+                    let chunk = step.min(target - slept);
+                    thread::sleep(chunk);
+                    slept += chunk;
+                }
+            }
+            ACTIVE_SSE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+        });
+    if spawn_res.is_err() {
+        ACTIVE_SSE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle(
     mut req: HttpRequest,
-    pool: &ReadConnPool,
+    pool: &Arc<ReadConnPool>,
     syncer: Option<&Arc<SyncCoordinator>>,
     token: &ApiToken,
     live: &LiveService,
     write_sem: &WriteSemaphore,
+    stop: &Arc<AtomicBool>,
     to_file: bool,
 ) {
     if !check_allowed(&req) {
@@ -490,6 +718,11 @@ fn handle(
             return;
         }
     };
+
+    if method == "GET" && path == "/v1/events" {
+        handle_sse_events(req, &q, pool, &principal, stop);
+        return;
+    }
 
     if let Some((required_scope, is_write_body, body_cap)) = live_routes::route_spec(&method, &path) {
         if let Err(err) = check_scope(&principal, required_scope) {
@@ -635,6 +868,7 @@ fn spawn_http_worker(
     syncer: Option<Arc<SyncCoordinator>>,
     live: Arc<LiveService>,
     write_sem: Arc<WriteSemaphore>,
+    stop: Arc<AtomicBool>,
     log_to_file: bool,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
@@ -667,7 +901,16 @@ fn spawn_http_worker(
                     break;
                 };
                 if let Ok(Some(req)) = http::read_request_head(stream) {
-                    handle(req, &pool, syncer.as_ref(), &token, &live, &write_sem, log_to_file);
+                    handle(
+                        req,
+                        &pool,
+                        syncer.as_ref(),
+                        &token,
+                        &live,
+                        &write_sem,
+                        &stop,
+                        log_to_file,
+                    );
                 }
             }
         })
@@ -794,6 +1037,7 @@ fn start_inner(
                         syncer_http.clone(),
                         Arc::clone(&live),
                         Arc::clone(&write_sem),
+                        Arc::clone(&stop_http),
                         log_to_file,
                     ) {
                         Ok(h) => workers.push(h),

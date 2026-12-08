@@ -196,6 +196,8 @@ const Person = object({
   department: string().optional(),
   kind: string().optional(),
   messagesInArchive: number(),
+  departed: boolean().optional(),
+  departedAt: string().optional(),
 });
 const PeopleOutput = object({ people: array(Person) });
 
@@ -210,6 +212,8 @@ const PersonOutput = object({
     messagesInArchive: number(),
     firstContact: string().optional(),
     lastContact: string().optional(),
+    departed: boolean().optional(),
+    departedAt: string().optional(),
   }),
   sharedChats: array(
     object({
@@ -440,6 +444,145 @@ const DraftsOutput = object({
   truncated: boolean(),
 });
 
+const ChatMembersOutput = object({
+  chat: Chat,
+  members: array(
+    object({
+      id: string(),
+      name: string().optional(),
+      email: string().optional(),
+      jobTitle: string().optional(),
+      department: string().optional(),
+      kind: string().optional(),
+      messagesInChat: number(),
+      departed: boolean().optional(),
+      departedAt: string().optional(),
+    }),
+  ),
+  total: number(),
+  otherMatches: array(OtherMatch),
+});
+
+const ShowMessageOutput = object({
+  chat: Chat,
+  message: Message,
+});
+
+const ThreadsOutput = object({
+  chat: Chat,
+  threads: array(
+    object({
+      threadId: string(),
+      subject: string().optional(),
+      sender: string().optional(),
+      senderId: string().optional(),
+      preview: string(),
+      startedAt: string().optional(),
+      startedAtMs: number().optional(),
+      lastReplyAt: string().optional(),
+      lastReplyAtMs: number().optional(),
+      lastReplySender: string().optional(),
+      lastReplyPreview: string().optional(),
+      replyCount: number(),
+      messageCount: number(),
+      participants: array(string()),
+    }),
+  ),
+  matched: number(),
+  truncated: boolean(),
+  otherMatches: array(OtherMatch),
+});
+
+const RemindersOutput = object({
+  reminders: array(
+    object({
+      messageId: string(),
+      chatId: string(),
+      chatName: string().optional(),
+      chatKind: string().optional(),
+      threadId: string().optional(),
+      dueAt: string().optional(),
+      dueAtMs: number().optional(),
+      time: string().optional(),
+      timeMs: number().optional(),
+      sender: string().optional(),
+      senderId: string().optional(),
+      text: string(),
+    }),
+  ),
+  matched: number(),
+  truncated: boolean(),
+});
+
+const RecapsOutput = object({
+  recaps: array(
+    object({
+      id: string(),
+      callId: string().optional(),
+      subject: string().optional(),
+      chatId: string().optional(),
+      organizer: string().optional(),
+      organizerId: string().optional(),
+      start: string().optional(),
+      startMs: number().optional(),
+      end: string().optional(),
+      endMs: number().optional(),
+      shortSummary: string().optional(),
+      summary: array(string()),
+      actionItems: array(string()),
+      topics: array(string()),
+      attendeesCount: number().optional(),
+      mentionedCount: number().optional(),
+      recordingStart: string().optional(),
+      recordingEnd: string().optional(),
+      attendanceStatus: string().optional(),
+    }),
+  ),
+  matched: number(),
+  truncated: boolean(),
+});
+
+const DigestOutput = object({
+  since: string(),
+  me: object({ id: string(), name: string().optional() }).optional(),
+  counts: object({
+    unreadChats: number(),
+    awaitingReply: number(),
+    mentions: number(),
+    unreadActivities: number(),
+    changes: number(),
+    missedCalls: number(),
+    meetings: number(),
+    recaps: number(),
+  }),
+  unreadChats: array(json()),
+  awaitingReply: array(json()),
+  mentions: array(Mention),
+  changes: array(Message),
+  missedCalls: array(json()),
+  meetings: array(json()),
+  recaps: array(json()),
+  archiveFreshness: object({
+    lastSyncAt: string().optional(),
+    lastCheckedAt: string().optional(),
+  }),
+});
+
+const BackfillOutput = object({
+  ok: boolean(),
+  chatId: string().optional(),
+  conversationsFetched: number(),
+  conversationsNew: number(),
+  messagesFetched: number(),
+  messagesNew: number(),
+  messagesEdited: number(),
+  messagesDeleted: number(),
+  revisionsNew: number(),
+  pages: number(),
+  truncated: boolean(),
+  skippedConversations: number().optional(),
+});
+
 const SyncRun = object({
   status: string(),
   startedAt: string().optional(),
@@ -507,7 +650,7 @@ async function call(
   path: string,
   params: Record<string, string | number | boolean | undefined> = {},
   method: "GET" | "POST" = "GET",
-  opts: { preserveRawData?: boolean } = {},
+  opts: { preserveRawData?: boolean; jsonBody?: Record<string, unknown> } = {},
 ): Promise<unknown> {
   const url = new URL(path, BASE);
   for (const [k, v] of Object.entries(params)) {
@@ -515,10 +658,15 @@ async function call(
     if (v === "" && k !== "since") continue;
     url.searchParams.set(k, String(v));
   }
-  const headers = ctx.app.accounts.archive.headers();
+  const headers: Record<string, string> = { ...ctx.app.accounts.archive.headers() };
+  const init: RequestInit = { method, cache: "no-store", headers };
+  if (opts.jsonBody !== undefined) {
+    headers["content-type"] = "application/json";
+    init.body = JSON.stringify(opts.jsonBody);
+  }
   let res: Response;
   try {
-    res = await ctx.fetch(url.toString(), { method, cache: "no-store", headers });
+    res = await ctx.fetch(url.toString(), init);
   } catch (e) {
     throw new Error(
       "The local Teams archive isn't reachable at " + BASE + ". On the Mac, run `teams daemon install` " +
@@ -836,6 +984,98 @@ export default defineApp({ app: { accounts: { archive: teamsArchive } } }, {
           await call(ctx, "/v1/sync", {}, "POST");
           return { ok: true };
         },
+      ),
+
+      chatMembers: query(
+        {
+          description: "List members of a chat or channel with archive message counts.",
+          input: object({
+            chat: string({ description: "Chat id or name fragment", minLength: 1 }),
+          }),
+          output: ChatMembersOutput,
+        },
+        async (ctx, input) => ChatMembersOutput.parse(await call(ctx, "/v1/chats/members", input)),
+      ),
+
+      message: query(
+        {
+          description: "Inspect a single archived message with full edit history, reactions, and attachments.",
+          input: object({
+            id: string({ description: "Message id or chatId/msgId", minLength: 1 }),
+            chat: string({ description: "Optional chat id or name fragment to disambiguate bare message ids" }).optional(),
+          }),
+          output: ShowMessageOutput,
+        },
+        async (ctx, input) => ShowMessageOutput.parse(await call(ctx, "/v1/message", input)),
+      ),
+
+      threads: query(
+        {
+          description: "List threads in a chat or channel with reply counts and participants.",
+          input: object({
+            chat: string({ description: "Chat or channel id or name fragment", minLength: 1 }),
+            since: When("Only threads active at or after this time"),
+            until: When("Only threads active before this time"),
+            limit: limit("50"),
+          }),
+          output: ThreadsOutput,
+        },
+        async (ctx, input) => ThreadsOutput.parse(await call(ctx, "/v1/threads", input)),
+      ),
+
+      reminders: query(
+        {
+          description: "Archived message reminders sorted by due time.",
+          input: object({
+            limit: limit("50"),
+          }),
+          output: RemindersOutput,
+        },
+        async (ctx, input) => RemindersOutput.parse(await call(ctx, "/v1/reminders", input)),
+      ),
+
+      recaps: query(
+        {
+          description: "Cached AI meeting recaps with summaries, topics, and action items.",
+          input: object({
+            since: When("Only recaps at or after this time"),
+            until: When("Only recaps before this time"),
+            query: string({ description: "Subject, organizer, summary, or action item fragment" }).optional(),
+            limit: limit("50"),
+          }),
+          output: RecapsOutput,
+        },
+        async (ctx, input) => RecapsOutput.parse(await call(ctx, "/v1/recaps", input)),
+      ),
+
+      digest: query(
+        {
+          description: "Single catch-up summary combining unread chats, mentions, changes, missed calls, meetings, and recaps.",
+          input: object({
+            since: When('Only activity at or after this time (default 24h; "all" for all time)'),
+            limit: limit("20"),
+          }),
+          output: DigestOutput,
+        },
+        async (ctx, input) => DigestOutput.parse(await call(ctx, "/v1/digest", input)),
+      ),
+
+      backfill: mutation(
+        {
+          description:
+            "Fetch conversations and older message history directly from the Teams chatsvc API into the local archive (recovers messages evicted from desktop cache).",
+          input: object({
+            chat: string({ description: "Chat id or name fragment (omit with all or conversationsOnly)" }).optional(),
+            all: boolean({ description: "Backfill all conversations returned by the Teams API" }).optional(),
+            since: When("Only fetch messages at or after this time"),
+            maxPages: number({ description: "Max API pages per chat (default 20)" }).optional(),
+            pageSize: number({ description: "Messages per page (1..200, default 200)" }).optional(),
+            conversationsOnly: boolean({ description: "Only discover/refresh the conversation list" }).optional(),
+          }),
+          output: BackfillOutput,
+        },
+        async (ctx, input) =>
+          BackfillOutput.parse(await call(ctx, "/v1/live/backfill", {}, "POST", { jsonBody: input })),
       ),
     },
     {

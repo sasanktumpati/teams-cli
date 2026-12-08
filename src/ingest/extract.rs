@@ -45,7 +45,20 @@ pub struct Person {
     pub job_title: String,
     pub department: String,
     pub kind: String,
+    pub departed: bool,
     pub raw: Value,
+}
+
+pub fn profile_is_departed(po: &Map<String, Value>, display_name: &str) -> bool {
+    if identity::is_departed_marker(display_name) {
+        return true;
+    }
+    if po.get("isDeleted") == Some(&Value::Bool(true)) || po.get("accountEnabled") == Some(&Value::Bool(false)) {
+        return true;
+    }
+    po.get("userType")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("deleted") || s.eq_ignore_ascii_case("former"))
 }
 
 #[derive(Debug, Clone)]
@@ -266,7 +279,7 @@ pub fn render_text(mtype: &str, content: &str, props: &Value, name_of: &dyn Fn(&
     ("message".to_string(), text)
 }
 
-fn extract_reactions(props: &Value, name_of: &dyn Fn(&str) -> String) -> Vec<Value> {
+pub(crate) fn extract_reactions(props: &Value, name_of: &dyn Fn(&str) -> String) -> Vec<Value> {
     let mut out = Vec::new();
     if let Value::Array(arr) = maybe_json(props.get("emotions")) {
         for e in arr {
@@ -295,7 +308,7 @@ fn extract_reactions(props: &Value, name_of: &dyn Fn(&str) -> String) -> Vec<Val
     out
 }
 
-fn extract_attachments(props: &Value, content: &str) -> Vec<Attachment> {
+pub(crate) fn extract_attachments(props: &Value, content: &str) -> Vec<Attachment> {
     let mut out = Vec::new();
     let mut file_urls = HashSet::new();
     if let Value::Array(files) = maybe_json(props.get("files")) {
@@ -393,7 +406,7 @@ pub fn derive_name(
             continue;
         }
         let n = name_of(mri);
-        if !n.is_empty() && !n.starts_with("8:") && !n.starts_with("28:") && !names.contains(&n) {
+        if !identity::is_placeholder_name(&n) && !names.contains(&n) {
             names.push(n);
         }
     }
@@ -563,7 +576,8 @@ pub fn extract_into_with_seed<S: ExtractSink>(
         };
         let kind_raw = get_str(po, "type").to_ascii_lowercase();
         let display_name = get_str(po, "displayName");
-        if !display_name.is_empty() {
+        let departed = profile_is_departed(po, &display_name);
+        if !identity::is_placeholder_name(&display_name) {
             let o = oid(&mri);
             if !o.is_empty() {
                 by_oid.insert(o, display_name.clone());
@@ -582,6 +596,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
             } else {
                 kind_raw
             },
+            departed,
             raw: v,
         }) {
             sink_err = Some(e);
@@ -814,18 +829,22 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                 let sender_mri = get_str(&mo, "creator");
                 let sender_name = {
                     let s1 = get_str(&mo, "imDisplayName");
-                    if !s1.is_empty() {
-                        s1
+                    let s2 = get_str(&mo, "fromDisplayNameInToken");
+                    let s3 = if !sender_mri.is_empty() {
+                        name_of(&sender_mri)
                     } else {
-                        let s2 = get_str(&mo, "fromDisplayNameInToken");
-                        if !s2.is_empty() {
-                            s2
-                        } else if !sender_mri.is_empty() {
-                            name_of(&sender_mri)
-                        } else {
-                            String::new()
-                        }
-                    }
+                        String::new()
+                    };
+                    [s1.as_str(), s2.as_str(), s3.as_str()]
+                        .into_iter()
+                        .find(|s| !identity::is_placeholder_name(s))
+                        .or_else(|| {
+                            [s1.as_str(), s2.as_str(), s3.as_str()]
+                                .into_iter()
+                                .find(|s| !s.is_empty())
+                        })
+                        .unwrap_or("")
+                        .to_string()
                 };
                 let deleted_at = props.get("deletetime").and_then(ms).or_else(|| {
                     if mo

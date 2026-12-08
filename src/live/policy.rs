@@ -136,6 +136,7 @@ pub enum Action {
     SetStatusMessage,
     ClearStatusMessage,
     SetWorkLocation,
+    Backfill,
 }
 
 impl Action {
@@ -159,6 +160,7 @@ impl Action {
             Action::SetPresence | Action::SetStatusMessage | Action::ClearStatusMessage | Action::SetWorkLocation => {
                 Scope::PresenceWrite
             }
+            Action::Backfill => Scope::Sync,
         }
     }
 
@@ -212,6 +214,7 @@ impl Action {
             Action::SetStatusMessage => "presence.message.set",
             Action::ClearStatusMessage => "presence.message.clear",
             Action::SetWorkLocation => "presence.location.set",
+            Action::Backfill => "archive.backfill",
         }
     }
 }

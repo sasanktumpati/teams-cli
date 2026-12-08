@@ -14,7 +14,15 @@ pub const MESSAGE_COUNT_SQL: &str =
     "(SELECT COUNT(*) FROM messages x WHERE x.conversation_id = c.id AND x.kind = 'message')";
 pub const MESSAGE_COLS_SQL: &str = "
     m.pk, m.conversation_id, m.message_id, m.thread_id, m.parent_id, m.arrived_at, m.edited_at,
-    m.deleted_at, m.sender_mri, COALESCE(NULLIF(m.sender_name, ''), p.name, m.sender_mri) AS sender,
+    m.deleted_at, m.sender_mri,
+    COALESCE(
+        CASE WHEN m.sender_name IS NOT NULL AND trim(m.sender_name) != ''
+              AND lower(trim(m.sender_name)) NOT IN ('unknown user', 'former user', 'deleted user', 'deactivated user', 'removed user')
+             THEN m.sender_name END,
+        NULLIF(p.name, ''),
+        NULLIF(m.sender_name, ''),
+        m.sender_mri
+    ) AS sender,
     m.message_type, m.kind, m.text, m.subject, m.importance, m.reactions, m.content_hash,
     (SELECT d.name FROM people d WHERE d.mri = json_extract(m.properties, '$.deletedBy')) AS deleted_by
 ";

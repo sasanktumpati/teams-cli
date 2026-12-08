@@ -107,6 +107,13 @@ const HAPPY_CASES: [string, Record<string, unknown>][] = [
   ["records", { source: "call-history-manager/call-history" }],
   ["records", { source: "call-history-manager/call-history", key: "c2", allVersions: true }],
   ["sync", {}],
+  ["chatMembers", { chat: "Launch crew" }],
+  ["message", { id: "1795000000003" }],
+  ["threads", { chat: "Launch crew" }],
+  ["reminders", {}],
+  ["recaps", {}],
+  ["digest", {}],
+  ["backfill", { chat: "Launch crew", maxPages: 1 }],
 ];
 
 const ERROR_CASES: [string, Record<string, unknown>, string][] = [

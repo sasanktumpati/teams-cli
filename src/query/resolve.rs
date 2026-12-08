@@ -460,9 +460,11 @@ pub fn resolve_person_scoped(
         .map_err(|e| ResolveError::Db(e.to_string()))?;
 
     if rows.is_empty() {
+        let hint = crate::query::api::format_person_suggestions(&crate::query::api::suggest_people(c, q, 5));
         return Err(ResolveError::NotFound(format!(
-            "No person matches {}. Run `teams people` to inspect known contacts.",
-            Quoted(query)
+            "No person matches {}.{} Run `teams people` to inspect known contacts.",
+            Quoted(query),
+            hint
         )));
     }
 

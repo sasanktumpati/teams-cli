@@ -95,6 +95,13 @@ pub const MIGRATIONS: &[Migration] = &[
         needs_vacuum_on_upgrade: true,
         apply: up_v9,
     },
+    Migration {
+        version: 10,
+        name: "departed_people_and_backfill_state",
+        description: "Track departed_at on people, add backfill_state table, and repair placeholder user names from history",
+        needs_vacuum_on_upgrade: false,
+        apply: up_v10,
+    },
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -672,6 +679,30 @@ fn up_v9(conn: &Connection) -> Result<(), ArchiveError> {
               GROUP BY source, record_key
           );",
     )?;
+    Ok(())
+}
+
+fn up_v10(conn: &Connection) -> Result<(), ArchiveError> {
+    let mut cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(people)")?;
+        for c in stmt.query_map([], |r| r.get::<_, String>(1))? {
+            cols.insert(c?);
+        }
+    }
+    if !cols.contains("departed_at") {
+        conn.execute_batch("ALTER TABLE people ADD COLUMN departed_at INTEGER;")?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS backfill_state (
+            conversation_id  TEXT PRIMARY KEY,
+            oldest_msg_ms    INTEGER,
+            newest_msg_ms    INTEGER,
+            complete         INTEGER NOT NULL DEFAULT 0,
+            last_backfill_at INTEGER NOT NULL
+        );",
+    )?;
+    let _ = archive::repair_people_in_tx(conn, crate::timeutil::now_ms())?;
     Ok(())
 }
 

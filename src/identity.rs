@@ -8,6 +8,60 @@ pub const STALE_SOURCE_DAYS: i64 = 3;
 pub static ONE_ON_ONE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^19:([0-9a-fA-F-]{36})_([0-9a-fA-F-]{36})@").unwrap());
 static TRAILING_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?\d+\.0+$").unwrap());
+static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$").unwrap()
+});
+static CONV_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(19:[^/\s]+@[a-zA-Z0-9._-]+|48:[^\s]+)$").unwrap());
+
+pub fn is_departed_marker(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "unknown user" | "former user" | "deleted user" | "deactivated user" | "removed user"
+    )
+}
+
+pub fn is_placeholder_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_departed_marker(trimmed) {
+        return true;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "unknown" | "user" | "someone") {
+        return true;
+    }
+    if trimmed.starts_with("8:")
+        || trimmed.starts_with("28:")
+        || trimmed.starts_with("19:")
+        || trimmed.starts_with("48:")
+    {
+        return true;
+    }
+    UUID_RE.is_match(trimmed)
+}
+
+pub fn looks_like_conversation_id(s: &str) -> bool {
+    CONV_ID_RE.is_match(s.trim())
+}
+
+pub fn extract_mri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(pos) = trimmed.rfind("/contacts/") {
+        return trimmed[pos + "/contacts/".len()..].to_string();
+    }
+    if let Some(pos) = trimmed.rfind("/users/") {
+        return trimmed[pos + "/users/".len()..].to_string();
+    }
+    trimmed.to_string()
+}
 
 pub fn oid(mri: &str) -> String {
     if mri.is_empty() {

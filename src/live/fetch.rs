@@ -149,17 +149,44 @@ fn query_att_rows(
     Ok(rows)
 }
 
-pub fn resolve_attachment(
+fn filter_by_target(rows: Vec<ResolvedAttachment>, target: &str) -> Vec<ResolvedAttachment> {
+    let needle = target.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .filter(|r| {
+            r.name.as_deref().unwrap_or("").to_ascii_lowercase().contains(&needle)
+                || r.url.to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+pub fn resolve_attachments_opts(
     conn: &Connection,
     target: Option<&str>,
+    chat: Option<&str>,
     message_id: Option<&str>,
     index: Option<usize>,
-) -> Result<ResolvedAttachment, FetchError> {
+    all: bool,
+) -> Result<Vec<ResolvedAttachment>, FetchError> {
     if let Some(0) = index {
         return Err(FetchError("Attachment index must be >= 1.".to_string()));
     }
+    if all && index.is_some() {
+        return Err(FetchError("Cannot combine --all with --index.".to_string()));
+    }
     let target_s = target.unwrap_or("").trim();
     let msg_id_s = message_id.unwrap_or("").trim();
+    let chat_id_opt = match chat.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => Some(
+            crate::query::api::resolve_chat(conn, c)
+                .map_err(|e| FetchError(e.message))?
+                .0
+                .id,
+        ),
+        None => None,
+    };
     if target_s.is_empty() && msg_id_s.is_empty() {
         return Err(FetchError(
             "Provide a target URL, filename/substring, or message_id.".to_string(),
@@ -175,18 +202,25 @@ pub fn resolve_attachment(
              WHERE a.url = ? ORDER BY COALESCE(m.arrived_at, 0) DESC, a.id DESC LIMIT 1",
             &[&target_s],
         )?;
-        return Ok(rows
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| direct_url_attachment(target_s)));
+        return Ok(vec![
+            rows.into_iter()
+                .next()
+                .unwrap_or_else(|| direct_url_attachment(target_s)),
+        ]);
     }
 
     if !msg_id_s.is_empty() {
-        let rows = if let Some((cid, mid)) = msg_id_s.rsplit_once('/') {
+        let mut rows = if let Some((cid, mid)) = msg_id_s.rsplit_once('/') {
             query_att_rows(
                 conn,
                 "SELECT message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
                 &[&cid, &mid],
+            )?
+        } else if let Some(ref cid) = chat_id_opt {
+            query_att_rows(
+                conn,
+                "SELECT message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
+                &[&cid.as_str(), &msg_id_s],
             )?
         } else {
             query_att_rows(
@@ -195,7 +229,19 @@ pub fn resolve_attachment(
                 &[&msg_id_s],
             )?
         };
-        return select_from_rows(rows, msg_id_s, index);
+        if !target_s.is_empty() {
+            rows = filter_by_target(rows, target_s);
+        }
+        if all {
+            if rows.is_empty() {
+                return Err(FetchError(format!(
+                    "No attachments found for message {}.",
+                    Quoted(msg_id_s)
+                )));
+            }
+            return Ok(rows);
+        }
+        return Ok(vec![select_from_rows(rows, msg_id_s, index)?]);
     }
 
     if let Some((cid, mid)) = target_s.rsplit_once('/')
@@ -208,7 +254,10 @@ pub fn resolve_attachment(
             &[&cid, &mid],
         )?;
         if !rows.is_empty() {
-            return select_from_rows(rows, target_s, index);
+            if all {
+                return Ok(rows);
+            }
+            return Ok(vec![select_from_rows(rows, target_s, index)?]);
         }
         let has_msg = conn
             .query_row(
@@ -229,25 +278,47 @@ pub fn resolve_attachment(
     }
 
     if target_s.chars().all(|c| c.is_ascii_digit()) {
-        let rows = query_att_rows(
-            conn,
-            "SELECT message_id, kind, name, url FROM attachments WHERE message_id = ? ORDER BY id",
-            &[&target_s],
-        )?;
+        let rows = if let Some(ref cid) = chat_id_opt {
+            query_att_rows(
+                conn,
+                "SELECT message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
+                &[&cid.as_str(), &target_s],
+            )?
+        } else {
+            query_att_rows(
+                conn,
+                "SELECT message_id, kind, name, url FROM attachments WHERE message_id = ? ORDER BY id",
+                &[&target_s],
+            )?
+        };
         if !rows.is_empty() {
-            return select_from_rows(rows, target_s, index);
+            if all {
+                return Ok(rows);
+            }
+            return Ok(vec![select_from_rows(rows, target_s, index)?]);
         }
     }
 
     let pat = db::like_pattern(target_s);
-    let rows = query_att_rows(
-        conn,
-        "SELECT a.message_id, a.kind, a.name, a.url \
-         FROM attachments a JOIN messages m ON m.conversation_id = a.conversation_id AND m.message_id = a.message_id \
-         WHERE a.name LIKE ? ESCAPE '\\' OR a.url LIKE ? ESCAPE '\\' \
-         ORDER BY COALESCE(m.arrived_at, 0) DESC, a.id DESC",
-        &[&pat, &pat],
-    )?;
+    let rows = if let Some(ref cid) = chat_id_opt {
+        query_att_rows(
+            conn,
+            "SELECT a.message_id, a.kind, a.name, a.url \
+             FROM attachments a JOIN messages m ON m.conversation_id = a.conversation_id AND m.message_id = a.message_id \
+             WHERE a.conversation_id = ? AND (a.name LIKE ? ESCAPE '\\' OR a.url LIKE ? ESCAPE '\\') \
+             ORDER BY COALESCE(m.arrived_at, 0) DESC, a.id DESC",
+            &[&cid.as_str(), &pat, &pat],
+        )?
+    } else {
+        query_att_rows(
+            conn,
+            "SELECT a.message_id, a.kind, a.name, a.url \
+             FROM attachments a JOIN messages m ON m.conversation_id = a.conversation_id AND m.message_id = a.message_id \
+             WHERE a.name LIKE ? ESCAPE '\\' OR a.url LIKE ? ESCAPE '\\' \
+             ORDER BY COALESCE(m.arrived_at, 0) DESC, a.id DESC",
+            &[&pat, &pat],
+        )?
+    };
     if rows.is_empty() {
         return Err(FetchError(format!("No attachment matches {}.", Quoted(target_s))));
     }
@@ -259,6 +330,9 @@ pub fn resolve_attachment(
             distinct.push(r);
         }
     }
+    if all {
+        return Ok(distinct);
+    }
     if let Some(idx) = index {
         if idx > distinct.len() {
             return Err(FetchError(format!(
@@ -267,10 +341,10 @@ pub fn resolve_attachment(
                 Quoted(target_s)
             )));
         }
-        return Ok(distinct[idx - 1].clone());
+        return Ok(vec![distinct[idx - 1].clone()]);
     }
     if distinct.len() == 1 {
-        return Ok(distinct[0].clone());
+        return Ok(vec![distinct[0].clone()]);
     }
     let q_lower = target_s.to_ascii_lowercase();
     if q_lower != "image"
@@ -278,10 +352,10 @@ pub fn resolve_attachment(
             .iter()
             .find(|r| r.name.as_deref().unwrap_or("").trim().to_ascii_lowercase() == q_lower)
     {
-        return Ok(exact.clone());
+        return Ok(vec![exact.clone()]);
     }
     let mut lines = vec![format!(
-        "Ambiguous target {} matches {} attachments; specify a more specific name, --message, URL, or --index:",
+        "Ambiguous target {} matches {} attachments; specify a more specific name, --message, --all, URL, or --index:",
         Quoted(target_s),
         distinct.len()
     )];
@@ -291,6 +365,16 @@ pub fn resolve_attachment(
         lines.push(format!("  {}. [{}] {name} (message {mid}) — {}", i + 1, r.kind, r.url));
     }
     Err(FetchError(lines.join("\n")))
+}
+
+pub fn resolve_attachment(
+    conn: &Connection,
+    target: Option<&str>,
+    message_id: Option<&str>,
+    index: Option<usize>,
+) -> Result<ResolvedAttachment, FetchError> {
+    let mut items = resolve_attachments_opts(conn, target, None, message_id, index, false)?;
+    Ok(items.remove(0))
 }
 
 fn extension_for_content_type(ct: &str) -> &'static str {
@@ -528,7 +612,35 @@ pub fn fetch_attachment(
     force_download: bool,
     max_bytes: u64,
 ) -> Result<Value, FetchError> {
-    let att = match conn {
+    let mut items = fetch_attachments_opts(
+        conn,
+        target,
+        None,
+        message_id,
+        index,
+        false,
+        out,
+        force_download,
+        max_bytes,
+        false,
+    )?;
+    Ok(items.remove(0))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_attachments_opts(
+    conn: Option<&Connection>,
+    target: Option<&str>,
+    chat: Option<&str>,
+    message_id: Option<&str>,
+    index: Option<usize>,
+    all: bool,
+    out: Option<&str>,
+    force_download: bool,
+    max_bytes: u64,
+    dry_run: bool,
+) -> Result<Vec<Value>, FetchError> {
+    let atts = match conn {
         None => {
             let ts = target.unwrap_or("").trim();
             let tl = ts.to_ascii_lowercase();
@@ -537,11 +649,56 @@ pub fn fetch_attachment(
                     "A direct http(s) URL target is required when no archive connection is provided.".to_string(),
                 ));
             }
-            direct_url_attachment(ts)
+            vec![direct_url_attachment(ts)]
         }
-        Some(c) => resolve_attachment(c, target, message_id, index)?,
+        Some(c) => resolve_attachments_opts(c, target, chat, message_id, index, all)?,
     };
 
+    if atts.len() > 1
+        && let Some(out_s) = out
+    {
+        let p = paths::expanduser(out_s);
+        if p.is_file() {
+            return Err(FetchError(format!(
+                "Destination {} is a file, but {} attachments are being fetched; pass a directory path for --out.",
+                Quoted(out_s),
+                atts.len()
+            )));
+        }
+    }
+
+    let multi_out = if atts.len() > 1 {
+        out.map(|s| {
+            if s.ends_with('/') {
+                s.to_string()
+            } else {
+                format!("{s}/")
+            }
+        })
+    } else {
+        out.map(String::from)
+    };
+
+    let mut results = Vec::with_capacity(atts.len());
+    for att in atts {
+        results.push(fetch_one_resolved(
+            &att,
+            multi_out.as_deref(),
+            force_download,
+            max_bytes,
+            dry_run,
+        )?);
+    }
+    Ok(results)
+}
+
+fn fetch_one_resolved(
+    att: &ResolvedAttachment,
+    out: Option<&str>,
+    force_download: bool,
+    max_bytes: u64,
+    dry_run: bool,
+) -> Result<Value, FetchError> {
     if att.kind == "file" && !force_download {
         let lookup = att.name.clone().or_else(|| url_basename_candidate(&att.url));
         if let Some(lname) = lookup
@@ -549,8 +706,20 @@ pub fn fetch_attachment(
         {
             let fname = od_path.file_name().unwrap().to_string_lossy().into_owned();
             let ct = compose::guess_mime_from_filename(&fname);
+            let sz = od_path.metadata().map(|m| m.len()).unwrap_or(0);
+            if dry_run {
+                return Ok(json!({
+                    "dryRun": true,
+                    "path": od_path.to_string_lossy(),
+                    "sizeBytes": sz,
+                    "contentType": ct,
+                    "url": att.url,
+                    "name": fname,
+                    "kind": att.kind,
+                    "source": "onedrive",
+                }));
+            }
             if out.is_none() {
-                let sz = od_path.metadata().map(|m| m.len()).unwrap_or(0);
                 return Ok(json!({
                     "path": od_path.to_string_lossy(),
                     "sizeBytes": sz,
@@ -562,7 +731,7 @@ pub fn fetch_attachment(
                 }));
             }
             let clean = sanitize_filename(&fname);
-            let src_len = od_path.metadata().map(|m| m.len()).unwrap_or(0);
+            let src_len = sz;
             if max_bytes > 0 && src_len > max_bytes {
                 return Err(FetchError(format!(
                     "Refusing copy of {src_len} bytes (exceeds limit of {max_bytes} bytes; pass --max-bytes to override)."
@@ -571,11 +740,11 @@ pub fn fetch_attachment(
             let dest = resolve_dest(out, &clean, att.message_id.as_deref());
             let parent = dest.parent().unwrap_or_else(|| Path::new("."));
             check_disk_headroom(parent, src_len)?;
-            let sz = paths::atomic_copy_file(&od_path, &dest, 0o600, ".teams-fetch-")
+            let copied_sz = paths::atomic_copy_file(&od_path, &dest, 0o600, ".teams-fetch-")
                 .map_err(|e| FetchError(e.to_string()))?;
             return Ok(json!({
                 "path": dest.to_string_lossy(),
-                "sizeBytes": sz,
+                "sizeBytes": copied_sz,
                 "contentType": ct,
                 "url": att.url,
                 "name": clean,
@@ -597,6 +766,7 @@ pub fn fetch_attachment(
     let mut final_resp = None;
     let mut last_sp_host: Option<String> = None;
     let mut last_sp_had_auth = false;
+    let mut use_head = dry_run;
     for hop in 0..=MAX_REDIRECTS {
         let parsed =
             Url::parse(&current_url).map_err(|e| FetchError(format!("Invalid URL {}: {e}", Quoted(&current_url))))?;
@@ -622,7 +792,6 @@ pub fn fetch_attachment(
             ));
         }
         let req_url = parsed.as_str();
-        let mut req = agent.get(req_url).header("User-Agent", cookies::USER_AGENT);
         let hdr = cookies::build_cookie_header(&cookies, req_url, None);
         if let Some(h) = parsed.host_str() {
             let h_lc = h.trim_end_matches('.').to_ascii_lowercase();
@@ -634,15 +803,27 @@ pub fn fetch_attachment(
                     .any(|p| p.starts_with("SPOIDCRL=") || p.starts_with("FedAuth="));
             }
         }
-        if !hdr.is_empty() {
-            req = req.header("Cookie", &hdr);
+        let call_once = |head: bool| {
+            let mut req =
+                if head { agent.head(req_url) } else { agent.get(req_url) }.header("User-Agent", cookies::USER_AGENT);
+            if !hdr.is_empty() {
+                req = req.header("Cookie", &hdr);
+            }
+            req.call()
+        };
+        let mut resp =
+            call_once(use_head).map_err(|t| FetchError(format!("Download failed for {}: {t}", Quoted(&att.url))))?;
+        if use_head && matches!(resp.status().as_u16(), 405 | 501) {
+            use_head = false;
+            resp =
+                call_once(false).map_err(|t| FetchError(format!("Download failed for {}: {t}", Quoted(&att.url))))?;
         }
-        let resp = req.call().map_err(|t| FetchError(format!("Download failed: {t}")))?;
         let status = resp.status().as_u16();
         if matches!(status, 401 | 403) {
             return Err(FetchError(format!(
-                "Authentication failed (HTTP {status}). \
-                 Open Microsoft Teams to refresh your session cookies, then try again."
+                "Authentication failed (HTTP {status}) for {}. \
+                 Open Microsoft Teams to refresh your session cookies, then try again.",
+                Quoted(&att.url)
             )));
         }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -663,7 +844,10 @@ pub fn fetch_attachment(
             continue;
         }
         if status >= 400 {
-            return Err(FetchError(format!("Download failed with HTTP {status}")));
+            return Err(FetchError(format!(
+                "Download failed with HTTP {status} for {}",
+                Quoted(&att.url)
+            )));
         }
         final_resp = Some(resp);
         break;
@@ -691,6 +875,20 @@ pub fn fetch_attachment(
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
+    if dry_run {
+        let filename = choose_filename(att, content_disp.as_deref(), &current_url, &content_type);
+        let dest = resolve_dest(out, &filename, att.message_id.as_deref());
+        return Ok(json!({
+            "dryRun": true,
+            "path": dest.to_string_lossy(),
+            "sizeBytes": content_len,
+            "contentType": content_type,
+            "url": att.url,
+            "name": filename,
+            "kind": att.kind,
+            "source": "download",
+        }));
+    }
     if max_bytes > 0
         && let Some(cl) = content_len
         && cl > max_bytes
@@ -717,7 +915,7 @@ pub fn fetch_attachment(
         ));
     }
 
-    let filename = choose_filename(&att, content_disp.as_deref(), &current_url, &content_type);
+    let filename = choose_filename(att, content_disp.as_deref(), &current_url, &content_type);
     let dest = resolve_dest(out, &filename, att.message_id.as_deref());
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     check_disk_headroom(parent, content_len.unwrap_or(first.len() as u64))?;

@@ -2,6 +2,7 @@ use crate::completions;
 use crate::daemon;
 use crate::doctor;
 use crate::formatters::{self as fmt, Quoted};
+use crate::identity;
 use crate::ingest::{indexeddb::TeamsCache, sync};
 use crate::json_codec;
 use crate::launchd;
@@ -10,6 +11,7 @@ use crate::live::compose::{self, BodyFormat, Importance};
 use crate::live::error::LiveError;
 use crate::live::fetch;
 use crate::live::policy::{self, Principal, Scope};
+use crate::live::service::backfill::{BackfillRequest, DEFAULT_BACKFILL_MAX_PAGES, DEFAULT_BACKFILL_PAGE_SIZE};
 use crate::live::service::chats::{ChatStateRequest, CreateChatRequest, MemberChangeRequest, RenameChatRequest};
 use crate::live::service::messages::{
     DeleteDraftRequest, DraftRequest, EditMessageRequest, FileUpload, ForwardMessageRequest, MediaUpload,
@@ -23,6 +25,7 @@ use crate::query::{api, export, views};
 use crate::storage::{archive, backups, migrations};
 use crate::timeutil::{iso, short};
 use crate::update;
+use crate::watch;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::fs;
@@ -69,7 +72,8 @@ pub struct LightWriteArgs {
     name = "teams",
     display_name = "teams-cli",
     version = VERSION,
-    about = "Durable local archive, CLI, and scoped HTTP API for Microsoft Teams."
+    about = "Durable local archive, CLI, and scoped HTTP API for Microsoft Teams.",
+    after_help = "Tip for agents/scripts: run `teams docs` for every command, flag, and JSON shape on one page."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -88,19 +92,70 @@ pub enum Commands {
         since: String,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 30,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
             help = "Maximum items per section (0 = all)"
         )]
         limit: usize,
+        #[arg(long, help = "Sync from Teams cache before reading")]
+        sync: bool,
         #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+
+    #[command(about = "Catch-up summary: unread chats, mentions, changes, missed calls, meetings, and recaps")]
+    Digest {
+        #[arg(
+            long,
+            default_value = "24h",
+            help = "Activity at or after this time (\"all\" for entire archive)"
+        )]
+        since: String,
+        #[arg(
+            long,
+            short = 'n',
+            default_value_t = 20,
+            value_parser = nonneg_int,
+            allow_negative_numbers = true,
+            help = "Maximum items per section (0 = all)"
+        )]
+        limit: usize,
+        #[arg(long, help = "Sync from Teams cache before building digest")]
+        sync: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+
+    #[command(about = "Stream new, edited, and deleted messages in real time")]
+    Watch {
+        #[arg(long, help = "Limit to one chat (name fragment or id)")]
+        chat: Option<String>,
+        #[arg(long, help = "Only emit messages that @mention you")]
+        mentions: bool,
+        #[arg(long, help = "Include system events")]
+        events: bool,
+        #[arg(long, default_value_t = 1500, help = "Poll interval in milliseconds (minimum 200)")]
+        interval: u64,
+        #[arg(long, help = "Do not sync the Teams cache while watching (read archive only)")]
+        no_sync: bool,
+        #[arg(long, help = "Replay events starting at this time before streaming live")]
+        since: Option<String>,
+        #[arg(
+            long,
+            value_parser = nonneg_int,
+            allow_negative_numbers = true,
+            help = "Exit after emitting this many events (0 = stream forever)"
+        )]
+        count: Option<usize>,
+        #[arg(long, help = "Output NDJSON (one JSON object per line)")]
         json: bool,
     },
 
     #[command(about = "Full-text search across every archived message")]
     Search {
-        #[arg(help = "Search words, \"exact phrase\", OR, NOT, or -exclude")]
+        #[arg(help = "Search words, \"exact phrase\", OR, NOT, or -exclude (optional when filters are set)")]
         query: Vec<String>,
         #[arg(long, help = "Limit to one chat (name fragment or id)")]
         chat: Option<String>,
@@ -121,12 +176,19 @@ pub enum Commands {
         sender: Option<String>,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 30,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
             help = "Maximum results to return (0 = all)"
         )]
         limit: usize,
+        #[arg(long, help = "Print full message text instead of truncated snippets")]
+        full: bool,
+        #[arg(long, help = "Abbreviate long URLs and attachment links in text output")]
+        compact: bool,
+        #[arg(long, help = "Sync from Teams cache before searching")]
+        sync: bool,
         #[arg(long, help = "Include system events")]
         events: bool,
         #[arg(long, help = "Output as JSON")]
@@ -143,6 +205,7 @@ pub enum Commands {
         unread: bool,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -171,6 +234,7 @@ pub enum Commands {
         deleted: bool,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -181,7 +245,7 @@ pub enum Commands {
         json: bool,
     },
 
-    #[command(about = "List, export, create, rename, manage members, read/unread, or mute chats")]
+    #[command(about = "List, export, inspect members, backfill, create, rename, read/unread, or mute chats")]
     Chat {
         #[command(subcommand)]
         action: ChatAction,
@@ -189,7 +253,7 @@ pub enum Commands {
 
     #[command(
         visible_alias = "msg",
-        about = "Read, send, edit, delete, react, pin, save, or forward messages"
+        about = "Read, inspect, list threads/reminders, send, edit, delete, react, pin, save, or forward messages"
     )]
     Message {
         #[command(subcommand)]
@@ -216,6 +280,7 @@ pub enum Commands {
         bots: bool,
         #[arg(
             long,
+            short = 'n',
             value_parser = nonneg_int,
             allow_negative_numbers = true,
             help = "Maximum results to return (default 50 for list, 20 for one person; 0 = all)"
@@ -243,6 +308,7 @@ pub enum Commands {
         missed: bool,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -253,14 +319,17 @@ pub enum Commands {
         json: bool,
     },
 
-    #[command(about = "Calendar meetings Teams cached, newest start first")]
+    #[command(about = "Calendar meetings and meeting recaps Teams cached, newest start first")]
     Meetings {
         #[command(flatten)]
         time: TimeRangeArgs,
         #[arg(long, help = "Filter by subject, organizer, location, or attendee substring")]
         grep: Option<String>,
+        #[arg(long, help = "Show cached AI meeting recaps, summaries, and action items")]
+        recaps: bool,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -356,6 +425,99 @@ pub enum Commands {
     #[command(about = "Everything on one page: commands, flags, JSON shapes (for agents and scripts)")]
     Docs,
 
+    #[command(hide = true)]
+    Chats {
+        #[arg(long)]
+        grep: Option<String>,
+        #[arg(long, value_parser = ["chat", "channel", "meeting", "team", "community", "system"])]
+        kind: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        member: Option<String>,
+        #[arg(long, short = 'n', default_value_t = 40, value_parser = nonneg_int, allow_negative_numbers = true)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    #[command(hide = true, alias = "read")]
+    Messages {
+        chat: Option<String>,
+        #[arg(long = "chat", hide = true)]
+        chat_flag: Option<String>,
+        #[arg(long)]
+        around: Option<String>,
+        #[arg(long, default_value_t = 10, value_parser = nonneg_int, allow_negative_numbers = true)]
+        context: usize,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        history: bool,
+        #[command(flatten)]
+        time: TimeRangeArgs,
+        #[arg(long = "from")]
+        sender: Option<String>,
+        #[arg(long, short = 'n', default_value_t = 100, value_parser = nonneg_int, allow_negative_numbers = true)]
+        limit: usize,
+        #[arg(long)]
+        compact: bool,
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        events: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    #[command(hide = true)]
+    Attachments {
+        query: Vec<String>,
+        #[arg(long)]
+        grep: Option<String>,
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long, value_parser = ["file", "image", "link"])]
+        kind: Option<String>,
+        #[arg(long = "type")]
+        file_type: Option<String>,
+        #[command(flatten)]
+        time: TimeRangeArgs,
+        #[arg(long = "from")]
+        sender: Option<String>,
+        #[arg(long, short = 'n', default_value_t = 50, value_parser = nonneg_int, allow_negative_numbers = true)]
+        limit: usize,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    #[command(hide = true)]
+    Fetch {
+        target: Vec<String>,
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        index: Option<usize>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        out: Option<String>,
+        #[arg(long)]
+        force_download: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value_t = fetch::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+        #[arg(long)]
+        json: bool,
+    },
+
     #[command(name = "__complete", hide = true)]
     Complete {
         #[arg(long, default_value = "fish")]
@@ -383,12 +545,54 @@ pub enum ChatAction {
         member: Option<String>,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 40,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
             help = "Maximum chats to return (0 = all)"
         )]
         limit: usize,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "List members of a chat or channel (with optional live roster fetch)")]
+    Members {
+        #[arg(help = "Chat name fragment or conversation id")]
+        chat: String,
+        #[arg(long, help = "Fetch latest roster directly from Teams API before listing")]
+        live: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "[LIVE] Backfill conversations and message history directly from Teams API into the archive")]
+    Backfill {
+        #[arg(help = "Chat name fragment or exact conversation id (omit with --all or --conversations-only)")]
+        chat: Option<String>,
+        #[arg(long, help = "Backfill all conversations returned by the Teams API")]
+        all: bool,
+        #[arg(long, help = "Only fetch messages at or after this time (e.g. 30d, 2026-01-01, all)")]
+        since: Option<String>,
+        #[arg(
+            long,
+            default_value_t = DEFAULT_BACKFILL_MAX_PAGES,
+            value_parser = nonneg_int,
+            allow_negative_numbers = true,
+            help = "Maximum API pages to fetch per chat (default 20)"
+        )]
+        max_pages: usize,
+        #[arg(
+            long,
+            default_value_t = DEFAULT_BACKFILL_PAGE_SIZE,
+            value_parser = nonneg_int,
+            allow_negative_numbers = true,
+            help = "Messages per API page (1..200, default 200)"
+        )]
+        page_size: usize,
+        #[arg(
+            long,
+            help = "Only fetch/discover the conversation list without downloading messages"
+        )]
+        conversations_only: bool,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
@@ -505,14 +709,67 @@ pub enum MessageAction {
         sender: Option<String>,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 100,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
             help = "Maximum messages to return (0 = all)"
         )]
         limit: usize,
+        #[arg(long, help = "Abbreviate long URLs and attachment links in text output")]
+        compact: bool,
+        #[arg(long, help = "Fetch latest messages from Teams API into archive before listing")]
+        live: bool,
+        #[arg(long, help = "Sync from Teams cache before listing")]
+        sync: bool,
         #[arg(long, help = "Include system events (joins, renames, calls, recordings)")]
         events: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Inspect a single message with full history, reactions, and attachments")]
+    Show {
+        #[arg(help = "Message id (msgId or chatId/msgId)")]
+        message: String,
+        #[arg(
+            long,
+            help = "Chat name or conversation id (disambiguates bare msgId or required with --live)"
+        )]
+        chat: Option<String>,
+        #[arg(long, help = "Fetch directly from Teams API into archive before showing")]
+        live: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "List threads in a chat or channel with reply counts and participants")]
+    Threads {
+        #[arg(help = "Chat or channel name fragment or conversation id")]
+        chat: String,
+        #[command(flatten)]
+        time: TimeRangeArgs,
+        #[arg(
+            long,
+            short = 'n',
+            default_value_t = 50,
+            value_parser = nonneg_int,
+            allow_negative_numbers = true,
+            help = "Maximum threads to return (0 = all)"
+        )]
+        limit: usize,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "List archived message reminders")]
+    Reminders {
+        #[arg(
+            long,
+            short = 'n',
+            default_value_t = 50,
+            value_parser = nonneg_int,
+            allow_negative_numbers = true,
+            help = "Maximum reminders to return (0 = all)"
+        )]
+        limit: usize,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
@@ -522,6 +779,7 @@ pub enum MessageAction {
         include_unsaved: bool,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -537,6 +795,7 @@ pub enum MessageAction {
         chat: Option<String>,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -729,6 +988,8 @@ pub enum FileAction {
     List {
         #[arg(help = "Filter by file name or URL substring")]
         query: Vec<String>,
+        #[arg(long, help = "Filter by file name or URL substring (alias for positional QUERY)")]
+        grep: Option<String>,
         #[arg(long, help = "Limit to one chat (name fragment or id)")]
         chat: Option<String>,
         #[arg(long, value_parser = ["file", "image", "link"], help = "Filter by attachment kind")]
@@ -741,23 +1002,34 @@ pub enum FileAction {
         sender: Option<String>,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
             help = "Maximum files to return (0 = all)"
         )]
         limit: usize,
+        #[arg(long, help = "Sync from Teams cache before listing")]
+        sync: bool,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
-    #[command(about = "Download a shared file or pasted image on demand")]
+    #[command(about = "Download one or more shared files or pasted images on demand")]
     Fetch {
-        #[arg(help = "Attachment URL, message id, or filename query")]
+        #[arg(help = "One or more attachment URLs, message ids, or filename queries")]
         target: Vec<String>,
-        #[arg(long, help = "Message id (or chatId/msgId) owning the attachment")]
+        #[arg(long, help = "Limit lookup to one chat (name fragment or id)")]
+        chat: Option<String>,
+        #[arg(long, help = "Message id (or chatId/msgId) owning the attachment(s)")]
         message: Option<String>,
         #[arg(long, help = "1-based attachment index when a message or query has multiple matches")]
         index: Option<usize>,
+        #[arg(
+            long,
+            conflicts_with = "index",
+            help = "Download all matching attachments on a message or query"
+        )]
+        all: bool,
         #[arg(
             long,
             value_hint = clap::ValueHint::AnyPath,
@@ -766,6 +1038,8 @@ pub enum FileAction {
         out: Option<String>,
         #[arg(long, help = "Download from Microsoft even if a local OneDrive copy exists")]
         force_download: bool,
+        #[arg(long, help = "Inspect size, MIME type, and destination without downloading")]
+        dry_run: bool,
         #[arg(
             long,
             default_value_t = fetch::DEFAULT_MAX_BYTES,
@@ -779,7 +1053,7 @@ pub enum FileAction {
 
 #[derive(Subcommand)]
 pub enum PresenceAction {
-    #[command(about = "[LIVE] Get your own live presence or look up people")]
+    #[command(alias = "me", about = "[LIVE] Get your own live presence or look up people")]
     Get {
         #[arg(help = "Optional people (name, email, or MRI); omit for your own presence")]
         person: Vec<String>,
@@ -827,6 +1101,7 @@ pub enum DraftAction {
         scheduled: bool,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -1076,6 +1351,11 @@ pub enum ArchiveAction {
     },
     #[command(about = "Re-render every archived message with the current renderer")]
     Reindex,
+    #[command(about = "Repair departed or placeholder user names in people, messages, and chats from archive history")]
+    RepairPeople {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
     #[command(about = "Show archive schema version, applied migration ledger, and any pending upgrades")]
     Migrations {
         #[arg(long, help = "Output as JSON")]
@@ -1097,6 +1377,7 @@ pub enum DebugAction {
         all_versions: bool,
         #[arg(
             long,
+            short = 'n',
             default_value_t = 50,
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -1128,6 +1409,8 @@ impl Commands {
     pub fn is_json_output(&self) -> bool {
         match self {
             Commands::Inbox { json, .. }
+            | Commands::Digest { json, .. }
+            | Commands::Watch { json, .. }
             | Commands::Search { json, .. }
             | Commands::Mentions { json, .. }
             | Commands::Changes { json, .. }
@@ -1137,7 +1420,11 @@ impl Commands {
             | Commands::Sync { json, .. }
             | Commands::Status { json }
             | Commands::Doctor { json }
-            | Commands::Update { json, .. } => *json,
+            | Commands::Update { json, .. }
+            | Commands::Chats { json, .. }
+            | Commands::Messages { json, .. }
+            | Commands::Attachments { json, .. }
+            | Commands::Fetch { json, .. } => *json,
             Commands::Presence { action, json } => match action {
                 None => *json,
                 Some(PresenceAction::Get { json: gj, .. }) => *gj || *json,
@@ -1151,7 +1438,9 @@ impl Commands {
                 },
             },
             Commands::Chat { action } => match action {
-                ChatAction::List { json, .. } => *json,
+                ChatAction::List { json, .. }
+                | ChatAction::Members { json, .. }
+                | ChatAction::Backfill { json, .. } => *json,
                 ChatAction::Export { .. } => false,
                 ChatAction::New { write, .. }
                 | ChatAction::Rename { write, .. }
@@ -1164,6 +1453,9 @@ impl Commands {
             },
             Commands::Message { action } => match action {
                 MessageAction::List { json, .. }
+                | MessageAction::Show { json, .. }
+                | MessageAction::Threads { json, .. }
+                | MessageAction::Reminders { json, .. }
                 | MessageAction::Saved { json, .. }
                 | MessageAction::Pinned { json, .. } => *json,
                 MessageAction::Send { write, .. }
@@ -1190,6 +1482,7 @@ impl Commands {
             Commands::Archive { action } => match action {
                 ArchiveAction::Restore { json, .. }
                 | ArchiveAction::Verify { json, .. }
+                | ArchiveAction::RepairPeople { json }
                 | ArchiveAction::Migrations { json } => *json,
                 ArchiveAction::Backup { .. } | ArchiveAction::Reindex => false,
             },
@@ -1210,6 +1503,7 @@ impl Commands {
     pub fn update_notice_mode(&self) -> UpdateNoticeMode {
         match self {
             Commands::Docs
+            | Commands::Watch { .. }
             | Commands::Complete { .. }
             | Commands::Completions { .. }
             | Commands::Debug { .. }
@@ -1289,6 +1583,13 @@ fn min_interval(v: &str) -> Result<u64, String> {
         ));
     }
     Ok(n)
+}
+
+fn maybe_sync_before_read(do_sync: bool) -> Result<(), CliError> {
+    if do_sync {
+        sync::run_sync(None, false, false).map_err(CliError::Runtime)?;
+    }
+    Ok(())
 }
 
 fn open_optional_archive() -> Result<Option<rusqlite::Connection>, CliError> {
@@ -1564,6 +1865,113 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
         Commands::Message { action } => run_message(action),
         Commands::File { action } => run_file(action),
         Commands::Presence { action, json } => run_presence(action, json),
+        Commands::Chats {
+            grep,
+            kind,
+            all,
+            member,
+            limit,
+            json,
+        } => run_chat(ChatAction::List {
+            grep,
+            kind,
+            all,
+            member,
+            limit,
+            json,
+        }),
+        Commands::Messages {
+            chat,
+            chat_flag,
+            around,
+            context,
+            thread,
+            history,
+            time,
+            sender,
+            limit,
+            compact,
+            live,
+            sync,
+            events,
+            json,
+        } => run_message(MessageAction::List {
+            chat: chat.or(chat_flag),
+            around,
+            context,
+            thread,
+            history,
+            time,
+            sender,
+            limit,
+            compact,
+            live,
+            sync,
+            events,
+            json,
+        }),
+        Commands::Attachments {
+            query,
+            grep,
+            chat,
+            kind,
+            file_type,
+            time,
+            sender,
+            limit,
+            sync,
+            json,
+        } => run_file(FileAction::List {
+            query,
+            grep,
+            chat,
+            kind,
+            file_type,
+            time,
+            sender,
+            limit,
+            sync,
+            json,
+        }),
+        Commands::Fetch {
+            target,
+            chat,
+            message,
+            index,
+            all,
+            out,
+            force_download,
+            dry_run,
+            max_bytes,
+            json,
+        } => run_file(FileAction::Fetch {
+            target,
+            chat,
+            message,
+            index,
+            all,
+            out,
+            force_download,
+            dry_run,
+            max_bytes,
+            json,
+        }),
+        Commands::Digest {
+            since,
+            limit,
+            sync,
+            json,
+        } => run_digest(&since, limit, sync, json),
+        Commands::Watch {
+            chat,
+            mentions,
+            events,
+            interval,
+            no_sync,
+            since,
+            count,
+            json,
+        } => run_watch(chat, mentions, events, interval, no_sync, since, count, json),
         Commands::Search {
             query,
             chat,
@@ -1574,9 +1982,13 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             time,
             sender,
             limit,
+            full,
+            compact,
+            sync,
             events,
             json,
         } => {
+            maybe_sync_before_read(sync)?;
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
             let q = query.join(" ");
@@ -1610,7 +2022,8 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
                 if hist && let Some(obj) = mc.as_object_mut() {
                     obj.insert("snippet".into(), Value::Null);
                 }
-                let mut text = fmt::fmt_message(&mc, "", m.get("chatName").and_then(|v| v.as_str()));
+                let mut text =
+                    fmt::fmt_message_opts(&mc, "", m.get("chatName").and_then(|v| v.as_str()), full, compact);
                 if hist {
                     if let Some((head, rest)) = text.split_once('\n') {
                         text = format!("{head}  (matched earlier version)\n{rest}");
@@ -1707,7 +2120,12 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
                     );
                 }
                 let email = p["email"].as_str().map(|e| format!("  <{e}>")).unwrap_or_default();
-                println!("{}{email}", p["name"].as_str().unwrap_or("?"));
+                let former = if p["departed"].as_bool().unwrap_or(false) {
+                    "  [former]"
+                } else {
+                    ""
+                };
+                println!("{}{email}{former}", p["name"].as_str().unwrap_or("?"));
                 let role: Vec<&str> = [p["jobTitle"].as_str(), p["department"].as_str()]
                     .into_iter()
                     .flatten()
@@ -1717,6 +2135,9 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
                     println!("{}", role.join(" · "));
                 }
                 println!("id        {}", p["id"].as_str().unwrap_or(""));
+                if let Some(dep_at) = p["departedAt"].as_str() {
+                    println!("status    former (detected {dep_at})");
+                }
                 println!(
                     "messages  {}  (first {}, last {})",
                     p["messagesInArchive"],
@@ -1760,7 +2181,13 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             }
             if let Some(ps) = r["people"].as_array() {
                 for p in ps {
-                    let n: String = p["name"].as_str().unwrap_or("?").chars().take(34).collect();
+                    let raw_name = p["name"].as_str().unwrap_or("?");
+                    let label = if p["departed"].as_bool().unwrap_or(false) {
+                        format!("{raw_name} [former]")
+                    } else {
+                        raw_name.to_string()
+                    };
+                    let n: String = label.chars().take(34).collect();
                     let e: String = p["email"].as_str().unwrap_or("").chars().take(40).collect();
                     let j: String = p["jobTitle"].as_str().unwrap_or("").chars().take(30).collect();
                     println!(
@@ -1771,7 +2198,13 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        Commands::Inbox { since, limit, json } => {
+        Commands::Inbox {
+            since,
+            limit,
+            sync,
+            json,
+        } => {
+            maybe_sync_before_read(sync)?;
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
             let r = views::inbox(&conn, Some(&since), limit)?;
@@ -1937,11 +2370,54 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
         Commands::Meetings {
             time,
             grep,
+            recaps,
             limit,
             json,
         } => {
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
+            if recaps {
+                let r = views::recaps(
+                    &conn,
+                    time.since.as_deref(),
+                    time.until.as_deref(),
+                    grep.as_deref(),
+                    limit,
+                )?;
+                if json {
+                    fmt::print_json(&r);
+                    return Ok(0);
+                }
+                for rc in r["recaps"].as_array().into_iter().flatten() {
+                    let start_s = short(rc["startMs"].as_i64());
+                    let subj = rc["subject"].as_str().unwrap_or("(untitled meeting)");
+                    println!("[{start_s}] {subj}");
+                    if let Some(org) = rc["organizer"].as_str() {
+                        println!("    organizer: {org}");
+                    }
+                    if let Some(ss) = rc["shortSummary"].as_str().filter(|s| !s.is_empty()) {
+                        println!("{}", fmt::indent(ss, "    "));
+                    }
+                    if let Some(items) = rc["summary"].as_array().filter(|a| !a.is_empty()) {
+                        println!("    Summary:");
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                println!("      - {s}");
+                            }
+                        }
+                    }
+                    if let Some(actions) = rc["actionItems"].as_array().filter(|a| !a.is_empty()) {
+                        println!("    Action items:");
+                        for item in actions {
+                            if let Some(s) = item.as_str() {
+                                println!("      - [ ] {s}");
+                            }
+                        }
+                    }
+                }
+                fmt::print_more(&r, "recaps", "meeting recaps");
+                return Ok(0);
+            }
             let r = views::meetings(
                 &conn,
                 time.since.as_deref(),
@@ -2057,6 +2533,176 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
     }
 }
 
+fn run_digest(since: &str, limit: usize, do_sync: bool, json: bool) -> Result<i32, CliError> {
+    maybe_sync_before_read(do_sync)?;
+    let conn = api::open_archive_readonly()?;
+    api::require_data(&conn)?;
+    let r = views::digest(&conn, Some(since), limit)?;
+    if json {
+        fmt::print_json(&r);
+        return Ok(0);
+    }
+    let c = &r["counts"];
+    println!(
+        "# Digest since {}: {} unread chats, {} mentions, {} awaiting reply, {} changes, {} missed calls, {} meetings, {} recaps",
+        r["since"].as_str().unwrap_or(since),
+        c["unreadChats"],
+        c["mentions"],
+        c["awaitingReply"],
+        c["changes"],
+        c["missedCalls"],
+        c["meetings"],
+        c["recaps"],
+    );
+    if let Some(arr) = r["unreadChats"].as_array().filter(|a| !a.is_empty()) {
+        println!("\n## Unread chats ({})", c["unreadChats"]);
+        for u in arr {
+            println!(
+                "{}  {:>3} new  {}  [{}]",
+                short(u["lastMessageMs"].as_i64()),
+                u["unreadCount"].as_i64().unwrap_or(0),
+                u["chatName"].as_str().or(u["chatId"].as_str()).unwrap_or(""),
+                u["chatId"].as_str().unwrap_or("")
+            );
+            println!(
+                "    {}: {}",
+                u["lastSender"].as_str().unwrap_or("?"),
+                fmt::line_preview(u["lastText"].as_str(), 100)
+            );
+        }
+    }
+    if let Some(arr) = r["mentions"].as_array().filter(|a| !a.is_empty()) {
+        println!("\n## Mentions ({})", c["mentions"]);
+        fmt::print_items(arr, "timeMs", |m| {
+            if m["isRead"].as_bool() == Some(false) {
+                "  (unread)".to_string()
+            } else {
+                String::new()
+            }
+        });
+    }
+    if let Some(arr) = r["changes"].as_array().filter(|a| !a.is_empty()) {
+        println!("\n## Edited / deleted ({})", c["changes"]);
+        for m in arr {
+            println!("{}", fmt::fmt_message_opts(m, "", m["chatName"].as_str(), false, true));
+        }
+    }
+    if let Some(arr) = r["missedCalls"].as_array().filter(|a| !a.is_empty()) {
+        println!("\n## Missed calls ({})", c["missedCalls"]);
+        for x in arr {
+            let from = x["originator"]["name"].as_str().unwrap_or("?");
+            println!("[{}] Missed call from {from}", short(x["timeMs"].as_i64()));
+        }
+    }
+    if let Some(arr) = r["meetings"].as_array().filter(|a| !a.is_empty()) {
+        println!("\n## Meetings ({})", c["meetings"]);
+        for m in arr {
+            println!(
+                "[{}] {}  ({})",
+                short(m["startMs"].as_i64()),
+                m["subject"].as_str().unwrap_or("(no subject)"),
+                m["organizer"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    if let Some(arr) = r["recaps"].as_array().filter(|a| !a.is_empty()) {
+        println!("\n## Meeting recaps ({})", c["recaps"]);
+        for rc in arr {
+            println!(
+                "[{}] {}",
+                short(rc["startMs"].as_i64()),
+                rc["subject"].as_str().unwrap_or("(untitled meeting)")
+            );
+            if let Some(ss) = rc["shortSummary"].as_str().filter(|s| !s.is_empty()) {
+                println!("    {}", fmt::line_preview(Some(ss), 140));
+            }
+        }
+    }
+    if let Some(ls) = r["archiveFreshness"]["lastSyncAt"].as_str() {
+        println!("\n# archive synced at {ls}");
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_watch(
+    chat: Option<String>,
+    mentions: bool,
+    events: bool,
+    interval_ms: u64,
+    no_sync: bool,
+    since: Option<String>,
+    count: Option<usize>,
+    json: bool,
+) -> Result<i32, CliError> {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let since_ms = api::parse_when_or_error(since.as_deref(), false)?;
+    let conn = api::open_archive_readonly()?;
+    api::require_data(&conn)?;
+    let filter = watch::resolve_watch_filter(&conn, chat.as_deref(), mentions, events)?;
+    let mut cursor = watch::WatchCursor::from_conn(&conn, since_ms)?;
+    drop(conn);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_sig = Arc::clone(&stop);
+    let _ = ctrlc::set_handler(move || {
+        stop_sig.store(true, Ordering::SeqCst);
+    });
+
+    let poll = Duration::from_millis(interval_ms.max(200));
+    let src_dir = paths::source_dir();
+    let mut last_fp = if no_sync {
+        String::new()
+    } else {
+        sync::source_fingerprint(&src_dir)
+    };
+    let mut emitted = 0usize;
+    let max_events = count.filter(|&n| n > 0);
+    let mut stdout = std::io::stdout();
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if !no_sync {
+            let fp = sync::source_fingerprint(&src_dir);
+            if fp != last_fp && sync::run_sync(None, false, false).is_ok() {
+                last_fp = fp;
+            }
+        }
+        if let Ok(conn) = api::open_archive_readonly()
+            && let Ok(batch) = watch::poll_events(&conn, &mut cursor, &filter)
+        {
+            for ev in batch {
+                if json {
+                    let _ = writeln!(stdout, "{}", json_codec::to_string(&ev.data));
+                } else {
+                    let _ = writeln!(stdout, "{}", watch::format_event_text(&ev));
+                }
+                let _ = stdout.flush();
+                emitted += 1;
+                if let Some(lim) = max_events
+                    && emitted >= lim
+                {
+                    return Ok(0);
+                }
+            }
+        }
+        let step = Duration::from_millis(100);
+        let mut slept = Duration::ZERO;
+        while slept < poll && !stop.load(Ordering::SeqCst) {
+            let chunk = step.min(poll - slept);
+            std::thread::sleep(chunk);
+            slept += chunk;
+        }
+    }
+    Ok(0)
+}
+
 fn run_chat(action: ChatAction) -> Result<i32, CliError> {
     let live = LiveService::default();
     let principal = Principal::cli();
@@ -2107,6 +2753,95 @@ fn run_chat(action: ChatAction) -> Result<i32, CliError> {
             if total > chats.len() {
                 println!("... {} more (use --limit 0 for all)", total - chats.len());
             }
+            Ok(0)
+        }
+        ChatAction::Members {
+            chat,
+            live: do_live,
+            json,
+        } => {
+            if do_live {
+                let conn_opt = open_optional_archive()?;
+                let resolved = resolve::resolve_chat(conn_opt.as_ref(), &chat, Strictness::Loose)
+                    .map_err(|e| CliError::Runtime(e.to_string()))?
+                    .0;
+                drop(conn_opt);
+                let _ = live.hydrate_thread_metadata(&principal, &resolved.id)?;
+            }
+            let conn = api::open_archive_readonly()?;
+            api::require_data(&conn)?;
+            let r = api::chat_members(&conn, &chat)?;
+            if json {
+                fmt::print_json(&r);
+                return Ok(0);
+            }
+            let c = &r["chat"];
+            println!(
+                "# {}  ({}, {} members)\n",
+                c["name"].as_str().unwrap_or(""),
+                c["kind"].as_str().unwrap_or(""),
+                r["total"]
+            );
+            for m in r["members"].as_array().into_iter().flatten() {
+                let raw_name = m["name"].as_str().unwrap_or(m["id"].as_str().unwrap_or("?"));
+                let label = if m["departed"].as_bool().unwrap_or(false) {
+                    format!("{raw_name} [former]")
+                } else {
+                    raw_name.to_string()
+                };
+                let n: String = label.chars().take(34).collect();
+                let e: String = m["email"].as_str().unwrap_or("").chars().take(40).collect();
+                let j: String = m["jobTitle"].as_str().unwrap_or("").chars().take(26).collect();
+                println!(
+                    "{n:<34} {e:<40} {j:<26} {:>5} msgs  {}",
+                    m["messagesInChat"].as_i64().unwrap_or(0),
+                    m["id"].as_str().unwrap_or("")
+                );
+            }
+            Ok(0)
+        }
+        ChatAction::Backfill {
+            chat,
+            all,
+            since,
+            max_pages,
+            page_size,
+            conversations_only,
+            json,
+        } => {
+            let conn_opt = open_optional_archive()?;
+            let archive_src = conn_opt.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
+            let r = live.backfill(
+                archive_src,
+                &principal,
+                BackfillRequest {
+                    chat,
+                    all,
+                    since,
+                    max_pages,
+                    page_size,
+                    conversations_only,
+                },
+            )?;
+            if json {
+                fmt::print_json(&r);
+                return Ok(0);
+            }
+            let trunc = if r["truncated"].as_bool().unwrap_or(false) {
+                " (hit --max-pages; rerun with a larger --max-pages for older history)"
+            } else {
+                ""
+            };
+            println!(
+                "Backfilled {} messages ({} new, {} edited, {} deleted) across {} pages ({} conversations fetched, {} new){trunc}.",
+                r["messagesFetched"],
+                r["messagesNew"],
+                r["messagesEdited"],
+                r["messagesDeleted"],
+                r["pages"],
+                r["conversationsFetched"],
+                r["conversationsNew"],
+            );
             Ok(0)
         }
         ChatAction::Export {
@@ -2366,9 +3101,36 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
             time,
             sender,
             limit,
+            compact,
+            live: do_live,
+            sync: do_sync,
             events,
             json,
         } => {
+            maybe_sync_before_read(do_sync)?;
+            if do_live {
+                let target_chat = chat.clone().or_else(|| {
+                    around
+                        .as_deref()
+                        .and_then(|a| a.rsplit_once('/').map(|(c, _)| c.to_string()))
+                });
+                if let Some(c) = target_chat {
+                    let conn_opt = open_optional_archive()?;
+                    let archive_src = conn_opt.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
+                    let _ = live.backfill(
+                        archive_src,
+                        &principal,
+                        BackfillRequest {
+                            chat: Some(c),
+                            all: false,
+                            since: time.since.clone(),
+                            max_pages: 2,
+                            page_size: DEFAULT_BACKFILL_PAGE_SIZE,
+                            conversations_only: false,
+                        },
+                    )?;
+                }
+            }
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
             let r = api::read_messages(
@@ -2412,7 +3174,7 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                 }
                 for m in &msgs {
                     let pfx = if m["id"].as_str() == Some(target) { ">>> " } else { "" };
-                    println!("{}", fmt::fmt_message(m, pfx, None));
+                    println!("{}", fmt::fmt_message_opts(m, pfx, None, false, compact));
                 }
                 if r["hasAfter"].as_bool().unwrap_or(false) {
                     println!("\n# later messages exist");
@@ -2427,10 +3189,10 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                 r["matched"]
             );
             if c["kind"].as_str() == Some("channel") {
-                fmt::print_threaded(&msgs);
+                fmt::print_threaded_opts(&msgs, compact);
             } else {
                 for m in &msgs {
-                    println!("{}", fmt::fmt_message(m, "", None));
+                    println!("{}", fmt::fmt_message_opts(m, "", None, false, compact));
                 }
             }
             if r["truncated"].as_bool().unwrap_or(false) {
@@ -2440,6 +3202,123 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                     matched.saturating_sub(msgs.len())
                 );
             }
+            Ok(0)
+        }
+        MessageAction::Show {
+            message,
+            chat,
+            live: do_live,
+            json,
+        } => {
+            if do_live {
+                let conn_opt = open_optional_archive()?;
+                let resolved = resolve::resolve_message_scoped(
+                    conn_opt.as_ref(),
+                    chat.as_deref(),
+                    &message,
+                    resolve::ResolveScope::unrestricted(),
+                )
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+                drop(conn_opt);
+                let _ = live.fetch_live_message(
+                    &principal,
+                    &resolved.conversation_id,
+                    &resolved.message_id,
+                    resolved.thread_root.as_deref(),
+                )?;
+            }
+            let conn = api::open_archive_readonly()?;
+            api::require_data(&conn)?;
+            let r = api::show_message(&conn, chat.as_deref(), &message)?;
+            if json {
+                fmt::print_json(&r);
+                return Ok(0);
+            }
+            let m = &r["message"];
+            let chat_name = m["chatName"].as_str().or(r["chat"]["name"].as_str()).unwrap_or("");
+            println!("{}", fmt::fmt_message_opts(m, "", Some(chat_name), true, false));
+            println!("    chatId: {}", m["chatId"].as_str().unwrap_or(""));
+            if let Some(tid) = m["threadId"].as_str().filter(|s| !s.is_empty()) {
+                println!(
+                    "    threadId: {tid}  ({} replies)",
+                    m["replyCount"].as_i64().unwrap_or(0)
+                );
+            }
+            if let Some(reacts) = m["reactions"].as_array().filter(|a| !a.is_empty()) {
+                println!("    reactions:");
+                for rx in reacts {
+                    let users: Vec<&str> = rx["users"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    println!(
+                        "      {} ({}): {}",
+                        rx["emoji"].as_str().unwrap_or("?"),
+                        rx["count"].as_i64().unwrap_or(0),
+                        users.join(", ")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        MessageAction::Threads {
+            chat,
+            time,
+            limit,
+            json,
+        } => {
+            let conn = api::open_archive_readonly()?;
+            api::require_data(&conn)?;
+            let r = api::list_threads(&conn, &chat, time.since.as_deref(), time.until.as_deref(), limit)?;
+            if json {
+                fmt::print_json(&r);
+                return Ok(0);
+            }
+            let c = &r["chat"];
+            println!(
+                "# {}  ({}, {} threads)\n",
+                c["name"].as_str().unwrap_or(""),
+                c["kind"].as_str().unwrap_or(""),
+                r["matched"]
+            );
+            for t in r["threads"].as_array().into_iter().flatten() {
+                let subj = t["subject"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                println!(
+                    "[{}] {}  ({} replies)  [thread:{}]{subj}",
+                    short(t["lastReplyAtMs"].as_i64().or_else(|| t["startedAtMs"].as_i64())),
+                    t["sender"].as_str().unwrap_or("?"),
+                    t["replyCount"].as_i64().unwrap_or(0),
+                    t["threadId"].as_str().unwrap_or("")
+                );
+                if let Some(pv) = t["preview"].as_str().filter(|s| !s.is_empty()) {
+                    println!("    {pv}");
+                }
+                if let Some(lp) = t["lastReplyPreview"].as_str().filter(|s| !s.is_empty()) {
+                    println!("    ↳ {}: {lp}", t["lastReplySender"].as_str().unwrap_or("?"));
+                }
+            }
+            fmt::print_more(&r, "threads", "threads");
+            Ok(0)
+        }
+        MessageAction::Reminders { limit, json } => {
+            let conn = api::open_archive_readonly()?;
+            api::require_data(&conn)?;
+            let r = views::reminders(&conn, limit)?;
+            if json {
+                fmt::print_json(&r);
+                return Ok(0);
+            }
+            let items = r["reminders"].as_array().cloned().unwrap_or_default();
+            fmt::print_items(&items, "dueAtMs", |x| {
+                x["dueAt"].as_str().map(|d| format!("  (due {d})")).unwrap_or_default()
+            });
+            fmt::print_more(&r, "reminders", "reminders");
             Ok(0)
         }
         MessageAction::Saved {
@@ -3175,18 +4054,33 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
     match action {
         FileAction::List {
             query,
-            chat,
+            grep,
+            mut chat,
             kind,
             file_type,
             time,
             sender,
             limit,
+            sync: do_sync,
             json,
         } => {
+            maybe_sync_before_read(do_sync)?;
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
-            let q = query.join(" ");
-            let q_opt = if q.is_empty() { None } else { Some(q.as_str()) };
+            let mut q = query.join(" ");
+            if q.trim().is_empty()
+                && let Some(g) = grep
+            {
+                q = g;
+            }
+            if chat.is_none() && identity::looks_like_conversation_id(&q) {
+                if !json {
+                    eprintln!("# treating {} as --chat", Quoted(q.trim()));
+                }
+                chat = Some(q.trim().to_string());
+                q.clear();
+            }
+            let q_opt = if q.trim().is_empty() { None } else { Some(q.as_str()) };
             let r = api::attachments(
                 &conn,
                 q_opt,
@@ -3208,6 +4102,12 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
                 let k = x["kind"].as_str().unwrap_or("");
                 let u = x["url"].as_str().unwrap_or("");
                 let n = x["name"].as_str().unwrap_or("");
+                let mid = x["messageId"].as_str().unwrap_or("");
+                let mid_tag = if mid.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [msg:{mid}]")
+                };
                 let name = if k == "image" || n == u || n.is_empty() {
                     String::new()
                 } else {
@@ -3219,7 +4119,7 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
                     ""
                 };
                 println!(
-                    "[{}] {}  @ {where_s}{gone}\n    [{k}] {name}{u}",
+                    "[{}] {}  @ {where_s}{mid_tag}{gone}\n    [{k}] {name}{u}",
                     short(x["timeMs"].as_i64()),
                     x["sender"].as_str().filter(|s| !s.is_empty()).unwrap_or("?")
                 );
@@ -3238,59 +4138,113 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
         }
         FileAction::Fetch {
             target,
+            chat,
             message,
             index,
+            all,
             out,
             force_download,
+            dry_run,
             max_bytes,
             json,
         } => {
-            let joined = target.join(" ");
-            let t_opt = if joined.trim().is_empty() {
-                None
-            } else {
-                Some(joined.trim())
-            };
-            if t_opt.is_none() && message.is_none() {
+            if target.is_empty() && message.is_none() {
                 return Err(CliError::Api(api::ApiError::bad(
                     "bad_param",
                     "Provide a URL, message id, filename query, or --message MSG_ID.",
                 )));
             }
-            let is_url = t_opt
-                .map(|t| {
-                    let l = t.to_ascii_lowercase();
-                    l.starts_with("https://") || l.starts_with("http://")
-                })
-                .unwrap_or(false);
-            let conn = if is_url {
+            let is_direct_target = |t: &str| {
+                let l = t.trim().to_ascii_lowercase();
+                l.starts_with("https://")
+                    || l.starts_with("http://")
+                    || l.starts_with("19:")
+                    || l.starts_with("48:")
+                    || (!l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
+            };
+            let multi_targets = target.len() > 1 && message.is_none() && target.iter().all(|t| is_direct_target(t));
+            let target_list: Vec<Option<String>> = if multi_targets {
+                target.iter().map(|t| Some(t.trim().to_string())).collect()
+            } else {
+                let joined = target.join(" ");
+                let t_opt = (!joined.trim().is_empty()).then(|| joined.trim().to_string());
+                vec![t_opt]
+            };
+
+            let all_urls = message.is_none()
+                && chat.is_none()
+                && target_list.iter().all(|t| {
+                    t.as_deref()
+                        .map(|s| {
+                            let l = s.to_ascii_lowercase();
+                            l.starts_with("https://") || l.starts_with("http://")
+                        })
+                        .unwrap_or(false)
+                });
+            let conn = if all_urls {
                 open_optional_archive()?
             } else {
                 let c = api::open_archive_readonly()?;
                 api::require_data(&c)?;
                 Some(c)
             };
-            let res = fetch::fetch_attachment(
-                conn.as_ref(),
-                t_opt,
-                message.as_deref(),
-                index,
-                out.as_deref(),
-                force_download,
-                max_bytes,
-            )
-            .map_err(|e| CliError::Runtime(e.to_string()))?;
+
+            let effective_out = if target_list.len() > 1 {
+                out.as_deref().map(|s| {
+                    if s.ends_with('/') {
+                        s.to_string()
+                    } else {
+                        format!("{s}/")
+                    }
+                })
+            } else {
+                out.clone()
+            };
+
+            let mut results = Vec::new();
+            for t_opt in target_list {
+                let batch = fetch::fetch_attachments_opts(
+                    conn.as_ref(),
+                    t_opt.as_deref(),
+                    chat.as_deref(),
+                    message.as_deref(),
+                    index,
+                    all,
+                    effective_out.as_deref(),
+                    force_download,
+                    max_bytes,
+                    dry_run,
+                )
+                .map_err(|e| CliError::Runtime(e.to_string()))?;
+                results.extend(batch);
+            }
+
             if json {
-                fmt::print_json(&res);
+                if results.len() == 1 && !all && !multi_targets {
+                    fmt::print_json(&results[0]);
+                } else {
+                    fmt::print_json(&json!({ "files": results, "count": results.len() }));
+                }
                 return Ok(0);
             }
-            println!(
-                "{}  ({} bytes, {}, {})",
-                res["path"].as_str().unwrap_or(""),
-                res["sizeBytes"],
-                res["contentType"].as_str().unwrap_or(""),
-                res["source"].as_str().unwrap_or("")
-            );
+            for res in &results {
+                let pfx = if res["dryRun"].as_bool().unwrap_or(false) {
+                    "[dry-run] "
+                } else {
+                    ""
+                };
+                let sz = res
+                    .get("sizeBytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| format!("{n} bytes"))
+                    .unwrap_or_else(|| "unknown size".to_string());
+                println!(
+                    "{pfx}{}  ({sz}, {}, {})",
+                    res["path"].as_str().unwrap_or(""),
+                    res["contentType"].as_str().unwrap_or(""),
+                    res["source"].as_str().unwrap_or("")
+                );
+            }
             Ok(0)
         }
     }
@@ -3535,6 +4489,24 @@ fn run_archive(action: ArchiveAction) -> Result<i32, CliError> {
             let conn = archive::connect(None)?;
             let n = archive::rerender(&conn, true)?;
             println!("Re-rendered {n} messages from stored HTML.");
+            Ok(0)
+        }
+        ArchiveAction::RepairPeople { json } => {
+            let _lock = sync::acquire_sync_lock(120.0).map_err(|e| CliError::Runtime(e.to_string()))?;
+            let conn = archive::connect(None)?;
+            let stats = archive::repair_people(&conn)?;
+            if json {
+                fmt::print_json(&stats.to_json());
+                return Ok(0);
+            }
+            println!(
+                "Repaired {} people ({} marked former), {} messages, {} chats ({} re-rendered).",
+                stats.people_repaired,
+                stats.people_marked_departed,
+                stats.messages_repaired,
+                stats.conversations_repaired,
+                stats.rerendered,
+            );
             Ok(0)
         }
         ArchiveAction::Migrations { json } => {

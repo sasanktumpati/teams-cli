@@ -1,8 +1,26 @@
 use crate::json_codec;
 use crate::timeutil::short;
+use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::LazyLock;
+
+static LONG_URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s)>\]]{61,}"#).unwrap());
+
+fn abbreviate_urls(text: &str) -> String {
+    if !text.contains("http://") && !text.contains("https://") {
+        return text.to_string();
+    }
+    LONG_URL_RE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let s = &caps[0];
+            let mut out: String = s.chars().take(58).collect();
+            out.push('…');
+            out
+        })
+        .into_owned()
+}
 
 pub fn quote(s: &str) -> String {
     let q = if s.contains('\'') && !s.contains('"') {
@@ -132,11 +150,21 @@ pub fn note_senders(senders: Option<&Value>, asked: Option<&str>) {
 }
 
 pub fn fmt_message(m: &Value, prefix: &str, chat: Option<&str>) -> String {
+    fmt_message_opts(m, prefix, chat, false, false)
+}
+
+pub fn fmt_message_opts(m: &Value, prefix: &str, chat: Option<&str>, full: bool, compact: bool) -> String {
     let pad = format!("{}    ", " ".repeat(prefix.chars().count()));
     let when = short(m.get("timeMs").and_then(|v| v.as_i64()));
     let text = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let mid = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
     if m.get("kind").and_then(|v| v.as_str()) == Some("event") {
-        return format!("{prefix}[{when}] · {text}");
+        let id_tag = if mid.is_empty() {
+            String::new()
+        } else {
+            format!("  [id:{mid}]")
+        };
+        return format!("{prefix}[{when}] · {text}{id_tag}");
     }
     let edited_on = m.get("edited").and_then(|v| v.as_bool()).unwrap_or(false);
     let deleted_on = m.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -180,20 +208,30 @@ pub fn fmt_message(m: &Value, prefix: &str, chat: Option<&str>) -> String {
     if let Some(c) = chat.filter(|s| !s.is_empty()) {
         head.push_str(&format!("  @ {c}"));
     }
+    if !mid.is_empty() {
+        head.push_str(&format!("  [id:{mid}]"));
+    }
     if !flags.is_empty() {
         head.push_str(&format!("  ({})", flags.join(", ")));
     }
-    let mut body = m
-        .get("snippet")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or((!text.is_empty()).then_some(text))
-        .unwrap_or(if deleted_on {
-            "(deleted before it was archived)"
-        } else {
-            "(no text)"
-        })
-        .to_string();
+    let raw_body = if full {
+        (!text.is_empty()).then_some(text)
+    } else {
+        m.get("snippet")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or((!text.is_empty()).then_some(text))
+    }
+    .unwrap_or(if deleted_on {
+        "(deleted before it was archived)"
+    } else {
+        "(no text)"
+    });
+    let mut body = if compact {
+        abbreviate_urls(raw_body)
+    } else {
+        raw_body.to_string()
+    };
     if let Some(subj) = m.get("subject").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         body = format!("Subject: {subj}\n{body}");
     }
@@ -211,7 +249,16 @@ pub fn fmt_message(m: &Value, prefix: &str, chat: Option<&str>) -> String {
             } else {
                 String::new()
             };
-            lines.push(format!("{pad}[{kind}]{label}  {url}"));
+            if compact {
+                let shown_url = if label.is_empty() {
+                    format!("  {}", abbreviate_urls(url))
+                } else {
+                    String::new()
+                };
+                lines.push(format!("{pad}[{kind}]{label}{shown_url}"));
+            } else {
+                lines.push(format!("{pad}[{kind}]{label}  {url}"));
+            }
         }
     }
     if let Some(reacts) = m.get("reactions").and_then(|v| v.as_array()).filter(|r| !r.is_empty()) {
@@ -247,10 +294,18 @@ pub fn fmt_message(m: &Value, prefix: &str, chat: Option<&str>) -> String {
 }
 
 pub fn print_threaded(msgs: &[Value]) {
-    print!("{}", format_threaded(msgs));
+    print!("{}", format_threaded_opts(msgs, false));
+}
+
+pub fn print_threaded_opts(msgs: &[Value], compact: bool) {
+    print!("{}", format_threaded_opts(msgs, compact));
 }
 
 pub fn format_threaded(msgs: &[Value]) -> String {
+    format_threaded_opts(msgs, false)
+}
+
+pub fn format_threaded_opts(msgs: &[Value], compact: bool) -> String {
     let mut out = String::new();
     let mut threads: HashMap<String, Vec<&Value>> = HashMap::new();
     for m in msgs {
@@ -286,7 +341,16 @@ pub fn format_threaded(msgs: &[Value]) -> String {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            out.push_str("… replies to a thread that started earlier\n");
+            let tid = items
+                .first()
+                .and_then(|m| m.get("threadId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if tid.is_empty() {
+                out.push_str("… replies to a thread that started earlier\n");
+            } else {
+                out.push_str(&format!("… replies to thread {tid} (started earlier)\n"));
+            }
         }
         for m in items {
             let pfx = if m.get("isReply").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -294,7 +358,7 @@ pub fn format_threaded(msgs: &[Value]) -> String {
             } else {
                 ""
             };
-            out.push_str(&fmt_message(m, pfx, None));
+            out.push_str(&fmt_message_opts(m, pfx, None, false, compact));
             out.push('\n');
         }
         out.push('\n');

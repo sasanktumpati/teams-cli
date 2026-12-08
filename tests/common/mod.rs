@@ -93,6 +93,7 @@ fn person(mri: &str, name: &str, email: &str) -> Person {
         job_title: String::new(),
         department: String::new(),
         kind: String::new(),
+        departed: false,
         raw: json!({}),
     }
 }

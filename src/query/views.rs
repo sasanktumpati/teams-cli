@@ -20,6 +20,8 @@ pub const PINNED: &[&str] = &[
     "chat-info-pane-manager/pinned-messages-store",
 ];
 pub const HORIZON_HISTORY: &str = "consumption-horizon-manager/consumption-horizon-history";
+pub const RECAP: &str = "meeting-recap-manager/meeting-recap-catchup";
+pub const THREADS: &str = "streams-replychain-manager/threads";
 const PREVIEW_CHARS: usize = 300;
 
 type LatestRecord = (String, String, Value);
@@ -1680,4 +1682,252 @@ pub fn drafts(conn: &Connection, chat: Option<&str>, scheduled_only: bool, limit
     }
     let (shown, total) = page_items(out, "updatedAtMs", limit);
     Ok(json!({"chat": chat_json, "drafts": shown, "matched": total, "truncated": total > shown.len()}))
+}
+
+fn extract_text_list(val: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in as_arr(val).iter() {
+        match item {
+            Value::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+            Value::Object(o) => {
+                let text = ["text", "content", "summary", "title", "description", "task"]
+                    .iter()
+                    .find_map(|k| non_empty_str(o.get(*k)));
+                if let Some(t) = text {
+                    let owner = ["owner", "assignee", "ownerName", "displayName"]
+                        .iter()
+                        .find_map(|k| non_empty_str(o.get(*k)));
+                    match owner {
+                        Some(ow) => out.push(format!("{t} ({ow})")),
+                        None => out.push(t),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn recaps(
+    conn: &Connection,
+    since: Option<&str>,
+    until: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Value, ApiError> {
+    let lo = api::parse_when_or_error(since, false)?;
+    let hi = api::parse_when_or_error(until, true)?;
+    let needle = query.unwrap_or("").trim().to_ascii_lowercase();
+    let look = Lookup::new(conn)?;
+
+    struct CalRef {
+        start: Option<i64>,
+        subject: Option<String>,
+        organizer: Option<String>,
+        chat_id: Option<String>,
+    }
+    let mut cal_events: Vec<CalRef> = Vec::new();
+    for (_, _, data) in latest(conn, &[CALENDAR])? {
+        let Some(d) = as_obj(Some(&data)) else { continue };
+        let start = d.get("startTime").and_then(to_ms);
+        let subject = non_empty_str(d.get("subject"));
+        let organizer = non_empty_str(d.get("organizerName"));
+        let chat_id = as_obj(d.get("skypeTeamsDataObject"))
+            .or_else(|| as_obj(d.get("skypeTeamsData")))
+            .and_then(|o| non_empty_str(o.get("cid")));
+        cal_events.push(CalRef {
+            start,
+            subject,
+            organizer,
+            chat_id,
+        });
+    }
+
+    let mut out = Vec::new();
+    for (_, key, raw) in latest(conn, &[RECAP])? {
+        let Some(root) = as_obj(Some(&raw)) else { continue };
+        let d = as_obj(root.get("data")).unwrap_or(root.clone());
+        let start = d
+            .get("meetingStartTime")
+            .and_then(to_ms)
+            .or_else(|| d.get("recordingStartTime").and_then(to_ms))
+            .or_else(|| root.get("syncTimeUtc").and_then(to_ms));
+        let end = d
+            .get("meetingEndTime")
+            .and_then(to_ms)
+            .or_else(|| d.get("recordingEndTime").and_then(to_ms));
+        if !in_window(start, lo, hi) {
+            continue;
+        }
+        let org_id = non_empty_str(d.get("organizerId")).map(|id| {
+            if id.starts_with("8:") {
+                id
+            } else {
+                format!("8:orgid:{id}")
+            }
+        });
+        let matched_cal = start.and_then(|s| {
+            cal_events
+                .iter()
+                .find(|c| c.start.is_some_and(|cs| (cs - s).abs() <= 15 * 60 * 1000))
+        });
+        let subject = non_empty_str(d.get("subject"))
+            .or_else(|| non_empty_str(d.get("meetingTitle")))
+            .or_else(|| matched_cal.and_then(|c| c.subject.clone()));
+        let chat_id = non_empty_str(d.get("chatId"))
+            .or_else(|| non_empty_str(d.get("threadId")))
+            .or_else(|| matched_cal.and_then(|c| c.chat_id.clone()));
+        let organizer = look
+            .name(org_id.as_deref(), None)
+            .filter(|n| !identity::is_placeholder_name(n))
+            .or_else(|| matched_cal.and_then(|c| c.organizer.clone()));
+        let short_summary = non_empty_str(d.get("shortSummary"));
+        let summary_items = extract_text_list(d.get("meetingSummary"));
+        let action_items = extract_text_list(d.get("actionItems"));
+        let topics = extract_text_list(d.get("topicSegmentations"));
+
+        if !needle.is_empty() {
+            let mut hay = Vec::new();
+            for s in [&subject, &organizer, &short_summary].into_iter().flatten() {
+                hay.push(s.as_str());
+            }
+            for s in summary_items.iter().chain(&action_items).chain(&topics) {
+                hay.push(s.as_str());
+            }
+            if !hay.iter().any(|h| h.to_ascii_lowercase().contains(&needle)) {
+                continue;
+            }
+        }
+        let rec_start = d.get("recordingStartTime").and_then(to_ms);
+        let rec_end = d.get("recordingEndTime").and_then(to_ms);
+        out.push(json!({
+            "id": non_empty_str(root.get("recapId")).unwrap_or(key),
+            "callId": non_empty_str(d.get("callId")),
+            "subject": subject,
+            "chatId": chat_id,
+            "organizer": organizer,
+            "organizerId": org_id,
+            "start": iso(start),
+            "startMs": start,
+            "end": iso(end),
+            "endMs": end,
+            "shortSummary": short_summary,
+            "summary": summary_items,
+            "actionItems": action_items,
+            "topics": topics,
+            "attendeesCount": d.get("attendeesCount").and_then(Value::as_i64),
+            "mentionedCount": d.get("mentionedCount").and_then(Value::as_i64),
+            "recordingStart": iso(rec_start),
+            "recordingEnd": iso(rec_end),
+            "attendanceStatus": non_empty_str(d.get("userAttendanceStatus")),
+        }));
+    }
+    let (shown, total) = page_items(out, "startMs", limit);
+    Ok(json!({"recaps": shown, "matched": total, "truncated": total > shown.len()}))
+}
+
+pub fn reminders(conn: &Connection, limit: usize) -> Result<Value, ApiError> {
+    let look = Lookup::new(conn)?;
+    let mut found: HashMap<(String, String), i64> = HashMap::new();
+    for (_, _, data) in latest(conn, &[THREADS])? {
+        let Some(obj) = as_obj(Some(&data)) else { continue };
+        let cid = non_empty_str(obj.get("conversationId")).unwrap_or_default();
+        let root_id = obj.get("replyChainId").and_then(clean_id).unwrap_or_default();
+        if !cid.is_empty()
+            && !root_id.is_empty()
+            && let Some(due) = obj.get("reminderL1DueDate").and_then(to_ms)
+            && due > 0
+        {
+            found.insert((cid.clone(), root_id.clone()), due);
+        }
+        if !cid.is_empty()
+            && let Some(l2) = as_obj(obj.get("reminderL2DueDates"))
+        {
+            for (mid, val) in l2.iter() {
+                if let Some(due) = to_ms(val)
+                    && due > 0
+                {
+                    found.insert((cid.clone(), mid.clone()), due);
+                }
+            }
+        }
+    }
+    let keys: Vec<(String, String)> = found.keys().cloned().collect();
+    let archived = fetch_archived_msgs(conn, &keys)?;
+    let mut out = Vec::new();
+    for ((cid, mid), due) in found {
+        let row = archived.get(&(cid.clone(), mid.clone()));
+        let sender_id = row.and_then(|r| r.sender_mri.clone());
+        out.push(json!({
+            "messageId": mid,
+            "chatId": cid,
+            "chatName": look.chat_name(Some(&cid)),
+            "chatKind": look.chat_kind(Some(&cid)),
+            "threadId": row.and_then(|r| r.thread_id.clone()),
+            "dueAt": iso(Some(due)),
+            "dueAtMs": due,
+            "time": iso(row.and_then(|r| r.arrived_at)),
+            "timeMs": row.and_then(|r| r.arrived_at),
+            "sender": row.and_then(|r| r.sender.clone()).or_else(|| look.name(sender_id.as_deref(), None)),
+            "senderId": sender_id,
+            "text": row.and_then(|r| r.text.clone()).unwrap_or_default(),
+        }));
+    }
+    out.sort_by(|a, b| {
+        a.get("dueAtMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .cmp(&b.get("dueAtMs").and_then(Value::as_i64).unwrap_or(0))
+    });
+    let total = out.len();
+    if limit > 0 {
+        out.truncate(limit);
+    }
+    Ok(json!({
+        "reminders": out,
+        "matched": total,
+        "truncated": total > out.len(),
+    }))
+}
+
+pub fn digest(conn: &Connection, since: Option<&str>, limit: usize) -> Result<Value, ApiError> {
+    let window = since.filter(|s| !s.trim().is_empty()).unwrap_or("24h");
+    let inb = inbox(conn, Some(window), limit)?;
+    let chg = api::changes(conn, Some(window), None, None, "all", limit)?;
+    let missed = calls(conn, Some(window), None, None, true, limit)?;
+    let mtgs = meetings(conn, Some(window), None, None, limit)?;
+    let rcp = recaps(conn, Some(window), None, None, limit)?;
+    let last_ok = archive::last_run(conn, true);
+    let last_checked_ms = archive::get_meta(conn, "last_checked_at").and_then(|s| s.parse::<i64>().ok());
+    Ok(json!({
+        "since": window,
+        "me": inb["me"],
+        "counts": {
+            "unreadChats": inb["counts"]["unreadChats"],
+            "awaitingReply": inb["counts"]["awaitingReply"],
+            "mentions": inb["counts"]["mentions"],
+            "unreadActivities": inb["counts"]["unreadActivities"],
+            "changes": chg["matched"],
+            "missedCalls": missed["matched"],
+            "meetings": mtgs["matched"],
+            "recaps": rcp["matched"],
+        },
+        "unreadChats": inb["unreadChats"],
+        "awaitingReply": inb["awaitingReply"],
+        "mentions": inb["mentions"],
+        "changes": chg["changes"],
+        "missedCalls": missed["calls"],
+        "meetings": mtgs["meetings"],
+        "recaps": rcp["recaps"],
+        "archiveFreshness": {
+            "lastSyncAt": iso(last_ok.as_ref().and_then(|r| r.finished_at)),
+            "lastCheckedAt": iso(last_checked_ms),
+        },
+    }))
 }

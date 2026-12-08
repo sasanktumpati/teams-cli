@@ -122,6 +122,21 @@ impl HttpRequest {
         }
         let _ = self.stream.flush();
     }
+
+    pub fn into_sse_stream(mut self, headers: &[(&str, &str)]) -> io::Result<TcpStream> {
+        let mut head = String::from("HTTP/1.1 200 OK\r\n");
+        for (k, v) in headers {
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+        head.push_str("Connection: close\r\n\r\n");
+        let deadline = Instant::now() + MAX_WRITE_DURATION;
+        write_all_with_deadline(&mut self.stream, head.as_bytes(), deadline)?;
+        self.stream.flush()?;
+        Ok(self.stream)
+    }
 }
 
 pub struct LoopbackListener {

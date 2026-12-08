@@ -50,15 +50,22 @@ teams doctor
 teams sync
 
 teams inbox
+teams digest --since 24h
+teams watch --chat "Project"
 teams mentions --unread
 teams chat list --grep "project"
 teams chat list --member alice@example.com
+teams chat members "Project"
+teams chat backfill "Project" --since 90d
 teams msg list "Project" --since 7d
 teams msg list --around 1795219003436 --context 10
+teams msg show 1795219003436
+teams msg threads "Project"
+teams msg reminders
 teams msg saved
 teams msg pinned
 
-teams search "launch plan" -draft --from Bob --since 30d
+teams search "launch plan" -draft --from Bob --since 30d --full
 teams search '"exact phrase" OR other' --relevance
 teams search budget --history
 teams search --has-attachments --since 30d
@@ -66,10 +73,11 @@ teams search --has-attachments --since 30d
 teams people --grep alice
 teams people alice@example.com
 teams file list --type pdf --since 30d
-teams file fetch --message 1795219003436
+teams file fetch --message 1795219003436 --all --out ~/Downloads/
 teams changes --since 7d
 teams calls --missed
 teams meetings --since today
+teams meetings --recaps --since 7d
 teams chat export "Project" --out ~/project.md
 
 teams msg send 48:notes "**Shipped!**" --markdown --file ./report.pdf --image ./shot.png --dry-run
@@ -121,7 +129,7 @@ An optional typed Executor wrapper lives in `executor-app/` (`executor-app/deplo
 
 ```sh
 teams daemon status | restart | uninstall | logs [--follow] | run [--allow-writes]
-teams archive verify | migrations | reindex
+teams archive verify | migrations | reindex | repair-people
 teams archive backup --out ~/teams-backup.sqlite3.xz
 teams archive restore ~/teams-backup.sqlite3.xz --yes
 teams debug stores | dump | records

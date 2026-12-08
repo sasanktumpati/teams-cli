@@ -2,18 +2,18 @@ teams {version}: local-first SQLite archive, CLI, and scoped HTTP API for macOS 
 
 Conventions
   --json on commands matches the HTTP API shape.
-  Chats (--chat, chat export, msg list/send) & people (--from, --mention) accept a name fragment, email, or id.
-  Messages on live actions accept numeric MSG_ID or chatId/msgId (use --chat if a numeric id collides).
-  Times (--since/--until): 30m 12h 7d 2w today yesterday 2026-11-01 2026-11-01T14:00 (local); --since all clears default 7d windows.
-  --limit 0 = unlimited; "matched" is total count, "truncated": true means more exist.
-  Search: prefix words, "exact phrase", OR, NOT, -exclude / -"phrase"; --relevance weights subject > body.
+  Chats (--chat, chat export/members/backfill, msg list/threads/send) & people (--from, --mention) accept a name fragment, email, or id.
+  Messages on show and live actions accept numeric MSG_ID or chatId/msgId (use --chat if a numeric id collides).
+  Times (--since/--until): 30m 12h 7d 2w today yesterday 14:30 2026-11-01 2026-11-01T14:00 (local); --since all clears default windows.
+  -n / --limit 0 = unlimited; "matched" is total count, "truncated": true means more exist.
+  Search: prefix words, "exact phrase", OR, NOT, -exclude / -"phrase"; omit query (or pass "*") with filters; --relevance weights subject > body.
   Exit codes: 0 ok, 1 runtime/archive/auth/policy error, 2 bad input. Errors go to stderr.
 
 HTTP API (127.0.0.1:{port}, loopback Host only, no Origin)
   GET /health (open); all /v1/* require `Authorization: Bearer <token>` (`teams token create <name> --scope ...`).
   Scopes (default: read):
-    read           GET /v1/* archive reads + GET /v1/live/status
-    sync           POST /v1/sync
+    read           GET /v1/* archive reads + GET /v1/events (SSE) + GET /v1/live/status
+    sync           POST /v1/sync + POST /v1/live/backfill
     presence:read  GET /v1/live/presence
     presence:write POST /v1/live/presence/{set,message,location}
     react          POST /v1/live/messages/{react,unreact,pin,unpin,save,unsave,remind,unremind} + /v1/live/chats/{mute,unmute}
@@ -25,13 +25,15 @@ HTTP API (127.0.0.1:{port}, loopback Host only, no Origin)
   Optional per-token chat allowlist for live chat write actions (archive reads are not chat-filtered): `teams token create <name> --scope send --chats "Engineering,48:notes"`.
   HTTP live routes resolving chat/person names, bare messageIds, or quote/forward also require `read` scope (exact chat IDs, MRIs, and chatId/msgId work without `read`).
   Archive GET routes (camelCase query params):
-    status, chats(query member kind includeSystem), messages(chat|around context sender thread history),
-    search(query history countOnly hasAttachments sender chat sort=relevance), files|attachments, people, person(person),
-    changes(what=edited|deleted), records(source key allVersions), inbox, mentions(chat unreadOnly), calls(person missedOnly),
-    meetings(query), saved(includeUnsaved), pinned(chat), drafts(chat scheduledOnly); since/until/limit/includeEvents as in CLI.
+    status, chats(query member kind includeSystem), chats/members(chat), messages(chat|around context sender thread history),
+    message(id chat), threads(chat), search(query history countOnly hasAttachments sender chat sort=relevance), files|attachments,
+    people, person(person), changes(what=edited|deleted), records(source key allVersions), inbox, digest, mentions(chat unreadOnly),
+    calls(person missedOnly), meetings(query), recaps(query), saved(includeUnsaved), pinned(chat), drafts(chat scheduledOnly),
+    reminders, events(SSE: chat mentionsOnly includeEvents pollMs maxEvents once); since/until/limit/includeEvents as in CLI.
   Live routes (Content-Type: application/json; strict schema; optional Idempotency-Key header):
     GET  /v1/live/status
     GET  /v1/live/presence?person=...
+    POST /v1/live/backfill
     POST /v1/live/messages/{send,edit,delete,react,unreact,pin,unpin,save,unsave,remind,unremind,forward}
     POST /v1/live/drafts/{create,update,delete}
     POST /v1/live/chats/{create,rename,add-member,remove-member,read,unread,mute,unmute}
@@ -47,20 +49,27 @@ Write Guardrails
   All live writes append a metadata-only JSONL audit entry (no message bodies) to write-audit.jsonl and return archiveVisible: false.
 
 Commands
-  teams inbox [--since T=7d] [--limit N=30] [--json]
-  teams search [query...] [--chat CHAT] [--relevance] [--history] [--count] [--has-attachments] [--since T] [--until T] [--from PERSON] [--limit N=30] [--events] [--json]
-  teams mentions [--since T] [--until T] [--chat CHAT] [--unread] [--limit N=50] [--json]
-  teams changes [--since T=7d] [--until T] [--chat CHAT] [--edited] [--deleted] [--limit N=50] [--json]
-  teams chat list [--grep Q] [--kind KIND] [--all] [--member PERSON] [--limit N=40] [--json]
+  teams inbox [--since T=7d] [-n|--limit N=30] [--sync] [--json]
+  teams digest [--since T=24h] [-n|--limit N=20] [--sync] [--json]
+  teams watch [--chat CHAT] [--mentions] [--events] [--interval MS=1500] [--no-sync] [--since T] [--count N] [--json]
+  teams search [query...] [--chat CHAT] [--relevance] [--history] [--count] [--has-attachments] [--since T] [--until T] [--from PERSON] [-n|--limit N=30] [--full] [--compact] [--sync] [--events] [--json]
+  teams mentions [--since T] [--until T] [--chat CHAT] [--unread] [-n|--limit N=50] [--json]
+  teams changes [--since T=7d] [--until T] [--chat CHAT] [--edited] [--deleted] [-n|--limit N=50] [--json]
+  teams chat list [--grep Q] [--kind KIND] [--all] [--member PERSON] [-n|--limit N=40] [--json]
+  teams chat members CHAT [--live] [--json]
+  teams chat backfill [CHAT] [--all] [--since T] [--max-pages N=20] [--page-size N=200] [--conversations-only] [--json]
   teams chat export CHAT [--since T] [--until T] [--from PERSON] [--thread ID] [--events] [--history] [--out PATH]
   teams chat new PERSON... [--topic TOPIC] [--dry-run] [--yes] [--json]
   teams chat rename CHAT TOPIC [--dry-run] [--yes] [--json]
   teams chat add-member CHAT PERSON [--dry-run] [--yes] [--json]
   teams chat remove-member CHAT PERSON [--dry-run] [--yes] [--json]
   teams chat read|unread|mute|unmute CHAT [--dry-run] [--json]
-  teams message|msg list [CHAT] [--around MSG_ID] [--context N=10] [--thread ID] [--history] [--since T] [--until T] [--from PERSON] [--limit N=100] [--events] [--json]
-  teams message|msg saved [--include-unsaved] [--limit N=50] [--json]
-  teams message|msg pinned [--chat CHAT] [--limit N=50] [--json]
+  teams message|msg list [CHAT] [--around MSG_ID] [--context N=10] [--thread ID] [--history] [--since T] [--until T] [--from PERSON] [-n|--limit N=100] [--compact] [--live] [--sync] [--events] [--json]
+  teams message|msg show MSG [--chat CHAT] [--live] [--json]
+  teams message|msg threads CHAT [--since T] [--until T] [-n|--limit N=50] [--json]
+  teams message|msg reminders [-n|--limit N=50] [--json]
+  teams message|msg saved [--include-unsaved] [-n|--limit N=50] [--json]
+  teams message|msg pinned [--chat CHAT] [-n|--limit N=50] [--json]
   teams message|msg send TARGET [TEXT...] [--stdin] [--markdown|--html] [--mention PERSON]... [--quote MSG] [--reply-to ID] [--subject S] [--important|--urgent] [--image PATH]... [--file PATH]... [--client-message-id ID] [--idempotency-key KEY] [--at TIME] [--dry-run] [--yes] [--json]
   teams message|msg edit MSG [TEXT...] [--chat CHAT] [--stdin] [--markdown|--html] [--dry-run] [--yes] [--json]
   teams message|msg delete MSG [--chat CHAT] [--dry-run] [--yes] [--json]
@@ -68,22 +77,22 @@ Commands
   teams message|msg pin|unpin|save|unsave MSG [--chat CHAT] [--dry-run] [--json]
   teams message|msg remind MSG AT [--chat CHAT] [--dry-run] [--json]
   teams message|msg unremind MSG [--chat CHAT] [--dry-run] [--json]
-  teams message|msg draft list [--chat CHAT] [--scheduled] [--limit N=50] [--json] | create TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--idempotency-key KEY] [--dry-run] [--yes] [--json] | update DRAFT_ID TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--dry-run] [--yes] [--json] | delete DRAFT_ID [--dry-run] [--json]
+  teams message|msg draft list [--chat CHAT] [--scheduled] [-n|--limit N=50] [--json] | create TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--idempotency-key KEY] [--dry-run] [--yes] [--json] | update DRAFT_ID TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--dry-run] [--yes] [--json] | delete DRAFT_ID [--dry-run] [--json]
   teams message|msg forward MSG TO_CHAT [--from-chat CHAT] [--comment TEXT] [--markdown] [--idempotency-key KEY] [--dry-run] [--yes] [--json]
-  teams file list [QUERY...] [--chat CHAT] [--kind file|image|link] [--type EXT] [--since T] [--until T] [--from PERSON] [--limit N=50] [--json]
-  teams file fetch [TARGET...] [--message MSG_ID] [--index N] [--out PATH] [--force-download] [--max-bytes BYTES] [--json]
-  teams people [PERSON...] [--grep Q] [--bots] [--limit N] [--json]
-  teams presence [get [PERSON...]] | set available|busy|dnd|brb|away|offline|reset [--for T] | message set TEXT... [--for T] | message clear | location office|remote|time-off|clear [--for T] [--dry-run] [--json]
-  teams calls [--since T] [--until T] [--with PERSON] [--missed] [--limit N=50] [--json]
-  teams meetings [--since T] [--until T] [--grep Q] [--limit N=50] [--json]
+  teams file list [QUERY...] [--grep Q] [--chat CHAT] [--kind file|image|link] [--type EXT] [--since T] [--until T] [--from PERSON] [-n|--limit N=50] [--sync] [--json]
+  teams file fetch [TARGET...] [--chat CHAT] [--message MSG_ID] [--index N] [--all] [--out PATH] [--force-download] [--dry-run] [--max-bytes BYTES] [--json]
+  teams people [PERSON...] [--grep Q] [--bots] [-n|--limit N] [--json]
+  teams presence [get|me [PERSON...]] | set available|busy|dnd|brb|away|offline|reset [--for T] | message set TEXT... [--for T] | message clear | location office|remote|time-off|clear [--for T] [--dry-run] [--json]
+  teams calls [--since T] [--until T] [--with PERSON] [--missed] [-n|--limit N=50] [--json]
+  teams meetings [--since T] [--until T] [--grep Q] [--recaps] [-n|--limit N=50] [--json]
   teams sync [--source DIR] [--force] [--json]
   teams status [--json]
   teams doctor [--json]
   teams daemon install [--interval SEC=60] [--port PORT] [--allow-writes] | uninstall | restart | status | logs [--lines N=50] [--follow] | run [--port PORT] [--interval SEC=60] [--no-sync] [--allow-writes] [--log-stderr]
-  teams archive backup [--out PATH] | restore BACKUP [--yes] [--no-safety-backup] [--json] | verify [FILE] [--no-backups] [--json] | reindex | migrations [--json]
+  teams archive backup [--out PATH] | restore BACKUP [--yes] [--no-safety-backup] [--json] | verify [FILE] [--no-backups] [--json] | reindex | repair-people [--json] | migrations [--json]
   teams token create NAME [--scope S,...] [--chats CHAT,...] [--expires T] [--json] | list [--include-expired] [--json] | revoke TARGET [--json] | prune [--json]
   teams update [--check] [--version TAG] [--force] [--json]
-  teams debug records [SOURCE] [--key KEY] [--since T] [--all-versions] [--limit N=50] [--json] | stores | dump DB STORE
+  teams debug records [SOURCE] [--key KEY] [--since T] [--all-versions] [-n|--limit N=50] [--json] | stores | dump DB STORE
   teams completions bash|zsh|fish|elvish|powershell
 
 Env
