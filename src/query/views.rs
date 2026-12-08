@@ -22,6 +22,8 @@ pub const PINNED: &[&str] = &[
 pub const HORIZON_HISTORY: &str = "consumption-horizon-manager/consumption-horizon-history";
 pub const RECAP: &str = "meeting-recap-manager/meeting-recap-catchup";
 pub const THREADS: &str = "streams-replychain-manager/threads";
+pub const REMINDERS_STREAM: &str = "streams-replychain-manager/reminders";
+pub const REPLYCHAIN_METADATA: &str = "replychain-metadata-manager/replychainmetadata";
 const PREVIEW_CHARS: usize = 300;
 
 type LatestRecord = (String, String, Value);
@@ -1753,11 +1755,11 @@ pub fn recaps(
     for (_, key, raw) in latest(conn, &[RECAP])? {
         let Some(root) = as_obj(Some(&raw)) else { continue };
         let d = as_obj(root.get("data")).unwrap_or(root.clone());
-        let start = d
+        let meeting_start = d
             .get("meetingStartTime")
             .and_then(to_ms)
-            .or_else(|| d.get("recordingStartTime").and_then(to_ms))
-            .or_else(|| root.get("syncTimeUtc").and_then(to_ms));
+            .or_else(|| d.get("recordingStartTime").and_then(to_ms));
+        let start = meeting_start.or_else(|| root.get("syncTimeUtc").and_then(to_ms));
         let end = d
             .get("meetingEndTime")
             .and_then(to_ms)
@@ -1765,6 +1767,7 @@ pub fn recaps(
         if !in_window(start, lo, hi) {
             continue;
         }
+        let call_id = non_empty_str(d.get("callId"));
         let org_id = non_empty_str(d.get("organizerId")).map(|id| {
             if id.starts_with("8:") {
                 id
@@ -1792,6 +1795,17 @@ pub fn recaps(
         let action_items = extract_text_list(d.get("actionItems"));
         let topics = extract_text_list(d.get("topicSegmentations"));
 
+        if short_summary.is_none()
+            && summary_items.is_empty()
+            && action_items.is_empty()
+            && topics.is_empty()
+            && call_id.is_none()
+            && subject.is_none()
+            && meeting_start.is_none()
+        {
+            continue;
+        }
+
         if !needle.is_empty() {
             let mut hay = Vec::new();
             for s in [&subject, &organizer, &short_summary].into_iter().flatten() {
@@ -1808,7 +1822,7 @@ pub fn recaps(
         let rec_end = d.get("recordingEndTime").and_then(to_ms);
         out.push(json!({
             "id": non_empty_str(root.get("recapId")).unwrap_or(key),
-            "callId": non_empty_str(d.get("callId")),
+            "callId": call_id,
             "subject": subject,
             "chatId": chat_id,
             "organizer": organizer,
@@ -1835,7 +1849,7 @@ pub fn recaps(
 pub fn reminders(conn: &Connection, limit: usize) -> Result<Value, ApiError> {
     let look = Lookup::new(conn)?;
     let mut found: HashMap<(String, String), i64> = HashMap::new();
-    for (_, _, data) in latest(conn, &[THREADS])? {
+    for (src, _, data) in latest(conn, &[THREADS, REPLYCHAIN_METADATA, REMINDERS_STREAM])? {
         let Some(obj) = as_obj(Some(&data)) else { continue };
         let cid = non_empty_str(obj.get("conversationId")).unwrap_or_default();
         let root_id = obj.get("replyChainId").and_then(clean_id).unwrap_or_default();
@@ -1854,6 +1868,38 @@ pub fn reminders(conn: &Connection, limit: usize) -> Result<Value, ApiError> {
                     && due > 0
                 {
                     found.insert((cid.clone(), mid.clone()), due);
+                }
+            }
+        }
+        if src == REMINDERS_STREAM
+            && let Some(mm) = obj.get("messageMap").and_then(Value::as_object)
+        {
+            for mv in mm.values() {
+                let Some(m) = as_obj(Some(mv)) else { continue };
+                let props = as_obj(m.get("properties")).unwrap_or_default();
+                let a = as_obj(props.get("activity")).unwrap_or_default();
+                let (Some(scid), Some(smid)) = (
+                    non_empty_str(a.get("sourceThreadId")),
+                    a.get("sourceMessageId").and_then(clean_id),
+                ) else {
+                    continue;
+                };
+                if a.get("activitySubtype").and_then(Value::as_str) == Some("deleted")
+                    || a.get("activityReason").and_then(Value::as_str) == Some("deleted")
+                {
+                    found.remove(&(scid, smid));
+                    continue;
+                }
+                let due = a
+                    .get("reminderDueDate")
+                    .and_then(to_ms)
+                    .or_else(|| props.get("reminderDueDate").and_then(to_ms))
+                    .or_else(|| props.get("dueDate").and_then(to_ms))
+                    .or_else(|| m.get("originalArrivalTime").and_then(ms));
+                if let Some(d) = due
+                    && d > 0
+                {
+                    found.insert((scid, smid), d);
                 }
             }
         }

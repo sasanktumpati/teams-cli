@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use teams_cli::daemon::{self, SyncConfig, SyncRunner};
-use teams_cli::ingest::extract::{Attachment, Person, RawRecord, Snapshot};
+use teams_cli::ingest::extract::{Attachment, Conversation, Person, RawRecord, Snapshot};
 use teams_cli::live::compose;
 use teams_cli::live::fetch;
-use teams_cli::live::policy::Principal;
+use teams_cli::live::policy::{Principal, Scope};
 use teams_cli::live::service::backfill::BackfillRequest;
 use teams_cli::live::service::{ArchiveSource, LiveService};
 use teams_cli::live::session::{SessionCache, SkypeToken, TeamsSession};
@@ -641,4 +641,363 @@ fn ux_friction_fixes_from_agent_audit() {
     assert_eq!(dr["contentType"], "image/jpeg");
     let _ = srv.join();
     let _ = params![1];
+}
+
+#[test]
+fn session_display_name_falls_back_to_authtoken_jwt() {
+    use base64::Engine;
+    use teams_cli::live::cookies::Cookie;
+    use teams_cli::live::session::extract_session_from_cookies;
+
+    let encode_jwt = |payload: Value| -> String {
+        let h = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let p = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+        format!("{h}.{p}.sig")
+    };
+
+    let skype_jwt = encode_jwt(json!({
+        "rgn": "amer",
+        "exp": 4_000_000_000i64,
+        "skypeid": "orgid:me-oid"
+    }));
+    let bearer_jwt = encode_jwt(json!({
+        "aud": "https://api.spaces.skype.com",
+        "exp": 4_000_000_000i64,
+        "name": "Ada Lovelace"
+    }));
+    let cookies = vec![
+        Cookie {
+            host_key: ".asm.skype.com".to_string(),
+            name: "skypetoken_asm".to_string(),
+            value: skype_jwt,
+            path: "/".to_string(),
+            expires_utc: 0,
+            partitioned: false,
+        },
+        Cookie {
+            host_key: ".asyncgw.teams.microsoft.com".to_string(),
+            name: "authtoken_asm".to_string(),
+            value: "opaque-non-jwt-token".to_string(),
+            path: "/".to_string(),
+            expires_utc: 0,
+            partitioned: false,
+        },
+        Cookie {
+            host_key: "teams.microsoft.com".to_string(),
+            name: "authtoken".to_string(),
+            value: format!("Bearer={bearer_jwt}&Origin=https://teams.microsoft.com"),
+            path: "/".to_string(),
+            expires_utc: 0,
+            partitioned: false,
+        },
+    ];
+    let sess = extract_session_from_cookies(&cookies, 1_700_000_000.0);
+    assert_eq!(
+        sess.skypetoken.as_ref().map(|t| t.display_name.as_str()),
+        Some("Ada Lovelace")
+    );
+}
+
+#[test]
+fn live_hydrate_fills_channel_members_people_and_calendar_via_api_and_daemon() {
+    use teams_cli::live::session::TeamsBearerToken;
+
+    let _g = env_lock();
+    let (_td, _home) = home_with_archive();
+    let conn = archive::connect(None).unwrap();
+
+    let team_id = "19:team-eng@thread.skype";
+    let chan_id = "19:chan-ops@thread.tacv2";
+    let new_mri = "8:orgid:00000000-0000-0000-0000-000000000099";
+    let departed_mri = "8:orgid:00000000-0000-0000-0000-000000000077";
+
+    let mut snap = snapshot(
+        vec![],
+        vec![
+            Conversation {
+                id: team_id.to_string(),
+                kind: "team".to_string(),
+                name: "General".to_string(),
+                name_is_fallback: false,
+                topic: "General".to_string(),
+                team_id: Some(team_id.to_string()),
+                members: vec![],
+                last_message_at: Some(1_795_000_000_000),
+                raw: json!({}),
+            },
+            Conversation {
+                id: chan_id.to_string(),
+                kind: "channel".to_string(),
+                name: "Engineering > Ops".to_string(),
+                name_is_fallback: false,
+                topic: "Ops".to_string(),
+                team_id: Some(team_id.to_string()),
+                members: vec![],
+                last_message_at: Some(1_795_000_000_000),
+                raw: json!({}),
+            },
+        ],
+        vec![],
+    );
+    snap.people.insert(
+        departed_mri.to_string(),
+        Person {
+            mri: departed_mri.to_string(),
+            name: "Grace Hopper".to_string(),
+            email: "grace@example.com".to_string(),
+            job_title: "Rear Admiral".to_string(),
+            department: "Navy".to_string(),
+            kind: "aduser".to_string(),
+            departed: false,
+            raw: json!({}),
+        },
+    );
+    snap.records.push(RawRecord {
+        source: "meeting-recap-manager/meeting-recap-catchup".to_string(),
+        key: "empty-stub".to_string(),
+        data: json!({
+            "recapId": "empty-stub",
+            "data": {
+                "meetingStartTime": "",
+                "shortSummary": "",
+                "meetingSummary": [],
+                "actionItems": [],
+                "topicSegmentations": [],
+                "insightProcessingResults": {"meetingSummary": "NoProcessingResult"}
+            },
+            "syncTimeUtc": 1_795_108_902_486i64
+        }),
+    });
+    snap.records.push(RawRecord {
+        source: "replychain-metadata-manager/replychainmetadata".to_string(),
+        key: format!("{GROUP}/1795000000003"),
+        data: json!({
+            "conversationId": GROUP,
+            "replyChainId": "1795000000003",
+            "reminderL1DueDate": 1_795_600_000_000i64
+        }),
+    });
+    snap.records.push(RawRecord {
+        source: "streams-replychain-manager/reminders".to_string(),
+        key: "48:reminders/999".to_string(),
+        data: json!({
+            "conversationId": "48:reminders",
+            "replyChainId": "999",
+            "messageMap": {
+                "k1": {
+                    "id": "999",
+                    "originalArrivalTime": 1_795_700_000_000i64,
+                    "properties": {
+                        "activity": {
+                            "sourceThreadId": GROUP,
+                            "sourceMessageId": "1795000000002",
+                            "reminderDueDate": 1_795_700_000_000i64
+                        }
+                    }
+                }
+            }
+        }),
+    });
+    archive::apply_snapshot(&conn, &snap, None).unwrap();
+
+    let recaps_res = views::recaps(&conn, None, None, None, 20).unwrap();
+    assert_eq!(recaps_res["matched"], 0, "empty stub recaps should be filtered out");
+
+    let rem_res = views::reminders(&conn, 20).unwrap();
+    assert_eq!(
+        rem_res["matched"], 2,
+        "reminders from both metadata and stream should appear"
+    );
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let mock_base = format!("http://{addr}");
+    let srv = thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let mut body_in = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_in);
+            let resp_body = if url.contains("/threads/") && url.contains("/members") {
+                json!({
+                    "totalMemberCount": 3,
+                    "members": [
+                        {"id": ME, "role": "User"},
+                        {"id": ADA, "role": "Admin"},
+                        {"id": new_mri, "role": "User"}
+                    ]
+                })
+                .to_string()
+            } else if url.contains("/threads/") {
+                json!({
+                    "id": chan_id,
+                    "type": "Thread",
+                    "properties": {
+                        "topic": "Ops",
+                        "threadType": "topic",
+                        "spaceId": team_id
+                    },
+                    "members": [{"id": ME, "role": "User"}]
+                })
+                .to_string()
+            } else if url.contains("/fetchShortProfile") && url.contains("isMailAddress=true") {
+                json!({
+                    "value": [{
+                        "mri": "8:orgid:00000000-0000-0000-0000-000000000088",
+                        "displayName": "Linus Torvalds",
+                        "email": "linus@example.com",
+                        "jobTitle": "Creator",
+                        "department": "Kernel",
+                        "type": "ADUser"
+                    }]
+                })
+                .to_string()
+            } else if url.contains("/fetchShortProfile") {
+                let mut vals = Vec::new();
+                if body_in.contains(new_mri) {
+                    vals.push(json!({
+                        "mri": new_mri,
+                        "displayName": "Alan Turing",
+                        "email": "alan@example.com",
+                        "jobTitle": "Mathematician",
+                        "department": "Crypto",
+                        "type": "ADUser"
+                    }));
+                }
+                if body_in.contains(departed_mri) {
+                    vals.push(json!({
+                        "mri": departed_mri,
+                        "displayName": "Unknown User",
+                        "isDeleted": true,
+                        "type": "ADUser"
+                    }));
+                }
+                json!({ "value": vals }).to_string()
+            } else if url.contains("/calendarEvents") {
+                json!({
+                    "value": [{
+                        "objectId": "cal-mt-1",
+                        "subject": "Architecture Review",
+                        "startTime": "2026-12-08T15:00:00Z",
+                        "endTime": "2026-12-08T16:00:00Z",
+                        "organizerName": "Ada Lovelace",
+                        "organizerAddress": "ada@example.com",
+                        "isOnlineMeeting": true,
+                        "attendees": []
+                    }]
+                })
+                .to_string()
+            } else {
+                json!({}).to_string()
+            };
+            let _ = req.respond(
+                tiny_http::Response::from_string(resp_body)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
+    });
+
+    let session = TeamsSession {
+        skypetoken: Some(SkypeToken {
+            token: "tok".to_string(),
+            region: "amer".to_string(),
+            expires_at: 4_000_000_000.0,
+            skype_id: ME.to_string(),
+            display_name: "Me Myself".to_string(),
+        }),
+        bearer: Some(TeamsBearerToken {
+            token: "bearer".to_string(),
+            expires_at: 4_000_000_000.0,
+        }),
+        sharepoint: None,
+        loaded_at: Instant::now(),
+        expired_skypetoken_seen: false,
+    };
+    let live = Arc::new(LiveService::with_session(
+        Arc::new(SessionCache::with_static_session(session)),
+        ServiceEndpoints {
+            chatsvc_base: mock_base,
+            ..Default::default()
+        },
+        false,
+    ));
+
+    let res = live.hydrate_thread_metadata(&Principal::cli(), chan_id).unwrap();
+    assert_eq!(res["membersFetched"], 3);
+    assert_eq!(res["peopleHydrated"], 1);
+
+    let members_view = api::chat_members(&conn, chan_id).unwrap();
+    assert_eq!(members_view["chat"]["name"], "Engineering > Ops");
+    assert_eq!(members_view["total"], 3);
+    assert!(
+        members_view["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "Alan Turing" && m["email"] == "alan@example.com")
+    );
+
+    let people_res = live
+        .hydrate_people(
+            &Principal::cli(),
+            &["linus@example.com".to_string(), "Grace Hopper".to_string()],
+            false,
+        )
+        .unwrap();
+    assert_eq!(people_res["hydrated"], 2);
+    let linus = api::person(&conn, "linus@example.com", 5).unwrap();
+    assert_eq!(linus["person"]["name"], "Linus Torvalds");
+    let grace = api::person(&conn, departed_mri, 5).unwrap();
+    assert_eq!(grace["person"]["name"], "Grace Hopper");
+    assert_eq!(grace["person"]["departed"], true);
+
+    let cal_res = live
+        .hydrate_calendar(&Principal::cli(), Some("2026-12-01"), Some("2026-12-15"))
+        .unwrap();
+    assert_eq!(cal_res["eventsFetched"], 1);
+    let mtgs = views::meetings(&conn, Some("2026-12-01"), Some("2026-12-15"), None, 20).unwrap();
+    assert!(
+        mtgs["meetings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["subject"] == "Architecture Review")
+    );
+
+    let read_tok = daemon::create_named_token("ro", None, &[Scope::Read], None).unwrap();
+    let sync_tok = daemon::create_named_token("syncer", None, &[Scope::Read, Scope::Sync], None).unwrap();
+    let handle = daemon::start_with_live(0, None, false, live).unwrap();
+    let base = format!("http://{}", handle.addr());
+
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let r_forbidden = agent
+        .post(&format!("{base}/v1/live/hydrate"))
+        .header(
+            "Authorization",
+            &format!("Bearer {}", read_tok["token"].as_str().unwrap()),
+        )
+        .header("Content-Type", "application/json")
+        .send(r#"{"calendar":true}"#)
+        .unwrap();
+    assert_eq!(r_forbidden.status().as_u16(), 403);
+
+    let mut r_ok = agent
+        .post(&format!("{base}/v1/live/hydrate"))
+        .header(
+            "Authorization",
+            &format!("Bearer {}", sync_tok["token"].as_str().unwrap()),
+        )
+        .header("Content-Type", "application/json")
+        .send(r#"{"chat":"Ops","calendar":true,"people":["linus@example.com"]}"#)
+        .unwrap();
+    let st_ok = r_ok.status().as_u16();
+    let body_ok = r_ok.body_mut().read_to_string().unwrap();
+    assert_eq!(st_ok, 200, "{body_ok}");
+    let v: Value = serde_json::from_str(&body_ok).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["chat"]["membersFetched"], 3);
+    assert_eq!(v["calendar"]["eventsFetched"], 1);
+    assert_eq!(v["people"]["hydrated"], 1);
+
+    handle.shutdown();
+    drop(srv);
 }

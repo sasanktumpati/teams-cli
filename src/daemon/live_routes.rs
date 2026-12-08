@@ -255,6 +255,23 @@ struct BackfillBody {
     conversations_only: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct HydrateBody {
+    #[serde(default)]
+    chat: Option<String>,
+    #[serde(default)]
+    people: Vec<String>,
+    #[serde(default)]
+    missing_people: bool,
+    #[serde(default)]
+    calendar: bool,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+}
+
 pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
     match (method, path) {
         ("GET", "/v1/live/status") => Some((Scope::Read, false, 0)),
@@ -298,6 +315,7 @@ pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
             Some((Action::SetWorkLocation.required_scope(), true, SMALL_JSON_BODY_CAP))
         }
         ("POST", "/v1/live/backfill") => Some((Action::Backfill.required_scope(), true, SMALL_JSON_BODY_CAP)),
+        ("POST", "/v1/live/hydrate") => Some((Action::Backfill.required_scope(), true, SMALL_JSON_BODY_CAP)),
         _ => None,
     }
 }
@@ -779,6 +797,44 @@ pub fn dispatch(
                     conversations_only: b.conversations_only,
                 },
             )
+        }
+        ("POST", "/v1/live/hydrate") => {
+            let b: HydrateBody = parse_json_body(body)?;
+            let do_chat = b.chat.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let do_people = !b.people.is_empty() || b.missing_people;
+            if do_chat.is_none() && !do_people && !b.calendar {
+                return Err(LiveError::bad(
+                    "Specify at least one of chat, people, missingPeople, or calendar.",
+                ));
+            }
+            let mut out = serde_json::Map::new();
+            out.insert("ok".into(), Value::Bool(true));
+            if let Some(chat_q) = do_chat {
+                let scope = crate::live::service::resolve_scope(principal);
+                let resolved = archive.with_conn(|conn| {
+                    Ok(crate::query::resolve::resolve_chat_scoped(
+                        conn,
+                        chat_q,
+                        crate::query::resolve::Strictness::Strict,
+                        scope,
+                    )?
+                    .0)
+                })?;
+                out.insert("chat".into(), live.hydrate_thread_metadata(principal, &resolved.id)?);
+            }
+            if do_people {
+                out.insert(
+                    "people".into(),
+                    live.hydrate_people(principal, &b.people, b.missing_people)?,
+                );
+            }
+            if b.calendar {
+                out.insert(
+                    "calendar".into(),
+                    live.hydrate_calendar(principal, b.since.as_deref(), b.until.as_deref())?,
+                );
+            }
+            Ok(Value::Object(out))
         }
         _ => Err(LiveError::not_found(format!("No live route {method} {path}"))),
     }

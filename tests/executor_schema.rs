@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Instant;
 use teams_cli::daemon::{self, SyncConfig, SyncRunner};
 use teams_cli::live::service::LiveService;
-use teams_cli::live::session::{SessionCache, SkypeToken, TeamsSession};
+use teams_cli::live::session::{SessionCache, SkypeToken, TeamsBearerToken, TeamsSession};
 use teams_cli::live::transport::ServiceEndpoints;
 
 #[test]
@@ -33,11 +33,43 @@ fn executor_app_schemas_validate_against_daemon() {
     let mock_thread = thread::spawn(move || {
         for req in mock_server.incoming_requests() {
             let url = req.url().to_string();
-            let body = if url.contains("/threads/") {
+            let body = if url.contains("/fetchShortProfile") {
+                json!({
+                    "value": [{
+                        "mri": ADA,
+                        "displayName": "Ada Lovelace",
+                        "email": "ada@example.com",
+                        "jobTitle": "Principal Engineer",
+                        "department": "R&D",
+                        "type": "ADUser"
+                    }]
+                })
+                .to_string()
+            } else if url.contains("/calendarEvents") {
+                json!({
+                    "value": [{
+                        "objectId": "cal-live-1",
+                        "subject": "Live Sync",
+                        "startTime": "2026-12-08T10:00:00Z",
+                        "endTime": "2026-12-08T10:30:00Z",
+                        "organizerName": "Ada Lovelace",
+                        "organizerAddress": "ada@example.com",
+                        "isOnlineMeeting": true,
+                        "attendees": []
+                    }]
+                })
+                .to_string()
+            } else if url.contains("/members") {
+                json!({
+                    "totalMemberCount": 2,
+                    "members": [{"id": ADA}, {"id": ME}]
+                })
+                .to_string()
+            } else if url.contains("/threads/") {
                 json!({
                     "id": GROUP,
                     "type": "Thread",
-                    "threadProperties": {"topic": "Launch crew", "threadType": "chat"},
+                    "properties": {"topic": "Launch crew", "threadType": "chat"},
                     "members": [{"id": ADA}, {"id": ME}]
                 })
                 .to_string()
@@ -63,7 +95,10 @@ fn executor_app_schemas_validate_against_daemon() {
             skype_id: ME.to_string(),
             display_name: "Me Myself".to_string(),
         }),
-        bearer: None,
+        bearer: Some(TeamsBearerToken {
+            token: "test-bearer-token".to_string(),
+            expires_at: 4_000_000_000.0,
+        }),
         sharepoint: None,
         loaded_at: Instant::now(),
         expired_skypetoken_seen: false,

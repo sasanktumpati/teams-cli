@@ -289,6 +289,15 @@ pub fn iso(ms_val: Option<i64>) -> Option<String> {
     Some(z.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
 }
 
+pub fn iso_utc(ms_val: i64) -> Option<String> {
+    let ts = Timestamp::from_millisecond(ms_val).ok()?;
+    Some(
+        ts.to_zoned_datetime(TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
+    )
+}
+
 pub fn short(ms_val: Option<i64>) -> String {
     match to_local_zoned(ms_val) {
         Some(z) => z.strftime("%Y-%m-%d %H:%M").to_string(),

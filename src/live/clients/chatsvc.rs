@@ -521,3 +521,12 @@ pub fn get_thread(transport: &Transport, tok: &SkypeToken, conv_id: &str) -> Res
     resp.json()
         .ok_or_else(|| LiveError::upstream("Teams thread lookup returned non-JSON response."))
 }
+
+pub fn get_thread_members(transport: &Transport, tok: &SkypeToken, conv_id: &str) -> Result<Value, LiveError> {
+    let conv_seg = percent_encode_conv(conv_id);
+    let url = format!("{}/threads/{conv_seg}/members", chatsvc_base(transport, &tok.region));
+    let auth = auth_header(tok);
+    let resp = transport.request_json("GET", &url, &[("Authentication", &auth)], None, &[&tok.token])?;
+    resp.json()
+        .ok_or_else(|| LiveError::upstream("Teams thread members lookup returned non-JSON response."))
+}

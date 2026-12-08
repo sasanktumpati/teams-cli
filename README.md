@@ -71,12 +71,12 @@ teams search budget --history
 teams search --has-attachments --since 30d
 
 teams people --grep alice
-teams people alice@example.com
+teams people alice@example.com --live
 teams file list --type pdf --since 30d
 teams file fetch --message 1795219003436 --all --out ~/Downloads/
 teams changes --since 7d
 teams calls --missed
-teams meetings --since today
+teams meetings --since today --live
 teams meetings --recaps --since 7d
 teams chat export "Project" --out ~/project.md
 

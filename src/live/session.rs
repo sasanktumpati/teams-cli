@@ -103,18 +103,20 @@ fn extract_bearer_from_cookie_value(raw: &str) -> Vec<String> {
 }
 
 fn extract_display_name(loaded: &[Cookie]) -> String {
-    let mut cands: Vec<&Cookie> = loaded
-        .iter()
-        .filter(|c| c.name == "authtoken_asm" && !c.value.trim().is_empty() && from_trusted_host(c))
-        .collect();
-    cands.sort_by_key(|c| c.partitioned);
-    for c in cands {
-        for cand in extract_bearer_from_cookie_value(&c.value) {
-            if let Ok(payload) = cookies::decode_jwt_payload(&cand)
-                && let Some(name) = payload.get("name").and_then(|v| v.as_str()).map(str::trim)
-                && !name.is_empty()
-            {
-                return name.to_string();
+    for cookie_name in ["authtoken_asm", "authtoken"] {
+        let mut cands: Vec<&Cookie> = loaded
+            .iter()
+            .filter(|c| c.name == cookie_name && !c.value.trim().is_empty() && from_trusted_host(c))
+            .collect();
+        cands.sort_by_key(|c| c.partitioned);
+        for c in cands {
+            for cand in extract_bearer_from_cookie_value(&c.value) {
+                if let Ok(payload) = cookies::decode_jwt_payload(&cand)
+                    && let Some(name) = payload.get("name").and_then(|v| v.as_str()).map(str::trim)
+                    && !name.is_empty()
+                {
+                    return name.to_string();
+                }
             }
         }
     }

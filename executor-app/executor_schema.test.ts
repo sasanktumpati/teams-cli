@@ -114,6 +114,7 @@ const HAPPY_CASES: [string, Record<string, unknown>][] = [
   ["recaps", {}],
   ["digest", {}],
   ["backfill", { chat: "Launch crew", maxPages: 1 }],
+  ["hydrate", { chat: "Launch crew", missingPeople: true, calendar: true }],
 ];
 
 const ERROR_CASES: [string, Record<string, unknown>, string][] = [

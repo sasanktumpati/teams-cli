@@ -578,9 +578,17 @@ const BackfillOutput = object({
   messagesEdited: number(),
   messagesDeleted: number(),
   revisionsNew: number(),
+  peopleHydrated: number().optional(),
   pages: number(),
   truncated: boolean(),
   skippedConversations: number().optional(),
+});
+
+const HydrateOutput = object({
+  ok: boolean(),
+  chat: json().optional(),
+  people: json().optional(),
+  calendar: json().optional(),
 });
 
 const SyncRun = object({
@@ -1076,6 +1084,24 @@ export default defineApp({ app: { accounts: { archive: teamsArchive } } }, {
         },
         async (ctx, input) =>
           BackfillOutput.parse(await call(ctx, "/v1/live/backfill", {}, "POST", { jsonBody: input })),
+      ),
+
+      hydrate: mutation(
+        {
+          description:
+            "Fill missing archive metadata on demand from live Teams APIs: full chat/channel member rosters, people profiles (name/email/jobTitle/department), and calendar meetings.",
+          input: object({
+            chat: string({ description: "Chat or channel id/name whose full member roster should be fetched" }).optional(),
+            people: array(string(), { description: "Emails, MRIs, or names to resolve via Teams profile API" }).optional(),
+            missingPeople: boolean({ description: "Hydrate archived people missing email or name" }).optional(),
+            calendar: boolean({ description: "Fetch calendar meetings for the window into the archive" }).optional(),
+            since: When("Calendar window start (default 30d ago)"),
+            until: When("Calendar window end (default 14d ahead)"),
+          }),
+          output: HydrateOutput,
+        },
+        async (ctx, input) =>
+          HydrateOutput.parse(await call(ctx, "/v1/live/hydrate", {}, "POST", { jsonBody: input })),
       ),
     },
     {

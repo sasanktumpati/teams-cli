@@ -13,7 +13,7 @@ HTTP API (127.0.0.1:{port}, loopback Host only, no Origin)
   GET /health (open); all /v1/* require `Authorization: Bearer <token>` (`teams token create <name> --scope ...`).
   Scopes (default: read):
     read           GET /v1/* archive reads + GET /v1/events (SSE) + GET /v1/live/status
-    sync           POST /v1/sync + POST /v1/live/backfill
+    sync           POST /v1/sync + POST /v1/live/{backfill,hydrate}
     presence:read  GET /v1/live/presence
     presence:write POST /v1/live/presence/{set,message,location}
     react          POST /v1/live/messages/{react,unreact,pin,unpin,save,unsave,remind,unremind} + /v1/live/chats/{mute,unmute}
@@ -33,7 +33,7 @@ HTTP API (127.0.0.1:{port}, loopback Host only, no Origin)
   Live routes (Content-Type: application/json; strict schema; optional Idempotency-Key header):
     GET  /v1/live/status
     GET  /v1/live/presence?person=...
-    POST /v1/live/backfill
+    POST /v1/live/{backfill,hydrate}
     POST /v1/live/messages/{send,edit,delete,react,unreact,pin,unpin,save,unsave,remind,unremind,forward}
     POST /v1/live/drafts/{create,update,delete}
     POST /v1/live/chats/{create,rename,add-member,remove-member,read,unread,mute,unmute}
@@ -81,10 +81,10 @@ Commands
   teams message|msg forward MSG TO_CHAT [--from-chat CHAT] [--comment TEXT] [--markdown] [--idempotency-key KEY] [--dry-run] [--yes] [--json]
   teams file list [QUERY...] [--grep Q] [--chat CHAT] [--kind file|image|link] [--type EXT] [--since T] [--until T] [--from PERSON] [-n|--limit N=50] [--sync] [--json]
   teams file fetch [TARGET...] [--chat CHAT] [--message MSG_ID] [--index N] [--all] [--out PATH] [--force-download] [--dry-run] [--max-bytes BYTES] [--json]
-  teams people [PERSON...] [--grep Q] [--bots] [-n|--limit N] [--json]
+  teams people [PERSON...] [--grep Q] [--bots] [--live] [-n|--limit N] [--json]
   teams presence [get|me [PERSON...]] | set available|busy|dnd|brb|away|offline|reset [--for T] | message set TEXT... [--for T] | message clear | location office|remote|time-off|clear [--for T] [--dry-run] [--json]
   teams calls [--since T] [--until T] [--with PERSON] [--missed] [-n|--limit N=50] [--json]
-  teams meetings [--since T] [--until T] [--grep Q] [--recaps] [-n|--limit N=50] [--json]
+  teams meetings [--since T] [--until T] [--grep Q] [--recaps|--live] [-n|--limit N=50] [--json]
   teams sync [--source DIR] [--force] [--json]
   teams status [--json]
   teams doctor [--json]

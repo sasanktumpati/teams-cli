@@ -49,6 +49,10 @@ pub fn looks_like_conversation_id(s: &str) -> bool {
     CONV_ID_RE.is_match(s.trim())
 }
 
+pub fn is_uuid(s: &str) -> bool {
+    UUID_RE.is_match(s.trim())
+}
+
 pub fn extract_mri(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

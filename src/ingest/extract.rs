@@ -16,6 +16,8 @@ static SRC_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"src="([^"]+
 
 pub const CORE_STORES: &[(&str, &str)] = &[
     ("profiles", "profiles"),
+    ("substrate-suggestions-manager", "people"),
+    ("mentions-manager", "mentions-channel-members"),
     ("replychain-manager", "replychains-2"),
     ("replychain-manager", "replychains"),
     ("conversation-manager", "conversations"),
@@ -28,7 +30,9 @@ pub const EXTRA_STORES: &[(&str, &str)] = &[
     ("streams-replychain-manager", "saved"),
     ("streams-replychain-manager", "drafts"),
     ("streams-replychain-manager", "mentions"),
+    ("streams-replychain-manager", "reminders"),
     ("streams-replychain-manager", "threads"),
+    ("replychain-metadata-manager", "replychainmetadata"),
     ("channel-info-pane-manager", "pinnedchannelmessages"),
     ("chat-info-pane-manager", "pinned-messages-store"),
     ("consumption-horizon-manager", "consumption-horizon-history"),
@@ -606,6 +610,103 @@ pub fn extract_into_with_seed<S: ExtractSink>(
         return Err(ExtractError::Sink(e));
     }
 
+    cache.for_each_taken_record("substrate-suggestions-manager", "people", |v| {
+        if sink_err.is_some() {
+            return;
+        }
+        let Some(po) = v.as_object() else { return };
+        let mri = {
+            let m = get_str(po, "MRI");
+            if !m.is_empty() {
+                m
+            } else {
+                let ext = get_str(po, "ExternalDirectoryObjectId");
+                if !ext.is_empty() {
+                    format!("8:orgid:{ext}")
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if mri.is_empty() {
+            return;
+        }
+        let display_name = get_str(po, "DisplayName");
+        let email = po
+            .get("EmailAddresses")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find_map(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| get_str(po, "UserPrincipalName"));
+        let email = if email.starts_with("8:") || email.starts_with("28:") {
+            String::new()
+        } else {
+            email
+        };
+        let already_seen = seen_people.contains(&mri);
+        if !identity::is_placeholder_name(&display_name) {
+            let o = oid(&mri);
+            if !o.is_empty() {
+                by_oid.entry(o).or_insert_with(|| display_name.clone());
+            }
+            by_mri.entry(mri.clone()).or_insert_with(|| display_name.clone());
+        }
+        if !already_seen {
+            seen_people.insert(mri.clone());
+            if let Err(e) = sink.on_record(RawRecord {
+                source: "person".to_string(),
+                key: mri.clone(),
+                data: v.clone(),
+            }) {
+                sink_err = Some(e);
+                return;
+            }
+        }
+        if let Err(e) = sink.on_person(Person {
+            mri,
+            name: display_name,
+            email,
+            job_title: get_str(po, "JobTitle"),
+            department: get_str(po, "Department"),
+            kind: if already_seen {
+                String::new()
+            } else {
+                "person".to_string()
+            },
+            departed: false,
+            raw: v,
+        }) {
+            sink_err = Some(e);
+        }
+    });
+    if let Some(e) = sink_err {
+        return Err(ExtractError::Sink(e));
+    }
+
+    let mut channel_members: HashMap<String, Vec<String>> = HashMap::new();
+    cache.for_each_taken_record("mentions-manager", "mentions-channel-members", |v| {
+        let Some(mo) = v.as_object() else { return };
+        let tid = get_str(mo, "threadId");
+        if tid.is_empty() {
+            return;
+        }
+        let Some(arr) = mo.get("value").and_then(Value::as_array) else {
+            return;
+        };
+        let list: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if !list.is_empty() {
+            channel_members.insert(tid, list);
+        }
+    });
+
     let name_of = |mri: &str| -> String {
         if let Some(n) = by_mri.get(mri) {
             return n.clone();
@@ -683,7 +784,7 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                 let t = get_str(co, "teamId");
                 if t.is_empty() { None } else { Some(t) }
             };
-            let members: Vec<String> = co
+            let mut members: Vec<String> = co
                 .get("members")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -692,6 +793,11 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                         .collect()
                 })
                 .unwrap_or_default();
+            if members.is_empty()
+                && let Some(cached_members) = channel_members.get(&cid)
+            {
+                members = cached_members.clone();
+            }
             let last_message_at = co.get("lastMessageTimeUtc").and_then(ms).or_else(|| {
                 co.get("lastMessage")
                     .and_then(|v| v.get("originalArrivalTime"))
@@ -757,6 +863,29 @@ pub fn extract_into_with_seed<S: ExtractSink>(
                 let t = get_str(&rco, "replyChainId");
                 if t.is_empty() { None } else { Some(t) }
             };
+            let rem_l1 = rco.get("reminderL1DueDate").filter(|v| !v.is_null()).cloned();
+            let rem_l2 = rco
+                .get("reminderL2DueDates")
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty())
+                .map(|m| Value::Object(m.clone()));
+            if !rc_conv.is_empty()
+                && let Some(ref tid) = rc_thread
+                && (rem_l1.is_some() || rem_l2.is_some())
+                && let Err(e) = sink.on_record(RawRecord {
+                    source: "replychain-metadata-manager/replychainmetadata".to_string(),
+                    key: format!("{rc_conv}/{tid}"),
+                    data: json!({
+                        "conversationId": rc_conv,
+                        "replyChainId": tid,
+                        "reminderL1DueDate": rem_l1,
+                        "reminderL2DueDates": rem_l2,
+                    }),
+                })
+            {
+                sink_err = Some(e);
+                return;
+            }
             let Some(Value::Object(mm)) = rco.remove("messageMap") else {
                 return;
             };

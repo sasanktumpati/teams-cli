@@ -280,6 +280,11 @@ pub enum Commands {
         bots: bool,
         #[arg(
             long,
+            help = "[LIVE] Fill missing profile details (or look up an email/id) from Teams API into the archive"
+        )]
+        live: bool,
+        #[arg(
+            long,
             short = 'n',
             value_parser = nonneg_int,
             allow_negative_numbers = true,
@@ -327,6 +332,12 @@ pub enum Commands {
         grep: Option<String>,
         #[arg(long, help = "Show cached AI meeting recaps, summaries, and action items")]
         recaps: bool,
+        #[arg(
+            long,
+            conflicts_with = "recaps",
+            help = "[LIVE] Fetch calendar meetings for this window from Teams API into the archive"
+        )]
+        live: bool,
         #[arg(
             long,
             short = 'n',
@@ -2089,9 +2100,20 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             person,
             grep,
             bots,
+            live: do_live,
             limit,
             json,
         } => {
+            if do_live {
+                let live = LiveService::default();
+                let principal = Principal::cli();
+                if person.is_empty() {
+                    let _ = live.hydrate_people(&principal, &[], true)?;
+                } else {
+                    let q = person.join(" ");
+                    let _ = live.hydrate_people(&principal, &[q], false)?;
+                }
+            }
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
             if !person.is_empty() {
@@ -2371,9 +2393,15 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             time,
             grep,
             recaps,
+            live: do_live,
             limit,
             json,
         } => {
+            if do_live && !recaps {
+                let live = LiveService::default();
+                let principal = Principal::cli();
+                let _ = live.hydrate_calendar(&principal, time.since.as_deref(), time.until.as_deref())?;
+            }
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
             if recaps {

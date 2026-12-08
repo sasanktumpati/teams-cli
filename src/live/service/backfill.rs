@@ -1,10 +1,10 @@
 use crate::identity;
 use crate::ingest::extract::{
     Conversation, Message, Person, RawRecord, Snapshot, derive_name, extract_attachments, extract_reactions,
-    render_text,
+    profile_is_departed, render_text,
 };
 use crate::ingest::sync;
-use crate::live::clients::chatsvc;
+use crate::live::clients::{chatsvc, mt};
 use crate::live::error::LiveError;
 use crate::live::policy::{self, Action, Principal};
 use crate::live::refs::MessageRef;
@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const DEFAULT_BACKFILL_MAX_PAGES: usize = 20;
 pub const DEFAULT_BACKFILL_PAGE_SIZE: usize = 200;
+const MAX_AUTO_HYDRATE_PEOPLE: usize = 100;
+const MAX_MISSING_HYDRATE_PEOPLE: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct BackfillRequest {
@@ -105,6 +107,47 @@ fn load_name_maps(conn: &Connection) -> (HashMap<String, String>, HashMap<String
     (by_mri, by_oid)
 }
 
+fn load_team_names(conn: &Connection) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT team_id, name FROM conversations WHERE kind = 'channel' AND team_id IS NOT NULL AND name LIKE '% > %'",
+    ) && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for (tid, name) in rows.flatten() {
+            if let Some((team_prefix, _)) = name.split_once(" > ") {
+                let cleaned = team_prefix.trim();
+                if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("general") {
+                    out.entry(tid).or_insert_with(|| cleaned.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT id, COALESCE(NULLIF(topic, ''), name) FROM conversations WHERE kind = 'team'")
+        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+    {
+        for (id, name) in rows.flatten() {
+            if let Some(n) = name.filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("general")) {
+                out.entry(id).or_insert(n);
+            }
+        }
+    }
+    out
+}
+
+fn load_complete_people_mris(conn: &Connection) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT mri FROM people WHERE name IS NOT NULL AND trim(name) != '' AND email IS NOT NULL AND trim(email) != ''",
+    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for mri in rows.flatten() {
+            out.insert(mri);
+        }
+    }
+    out
+}
+
 fn extract_member_people(v: &Value, people: &mut HashMap<String, Person>) {
     let Some(arr) = v.get("members").and_then(Value::as_array) else {
         return;
@@ -129,17 +172,94 @@ fn extract_member_people(v: &Value, people: &mut HashMap<String, Person>) {
     }
 }
 
+fn extract_member_mris(v: &Value) -> Vec<String> {
+    v.get("members")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    m.as_object()
+                        .map(|mo| identity::extract_mri(&str_any(mo, &["id", "mri", "userLink"])))
+                        .filter(|s| !s.is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_mt_profile(v: &Value) -> Option<(Person, RawRecord)> {
+    let po = v.as_object()?;
+    let mri = {
+        let m = str_any(po, &["mri"]);
+        if !m.is_empty() {
+            m
+        } else {
+            let oid = str_any(po, &["objectId"]);
+            if oid.is_empty() {
+                String::new()
+            } else {
+                format!("8:orgid:{oid}")
+            }
+        }
+    };
+    if mri.is_empty() {
+        return None;
+    }
+    let email_raw = str_any(po, &["email", "mail", "userPrincipalName"]);
+    let email = if email_raw.starts_with("8:") || email_raw.starts_with("28:") {
+        String::new()
+    } else {
+        email_raw
+    };
+    let display_name = str_any(po, &["displayName", "name"]);
+    let departed = profile_is_departed(po, &display_name);
+    let kind_raw = str_any(po, &["type"]).to_ascii_lowercase();
+    let person = Person {
+        mri: mri.clone(),
+        name: display_name,
+        email,
+        job_title: str_any(po, &["jobTitle"]),
+        department: str_any(po, &["department"]),
+        kind: if kind_raw.is_empty() {
+            "person".to_string()
+        } else {
+            kind_raw
+        },
+        departed,
+        raw: v.clone(),
+    };
+    let rec = RawRecord {
+        source: "person".to_string(),
+        key: mri,
+        data: v.clone(),
+    };
+    Some((person, rec))
+}
+
 fn parse_chatsvc_conversation(
     v: &Value,
+    default_id: Option<&str>,
+    extra_members: &[String],
+    team_names: &HashMap<String, String>,
     name_of: &dyn Fn(&str) -> String,
     me_mri: Option<&str>,
 ) -> Option<Conversation> {
     let co = v.as_object()?;
-    let id = str_any(co, &["id"]);
+    let id = {
+        let raw = str_any(co, &["id"]);
+        if !raw.is_empty() {
+            raw
+        } else {
+            default_id.unwrap_or("").trim().to_string()
+        }
+    };
     if id.is_empty() {
         return None;
     }
-    let tp = co.get("threadProperties").and_then(Value::as_object);
+    let tp = co
+        .get("threadProperties")
+        .and_then(Value::as_object)
+        .or_else(|| co.get("properties").and_then(Value::as_object));
     let props = co.get("properties").and_then(Value::as_object);
     let conv_type = str_any(co, &["type"]);
     let thread_type = tp
@@ -148,7 +268,7 @@ fn parse_chatsvc_conversation(
     let kind = kind_from_chatsvc(&id, &conv_type, &thread_type);
     let topic = tp
         .map(|t| {
-            let s = str_any(t, &["topic"]);
+            let s = str_any(t, &["topic", "topicThreadTopic"]);
             if !s.is_empty() {
                 s
             } else {
@@ -163,19 +283,15 @@ fn parse_chatsvc_conversation(
             let s = str_any(co, &["teamId"]);
             (!s.is_empty()).then_some(s)
         });
-    let members: Vec<String> = co
-        .get("members")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| {
-                    m.as_object()
-                        .map(|mo| identity::extract_mri(&str_any(mo, &["id", "mri", "userLink"])))
-                        .filter(|s| !s.is_empty())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut members: Vec<String> = extract_member_mris(v);
+    if !extra_members.is_empty() {
+        let mut seen: HashSet<String> = members.iter().cloned().collect();
+        for m in extra_members {
+            if seen.insert(m.clone()) {
+                members.push(m.clone());
+            }
+        }
+    }
     let last_message_at = co
         .get("lastMessage")
         .and_then(Value::as_object)
@@ -186,7 +302,27 @@ fn parse_chatsvc_conversation(
                 .and_then(|p| val_any(p, &["lastimreceivedtime"]))
                 .and_then(timeutil::to_ms)
         });
-    let (name, fallback) = if !topic.is_empty() && !identity::is_placeholder_name(&topic) {
+    let (name, fallback) = if kind == "channel" {
+        let team_name = team_id
+            .as_deref()
+            .and_then(|tid| team_names.get(tid))
+            .map(String::as_str)
+            .unwrap_or("");
+        let channel = if !topic.is_empty() && !identity::is_placeholder_name(&topic) {
+            topic.clone()
+        } else if team_id.as_deref() == Some(id.as_str()) {
+            "General".to_string()
+        } else {
+            String::new()
+        };
+        if !team_name.is_empty() && !channel.is_empty() {
+            (format!("{team_name} > {channel}"), false)
+        } else if !channel.is_empty() {
+            (channel, false)
+        } else {
+            derive_name(&id, &members, name_of, me_mri)
+        }
+    } else if !topic.is_empty() && !identity::is_placeholder_name(&topic) {
         (topic.clone(), false)
     } else {
         derive_name(&id, &members, name_of, me_mri)
@@ -365,7 +501,97 @@ fn update_backfill_state(
     );
 }
 
+fn collect_missing_people_mris(conn: &Connection) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |mri: String| {
+        if mri.starts_with("8:") && seen.insert(mri.clone()) {
+            out.push(mri);
+        }
+    };
+    if let Ok(mut stmt) = conn.prepare("SELECT mri, name, email FROM people WHERE kind != 'bot' AND mri LIKE '8:%'")
+        && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+    {
+        for (mri, name, email) in rows.flatten() {
+            let missing_email = email.as_deref().map(str::trim).is_none_or(str::is_empty);
+            let missing_name = name.as_deref().is_none_or(identity::is_placeholder_name);
+            if missing_email || missing_name {
+                push(mri);
+            }
+        }
+    }
+    if db::table_exists(conn, "conversation_members")
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT cm.mri FROM conversation_members cm
+             LEFT JOIN people p ON p.mri = cm.mri
+             WHERE cm.mri LIKE '8:%' AND p.mri IS NULL",
+        )
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for mri in rows.flatten() {
+            push(mri);
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT m.sender_mri FROM messages m
+         LEFT JOIN people p ON p.mri = m.sender_mri
+         WHERE m.sender_mri LIKE '8:%' AND p.mri IS NULL",
+    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for mri in rows.flatten() {
+            push(mri);
+        }
+    }
+    out.truncate(MAX_MISSING_HYDRATE_PEOPLE);
+    out
+}
+
 impl LiveService {
+    fn hydrate_mris_best_effort(
+        &self,
+        region: &str,
+        mris: &[String],
+        people: &mut HashMap<String, Person>,
+        records: &mut Vec<RawRecord>,
+    ) -> usize {
+        let filtered: Vec<String> = mris
+            .iter()
+            .filter(|m| m.starts_with("8:"))
+            .take(MAX_AUTO_HYDRATE_PEOPLE)
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            return 0;
+        }
+        let Ok(bearer) = self.session.bearer_token() else {
+            return 0;
+        };
+        let Ok(items) = self.track_upstream(mt::fetch_short_profiles(
+            &self.transport,
+            region,
+            &bearer,
+            &filtered,
+            false,
+        )) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for item in &items {
+            if let Some((person, rec)) = parse_mt_profile(item) {
+                people.insert(person.mri.clone(), person);
+                records.push(rec);
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn backfill(
         &self,
         archive_src: ArchiveSource<'_>,
@@ -401,6 +627,8 @@ impl LiveService {
             .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
         let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
         let (by_mri, by_oid) = load_name_maps(&conn);
+        let team_names = load_team_names(&conn);
+        let complete_people = load_complete_people_mris(&conn);
         let me_mri = archive::me_mri(&conn).or_else(|| {
             (!tok.skype_id.is_empty()).then(|| {
                 if tok.skype_id.starts_with("8:") {
@@ -423,11 +651,32 @@ impl LiveService {
         let mut records: Vec<RawRecord> = Vec::new();
         let mut conv_ids_to_fetch: Vec<String> = Vec::new();
         let mut conversations_fetched: usize = 0;
+        let mut candidate_mris: Vec<String> = Vec::new();
+        let mut candidate_seen: HashSet<String> = HashSet::new();
 
         if let Some(ref cid) = target_conv_id {
+            let extra_members = match chatsvc::get_thread_members(&self.transport, &tok, cid) {
+                Ok(mv) => {
+                    extract_member_people(&mv, &mut people);
+                    extract_member_mris(&mv)
+                }
+                Err(_) => Vec::new(),
+            };
             if let Ok(thread_val) = chatsvc::get_thread(&self.transport, &tok, cid) {
                 extract_member_people(&thread_val, &mut people);
-                if let Some(conv) = parse_chatsvc_conversation(&thread_val, &name_of, me_mri.as_deref()) {
+                if let Some(conv) = parse_chatsvc_conversation(
+                    &thread_val,
+                    Some(cid),
+                    &extra_members,
+                    &team_names,
+                    &name_of,
+                    me_mri.as_deref(),
+                ) {
+                    for m in &conv.members {
+                        if !complete_people.contains(m) && candidate_seen.insert(m.clone()) {
+                            candidate_mris.push(m.clone());
+                        }
+                    }
                     records.push(RawRecord {
                         source: "conversation".to_string(),
                         key: conv.id.clone(),
@@ -455,7 +704,9 @@ impl LiveService {
                     .unwrap_or_default();
                 for item in &list {
                     extract_member_people(item, &mut people);
-                    if let Some(conv) = parse_chatsvc_conversation(item, &name_of, me_mri.as_deref()) {
+                    if let Some(conv) =
+                        parse_chatsvc_conversation(item, None, &[], &team_names, &name_of, me_mri.as_deref())
+                    {
                         let cid = conv.id.clone();
                         let skip_msgs = conv.kind == "system";
                         records.push(RawRecord {
@@ -535,6 +786,12 @@ impl LiveService {
                     let mut reached_since = false;
                     for raw_msg in &batch {
                         if let Some((msg, rec)) = parse_chatsvc_message(raw_msg, cid, &name_of) {
+                            if !msg.sender_mri.is_empty()
+                                && !complete_people.contains(&msg.sender_mri)
+                                && candidate_seen.insert(msg.sender_mri.clone())
+                            {
+                                candidate_mris.push(msg.sender_mri.clone());
+                            }
                             if let Some(t) = msg.arrived_at {
                                 conv_oldest = Some(conv_oldest.map_or(t, |cur| cur.min(t)));
                                 conv_newest = Some(conv_newest.map_or(t, |cur| cur.max(t)));
@@ -600,6 +857,7 @@ impl LiveService {
             }
         }
 
+        let people_hydrated = self.hydrate_mris_best_effort(&tok.region, &candidate_mris, &mut people, &mut records);
         let messages_fetched = messages.len();
         let snap = Snapshot {
             me_mri,
@@ -641,6 +899,7 @@ impl LiveService {
             "revisionsNew".into(),
             json!(merged.get("revisions_new").copied().unwrap_or(0)),
         );
+        out.insert("peopleHydrated".into(), json!(people_hydrated));
         out.insert("pages".into(), json!(total_pages));
         out.insert("truncated".into(), json!(truncated));
         if skipped_conversations > 0 {
@@ -675,6 +934,7 @@ impl LiveService {
             .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
         let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
         let (by_mri, by_oid) = load_name_maps(&conn);
+        let complete_people = load_complete_people_mris(&conn);
         let name_of = |mri: &str| -> String {
             by_mri
                 .get(mri)
@@ -685,26 +945,40 @@ impl LiveService {
         let Some((msg, rec)) = parse_chatsvc_message(&raw_msg, conv_id, &name_of) else {
             return Ok(false);
         };
+        let mut people = HashMap::new();
+        let mut records = vec![rec];
+        if !msg.sender_mri.is_empty() && !complete_people.contains(&msg.sender_mri) {
+            let _ = self.hydrate_mris_best_effort(
+                &tok.region,
+                std::slice::from_ref(&msg.sender_mri),
+                &mut people,
+                &mut records,
+            );
+        }
         let snap = Snapshot {
             me_mri: None,
-            people: HashMap::new(),
+            people,
             conversations: HashMap::new(),
             messages: vec![msg],
             stats: BTreeMap::new(),
-            records: vec![rec],
+            records,
         };
         let _ = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
+        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
         Ok(true)
     }
 
-    pub fn hydrate_thread_metadata(&self, principal: &Principal, conv_id: &str) -> Result<bool, LiveError> {
+    pub fn hydrate_thread_metadata(&self, principal: &Principal, conv_id: &str) -> Result<Value, LiveError> {
         policy::authorize_principal(principal, Action::Backfill, None)?;
         let tok = self.session.skypetoken()?;
         let thread_val = self.track_upstream(chatsvc::get_thread(&self.transport, &tok, conv_id))?;
+        let members_val = chatsvc::get_thread_members(&self.transport, &tok, conv_id).ok();
         let _lock = sync::acquire_sync_lock(30.0)
             .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
         let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
         let (by_mri, by_oid) = load_name_maps(&conn);
+        let team_names = load_team_names(&conn);
+        let complete_people = load_complete_people_mris(&conn);
         let me_mri = archive::me_mri(&conn);
         let name_of = |mri: &str| -> String {
             by_mri
@@ -713,24 +987,253 @@ impl LiveService {
                 .cloned()
                 .unwrap_or_else(|| mri.to_string())
         };
-        let Some(conv) = parse_chatsvc_conversation(&thread_val, &name_of, me_mri.as_deref()) else {
-            return Ok(false);
+        let mut people = HashMap::new();
+        extract_member_people(&thread_val, &mut people);
+        let extra_members = match members_val {
+            Some(ref mv) => {
+                extract_member_people(mv, &mut people);
+                extract_member_mris(mv)
+            }
+            None => Vec::new(),
         };
+        let Some(conv) = parse_chatsvc_conversation(
+            &thread_val,
+            Some(conv_id),
+            &extra_members,
+            &team_names,
+            &name_of,
+            me_mri.as_deref(),
+        ) else {
+            return Ok(json!({
+                "ok": false,
+                "chatId": conv_id,
+                "membersFetched": 0,
+                "peopleHydrated": 0,
+            }));
+        };
+        let missing_mris: Vec<String> = conv
+            .members
+            .iter()
+            .filter(|m| !complete_people.contains(*m))
+            .cloned()
+            .collect();
+        let members_fetched = conv.members.len();
+        let mut records = vec![RawRecord {
+            source: "conversation".to_string(),
+            key: conv_id.to_string(),
+            data: thread_val,
+        }];
+        let people_hydrated = self.hydrate_mris_best_effort(&tok.region, &missing_mris, &mut people, &mut records);
         let mut conversations = HashMap::new();
         conversations.insert(conv.id.clone(), conv);
         let snap = Snapshot {
             me_mri,
-            people: HashMap::new(),
+            people,
             conversations,
             messages: Vec::new(),
             stats: BTreeMap::new(),
-            records: vec![RawRecord {
-                source: "conversation".to_string(),
-                key: conv_id.to_string(),
-                data: thread_val,
-            }],
+            records,
         };
         let _ = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
-        Ok(true)
+        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+        Ok(json!({
+            "ok": true,
+            "chatId": conv_id,
+            "membersFetched": members_fetched,
+            "peopleHydrated": people_hydrated,
+        }))
+    }
+
+    pub fn hydrate_people(
+        &self,
+        principal: &Principal,
+        queries: &[String],
+        missing_only: bool,
+    ) -> Result<Value, LiveError> {
+        policy::authorize_principal(principal, Action::Backfill, None)?;
+        let tok = self.session.skypetoken()?;
+        let bearer = self.session.bearer_token()?;
+        let _lock = sync::acquire_sync_lock(60.0)
+            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
+        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
+
+        let mut email_queries: Vec<String> = Vec::new();
+        let mut mri_queries: Vec<String> = Vec::new();
+        let mut seen_emails: HashSet<String> = HashSet::new();
+        let mut seen_mris: HashSet<String> = HashSet::new();
+
+        for raw in queries {
+            let q = raw.trim();
+            if q.is_empty() {
+                continue;
+            }
+            if q.contains('@') && !q.starts_with("19:") && !q.starts_with("8:") {
+                let lc = q.to_ascii_lowercase();
+                if seen_emails.insert(lc.clone()) {
+                    email_queries.push(lc);
+                }
+            } else if q.starts_with("8:") || q.starts_with("28:") {
+                if seen_mris.insert(q.to_string()) {
+                    mri_queries.push(q.to_string());
+                }
+            } else if identity::is_uuid(q) {
+                let mri = format!("8:orgid:{}", q.to_ascii_lowercase());
+                if seen_mris.insert(mri.clone()) {
+                    mri_queries.push(mri);
+                }
+            } else if let Ok((p, _)) =
+                resolve::resolve_person_scoped(Some(&conn), q, Strictness::Loose, resolve_scope(principal))
+                && p.mri.starts_with("8:")
+                && seen_mris.insert(p.mri.clone())
+            {
+                mri_queries.push(p.mri);
+            }
+        }
+
+        if missing_only || (email_queries.is_empty() && mri_queries.is_empty() && queries.is_empty()) {
+            for mri in collect_missing_people_mris(&conn) {
+                if seen_mris.insert(mri.clone()) {
+                    mri_queries.push(mri);
+                }
+            }
+        }
+
+        let requested = email_queries.len() + mri_queries.len();
+        let mut raw_profiles: Vec<Value> = Vec::new();
+        if !email_queries.is_empty() {
+            raw_profiles.extend(self.track_upstream(mt::fetch_short_profiles(
+                &self.transport,
+                &tok.region,
+                &bearer,
+                &email_queries,
+                true,
+            ))?);
+        }
+        if !mri_queries.is_empty() {
+            raw_profiles.extend(self.track_upstream(mt::fetch_short_profiles(
+                &self.transport,
+                &tok.region,
+                &bearer,
+                &mri_queries,
+                false,
+            ))?);
+        }
+
+        let mut people: HashMap<String, Person> = HashMap::new();
+        let mut records: Vec<RawRecord> = Vec::new();
+        let mut hydrated_list: Vec<Value> = Vec::new();
+        for item in &raw_profiles {
+            if let Some((person, rec)) = parse_mt_profile(item) {
+                hydrated_list.push(json!({
+                    "id": person.mri,
+                    "name": person.name,
+                    "email": (!person.email.is_empty()).then_some(person.email.clone()),
+                    "jobTitle": (!person.job_title.is_empty()).then_some(person.job_title.clone()),
+                    "department": (!person.department.is_empty()).then_some(person.department.clone()),
+                    "departed": person.departed,
+                }));
+                people.insert(person.mri.clone(), person);
+                records.push(rec);
+            }
+        }
+        let hydrated = people.len();
+        if !people.is_empty() {
+            let snap = Snapshot {
+                me_mri: None,
+                people,
+                conversations: HashMap::new(),
+                messages: Vec::new(),
+                stats: BTreeMap::new(),
+                records,
+            };
+            let _ = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
+            let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+        }
+        Ok(json!({
+            "ok": true,
+            "requested": requested,
+            "hydrated": hydrated,
+            "people": hydrated_list,
+        }))
+    }
+
+    pub fn hydrate_calendar(
+        &self,
+        principal: &Principal,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Value, LiveError> {
+        policy::authorize_principal(principal, Action::Backfill, None)?;
+        let tok = self.session.skypetoken()?;
+        let bearer = self.session.bearer_token()?;
+        let now = timeutil::now_ms();
+        let start_ms = match since
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            Some(s) => timeutil::parse_when(Some(s), false)
+                .map_err(LiveError::bad)?
+                .unwrap_or(now - 30 * identity::DAY_MS),
+            None => now - 30 * identity::DAY_MS,
+        };
+        let end_ms = match until
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            Some(s) => timeutil::parse_when(Some(s), true)
+                .map_err(LiveError::bad)?
+                .unwrap_or(now + 14 * identity::DAY_MS),
+            None => now + 14 * identity::DAY_MS,
+        };
+        let (start_ms, end_ms) = if end_ms < start_ms {
+            (end_ms, start_ms)
+        } else {
+            (start_ms, end_ms)
+        };
+        let start_iso = timeutil::iso_utc(start_ms).ok_or_else(|| LiveError::bad("Invalid start time."))?;
+        let end_iso = timeutil::iso_utc(end_ms).ok_or_else(|| LiveError::bad("Invalid end time."))?;
+
+        let events = self.track_upstream(mt::list_calendar_events(
+            &self.transport,
+            &tok.region,
+            &bearer,
+            &start_iso,
+            &end_iso,
+        ))?;
+
+        let _lock = sync::acquire_sync_lock(60.0)
+            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
+        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
+        let mut records = Vec::with_capacity(events.len());
+        for (idx, ev) in events.iter().enumerate() {
+            let key = ev
+                .as_object()
+                .map(|o| str_any(o, &["objectId", "id", "iCalUid"]))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("cal-{start_ms}-{idx}"));
+            records.push(RawRecord {
+                source: "calendar/calendar".to_string(),
+                key,
+                data: ev.clone(),
+            });
+        }
+        let events_fetched = records.len();
+        let snap = Snapshot {
+            me_mri: None,
+            people: HashMap::new(),
+            conversations: HashMap::new(),
+            messages: Vec::new(),
+            stats: BTreeMap::new(),
+            records,
+        };
+        let merged = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
+        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+        Ok(json!({
+            "ok": true,
+            "eventsFetched": events_fetched,
+            "recordVersionsNew": merged.get("record_versions_new").copied().unwrap_or(0),
+            "start": start_iso,
+            "end": end_iso,
+        }))
     }
 }
