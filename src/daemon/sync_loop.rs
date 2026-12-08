@@ -330,7 +330,7 @@ pub fn recover_interrupted_sync_runs_on_conn(conn: &rusqlite::Connection) -> usi
     conn.execute(
         "UPDATE sync_runs SET status = 'error', finished_at = COALESCE(finished_at, ?), \
          message = 'interrupted by daemon restart' WHERE status = 'running'",
-        [archive::now_ms()],
+        [crate::timeutil::now_ms()],
     )
     .unwrap_or(0)
 }

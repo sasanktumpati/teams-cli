@@ -557,11 +557,7 @@ impl LiveService {
             ));
         }
 
-        let content_html = match req.format {
-            BodyFormat::Plain => compose::format_plain_html(&req.text),
-            BodyFormat::Markdown => compose::render_markdown_to_teams_html(&req.text),
-            BodyFormat::Html => req.text.clone(),
-        };
+        let content_html = compose::render_body(req.format, &req.text);
 
         let auth_check = policy::authorize(
             principal,
@@ -942,7 +938,6 @@ impl LiveService {
             conversation_id: src.conversation_id.clone(),
             chat_kind: src.chat_kind.clone(),
             sender_mri: src.sender_mri.clone(),
-            sender_name: src.sender_name.clone(),
             arrived_at_ms: src.arrived_at,
             content_html: src.content_html.clone(),
             text: src.text.clone(),
@@ -987,11 +982,7 @@ impl LiveService {
         let comment_html = if req.comment.trim().is_empty() {
             String::new()
         } else {
-            match req.format {
-                BodyFormat::Plain => compose::format_plain_html(&req.comment),
-                BodyFormat::Markdown => compose::render_markdown_to_teams_html(&req.comment),
-                BodyFormat::Html => req.comment.clone(),
-            }
+            compose::render_body(req.format, &req.comment)
         };
         let eff_display = if composed.payload["imdisplayname"].as_str().unwrap_or("").is_empty() {
             tok.display_name.clone()

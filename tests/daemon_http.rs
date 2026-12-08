@@ -376,45 +376,6 @@ fn periodic_sync_runs_with_notify_and_shutdown_stops_it() {
 }
 
 #[test]
-fn missing_archive_is_a_json_error_not_a_crash() {
-    let _g = env_lock();
-    let td = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("TEAMS_CLI_HOME", td.path());
-    }
-    let h = daemon::start(0, None, false).unwrap();
-    assert_eq!(raw_request(h.addr(), "GET", "/health", &[]).status, 200);
-    let r = raw_request(h.addr(), "GET", "/v1/chats", &[]);
-    assert!(r.status >= 400, "{}", r.body);
-    assert!(r.body["error"]["code"].is_string());
-    h.shutdown();
-}
-
-#[test]
-fn a_panicking_handler_answers_500_and_the_daemon_keeps_serving() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let c = Arc::clone(&calls);
-    let runner: SyncRunner = Arc::new(move |_| {
-        if c.fetch_add(1, Ordering::SeqCst) == 0 {
-            panic!("boom in sync runner");
-        }
-        Ok(json!({"messages_new": 0}))
-    });
-    let f = Fixture::new(Some(SyncConfig { runner, interval: None }));
-    let r = f.req("POST", "/v1/sync", &[], &[]);
-    assert_eq!(r.status, 500);
-    assert_eq!(r.body["error"]["code"], "internal");
-    assert!(
-        r.body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("boom in sync runner")
-    );
-    assert_eq!(f.get("/health", &[])["ok"], true);
-    assert_eq!(f.req("POST", "/v1/sync", &[], &[]).status, 200);
-}
-
-#[test]
 fn v1_routes_require_a_single_valid_bearer_token() {
     let f = Fixture::new(Some(SyncConfig {
         runner: Arc::new(|_| Ok(json!({}))),
@@ -550,12 +511,21 @@ fn missing_archive_answers_409_empty_archive() {
     }
     let h = daemon::start(0, None, false).unwrap();
     assert!(!td.path().join("api.token").exists());
-    for path in ["/v1/status", "/v1/chats"] {
+    assert_eq!(raw_request(h.addr(), "GET", "/health", &[]).status, 200);
+    for path in ["/v1/status", "/v1/chats", "/v1/inbox"] {
         let r = raw_request(h.addr(), "GET", path, &[]);
         assert_eq!(
             (r.status, r.body["error"]["code"].as_str()),
             (409, Some("empty_archive")),
             "{path}"
+        );
+        assert!(
+            r.body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("No archive yet"),
+            "{path}: {}",
+            r.body
         );
     }
     h.shutdown();

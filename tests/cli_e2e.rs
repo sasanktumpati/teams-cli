@@ -368,15 +368,6 @@ fn unknown_command_is_usage_error() {
 }
 
 #[test]
-fn no_archive_yet_is_a_clean_error() {
-    let td = tempfile::tempdir().unwrap();
-    let o = teams(td.path(), &["chat", "list"]);
-    assert_ne!(o.code, 0);
-    assert!(o.err.starts_with("teams: "), "{}", o.err);
-    assert!(!o.err.contains("panicked"), "{}", o.err);
-}
-
-#[test]
 fn fetch_needs_a_target() {
     let (_td, h) = home();
     let o = teams(&h, &["file", "fetch"]);
@@ -425,13 +416,8 @@ fn send_is_restricted_and_dry_run_by_default() {
 }
 
 #[test]
-fn completions_migrations_doctor_and_interval_validation() {
+fn migrations_doctor_and_interval_validation() {
     let (_td, h) = home();
-    for shell in ["zsh", "bash", "fish"] {
-        let o = teams(&h, &["completions", shell]);
-        assert_eq!(o.code, 0, "{shell}: {}", o.err);
-        assert!(!o.out.trim().is_empty(), "{shell}");
-    }
     let m = teams_json(&h, &["archive", "migrations"]);
     assert_eq!(m["currentVersion"], teams_cli::storage::archive::SCHEMA_VERSION);
     assert_eq!(m["pending"].as_array().unwrap().len(), 0);

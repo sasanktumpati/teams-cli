@@ -205,7 +205,7 @@ fn synthetic_leveldb_indexeddb_snappy_and_blob_end_to_end_sync() {
         ),
     ));
 
-    let now = archive::now_ms();
+    let now = timeutil::now_ms();
     let mut rk1 = idb_prefix(2, 1, 1);
     rk1.extend_from_slice(&idb_key_str("rc1"));
     entries.push((
@@ -317,6 +317,7 @@ fn synthetic_leveldb_indexeddb_snappy_and_blob_end_to_end_sync() {
         None,
         10,
         "recent",
+        false,
         false,
         false,
         false,
@@ -453,13 +454,23 @@ fn fetch_disambiguates_200_char_filenames_and_downloads_over_http() {
         None,
         Some(out_file.to_str().unwrap()),
         true,
+        fetch::DEFAULT_MAX_BYTES,
     )
     .unwrap();
     assert_eq!(res["source"], "download");
     assert_eq!(res["contentType"], "application/pdf");
     assert_eq!(fs::read(&out_file).unwrap(), b"%PDF-1.7 mock");
 
-    let err = fetch::fetch_attachment(None, Some(&format!("http://{addr}/login")), None, None, None, true).unwrap_err();
+    let err = fetch::fetch_attachment(
+        None,
+        Some(&format!("http://{addr}/login")),
+        None,
+        None,
+        None,
+        true,
+        fetch::DEFAULT_MAX_BYTES,
+    )
+    .unwrap_err();
     assert!(err.0.contains("Microsoft login page"), "{err}");
 
     handle.join().unwrap();

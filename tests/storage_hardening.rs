@@ -436,7 +436,7 @@ fn corrupt_legacy_backup_is_skipped_and_healthy_ones_compressed() {
     assert!(corrupt.exists(), "corrupt legacy file left for inspection");
     assert!(!good.exists());
     assert!(d.path().join("archive-20250102-000000.sqlite3.xz").exists());
-    assert_eq!(backups::compress_old_backups(Some(d.path())).unwrap(), 0);
+    assert_eq!(backups::compress_old_backups_with_warnings(Some(d.path())).0, 0);
 }
 
 #[test]
@@ -563,7 +563,10 @@ fn bare_date_in_a_midnight_dst_gap_resolves_to_first_valid_instant() {
         assert_eq!(when("today", false, &now), first);
         let next_day = local_zoned(2026, 9, 7, 10, 0);
         assert_eq!(when("yesterday", false, &next_day), first);
-        assert_eq!(timeutil::local_midnight_ms(date(2026, 9, 6)), Some(first));
+        assert_eq!(
+            timeutil::first_valid_local_ms(&timeutil::local_tz(), date(2026, 9, 6)),
+            Some(first)
+        );
     });
 }
 
@@ -680,7 +683,7 @@ fn ephemeral_record_sources_keep_only_latest_version() {
 #[test]
 fn prune_old_sync_runs_keeps_recent_and_errors() {
     let (_td, conn) = fresh_archive();
-    let now = archive::now_ms();
+    let now = timeutil::now_ms();
     let old_ts = now - 120 * 86_400_000;
     for i in 0..5 {
         conn.execute(
@@ -715,7 +718,7 @@ fn status_does_not_treat_migration_backup_as_scheduled_backup() {
         std::env::set_var("TEAMS_CLI_HOME", td.path());
     }
     let conn = archive::connect(Some(&td.path().join("archive.sqlite3"))).unwrap();
-    let now = archive::now_ms();
+    let now = timeutil::now_ms();
     conn.execute(
         "INSERT INTO sync_runs (started_at, finished_at, status) VALUES (?, ?, 'ok')",
         rusqlite::params![now, now],

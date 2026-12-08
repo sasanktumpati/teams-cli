@@ -174,38 +174,6 @@ pub fn volatile_fields(source: &str) -> &'static [&'static str] {
     }
 }
 
-pub fn stable_view(source: &str, data: &Value) -> Value {
-    let volatile = volatile_fields(source);
-    if volatile.is_empty() {
-        return data.clone();
-    }
-    let Some(obj) = data.as_object() else {
-        return data.clone();
-    };
-    let mut out = Map::new();
-    for (k, v) in obj {
-        if volatile.contains(&k.as_str()) {
-            continue;
-        }
-        let nested_pfx = format!("{k}.");
-        if let Some(sub) = v.as_object()
-            && volatile.iter().any(|f| f.starts_with(&nested_pfx))
-        {
-            let mut sub_out = Map::new();
-            for (kk, vv) in sub {
-                let full = format!("{k}.{kk}");
-                if !volatile.contains(&full.as_str()) {
-                    sub_out.insert(kk.clone(), vv.clone());
-                }
-            }
-            out.insert(k.clone(), Value::Object(sub_out));
-            continue;
-        }
-        out.insert(k.clone(), v.clone());
-    }
-    Value::Object(out)
-}
-
 fn key_part(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

@@ -1,11 +1,21 @@
 use crate::daemon;
 use crate::paths;
+use crate::query::api;
 use crate::storage::{backups, db};
 use crate::update;
-use clap::{Arg, ArgAction, Command, ValueHint};
-use clap_complete::Shell;
+use clap::{Arg, ArgAction, Command, ValueEnum, ValueHint};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Shell {
+    Bash,
+    Elvish,
+    Fish,
+    #[value(name = "powershell")]
+    PowerShell,
+    Zsh,
+}
 
 const MAX_ITEMS: usize = 200;
 
@@ -234,12 +244,8 @@ fn complete_file_types() -> Vec<(String, String)> {
     };
     let mut counts: HashMap<String, usize> = HashMap::new();
     for name in rows.flatten() {
-        let trimmed = name.trim_matches(|c| c == '.' || c == ' ');
-        if let Some((_, ext)) = trimmed.rsplit_once('.') {
-            let ext = ext.trim().to_ascii_lowercase();
-            if !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-                *counts.entry(ext).or_insert(0) += 1;
-            }
+        if let Some(ext) = api::file_type_ext(Some(&name)) {
+            *counts.entry(ext).or_insert(0) += 1;
         }
     }
     if counts.is_empty() {
@@ -834,6 +840,5 @@ pub fn generate_script(shell: Shell) -> &'static str {
         Shell::Bash => BASH_SCRIPT,
         Shell::Elvish => ELVISH_SCRIPT,
         Shell::PowerShell => POWERSHELL_SCRIPT,
-        _ => "",
     }
 }

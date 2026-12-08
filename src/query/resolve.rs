@@ -356,14 +356,6 @@ pub fn resolve_chat_scoped(
     Ok((best, converted))
 }
 
-pub fn resolve_person(
-    conn: Option<&Connection>,
-    query: &str,
-    strictness: Strictness,
-) -> Result<(ResolvedPerson, Vec<ResolvedPerson>), ResolveError> {
-    resolve_person_scoped(conn, query, strictness, ResolveScope::unrestricted())
-}
-
 pub fn resolve_person_scoped(
     conn: Option<&Connection>,
     query: &str,
@@ -525,14 +517,6 @@ pub fn parse_message_spec(chat_hint: Option<&str>, spec: &str) -> Result<(Option
         chat_hint.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
         s.to_string(),
     ))
-}
-
-pub fn resolve_message(
-    conn: Option<&Connection>,
-    chat_hint: Option<&str>,
-    msg_spec: &str,
-) -> Result<ResolvedMessage, ResolveError> {
-    resolve_message_scoped(conn, chat_hint, msg_spec, ResolveScope::unrestricted())
 }
 
 pub fn resolve_message_scoped(

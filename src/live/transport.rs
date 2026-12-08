@@ -153,88 +153,40 @@ impl Transport {
         validate_endpoint_url(url)?;
         let ag = self.get_agent(timeout);
         let mut current_url = url.to_string();
+        let send_without_body = |mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, has_ua: bool| {
+            if !has_ua {
+                req = req.header("User-Agent", cookies::USER_AGENT);
+            }
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            req.call()
+        };
+        let send_with_body =
+            |mut req: ureq::RequestBuilder<ureq::typestate::WithBody>, has_ua: bool, body_opt: Option<&[u8]>| {
+                if !has_ua {
+                    req = req.header("User-Agent", cookies::USER_AGENT);
+                }
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
+                }
+                match body_opt {
+                    Some(bytes) => req.send(bytes),
+                    None => req.send_empty(),
+                }
+            };
+        let has_ua = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
         for hop in 0..=MAX_REGIONAL_REDIRECTS {
-            let has_ua = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
             let resp = match (method, body) {
-                ("GET", None) => {
-                    let mut req = ag.get(&current_url);
-                    if !has_ua {
-                        req = req.header("User-Agent", cookies::USER_AGENT);
-                    }
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    req.call()
-                }
-                ("HEAD", None) => {
-                    let mut req = ag.head(&current_url);
-                    if !has_ua {
-                        req = req.header("User-Agent", cookies::USER_AGENT);
-                    }
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    req.call()
-                }
-                ("DELETE", None) => {
-                    let mut req = ag.delete(&current_url);
-                    if !has_ua {
-                        req = req.header("User-Agent", cookies::USER_AGENT);
-                    }
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    req.call()
-                }
+                ("GET", None) => send_without_body(ag.get(&current_url), has_ua),
+                ("HEAD", None) => send_without_body(ag.head(&current_url), has_ua),
+                ("DELETE", None) => send_without_body(ag.delete(&current_url), has_ua),
                 ("DELETE", Some(bytes)) => {
-                    let mut req = ag.delete(&current_url).force_send_body();
-                    if !has_ua {
-                        req = req.header("User-Agent", cookies::USER_AGENT);
-                    }
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    req.send(bytes)
+                    send_with_body(ag.delete(&current_url).force_send_body(), has_ua, Some(bytes))
                 }
-                ("POST", body_opt) => {
-                    let mut req = ag.post(&current_url);
-                    if !has_ua {
-                        req = req.header("User-Agent", cookies::USER_AGENT);
-                    }
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    match body_opt {
-                        Some(bytes) => req.send(bytes),
-                        None => req.send_empty(),
-                    }
-                }
-                ("PUT", body_opt) => {
-                    let mut req = ag.put(&current_url);
-                    if !has_ua {
-                        req = req.header("User-Agent", cookies::USER_AGENT);
-                    }
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    match body_opt {
-                        Some(bytes) => req.send(bytes),
-                        None => req.send_empty(),
-                    }
-                }
-                ("PATCH", body_opt) => {
-                    let mut req = ag.patch(&current_url);
-                    if !has_ua {
-                        req = req.header("User-Agent", cookies::USER_AGENT);
-                    }
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    match body_opt {
-                        Some(bytes) => req.send(bytes),
-                        None => req.send_empty(),
-                    }
-                }
+                ("POST", body_opt) => send_with_body(ag.post(&current_url), has_ua, body_opt),
+                ("PUT", body_opt) => send_with_body(ag.put(&current_url), has_ua, body_opt),
+                ("PATCH", body_opt) => send_with_body(ag.patch(&current_url), has_ua, body_opt),
                 _ => {
                     return Err(LiveError::bad(format!("Unsupported HTTP method '{method}'.")));
                 }

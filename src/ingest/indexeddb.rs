@@ -625,17 +625,6 @@ impl TeamsCache {
         self.store_records.values().any(|v| !v.is_empty())
     }
 
-    pub fn db_ids_snapshot(&self) -> BTreeMap<String, u64> {
-        self.db_ids.iter().map(|(k, &v)| (k.clone(), v)).collect()
-    }
-
-    pub fn store_ids_snapshot(&self) -> BTreeMap<u64, BTreeMap<String, u64>> {
-        self.store_ids
-            .iter()
-            .map(|(&db_id, m)| (db_id, m.iter().map(|(k, &v)| (k.clone(), v)).collect()))
-            .collect()
-    }
-
     pub fn watched_metadata_snapshot(
         &self,
         direct: &[(&str, &str)],
@@ -873,19 +862,5 @@ impl TeamsCache {
             .into_iter()
             .map(|(_, v)| v)
             .collect()
-    }
-
-    pub fn keyed_records(&mut self, manager: &str, store: &str) -> Vec<(Value, Value)> {
-        let Some((db_id, store_id)) = self.resolve_keyed_db(manager, store) else {
-            return Vec::new();
-        };
-        let Some(entries) = self.store_records.get(&(db_id, store_id)) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(entries.len());
-        let (bad, missing_blob) = self.decode_entries(db_id, store_id, entries, |k, v| out.push((k, v)));
-        self.bad_records += bad;
-        self.missing_blob |= missing_blob;
-        out
     }
 }

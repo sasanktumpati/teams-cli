@@ -16,6 +16,26 @@ fn auth_header(tok: &SkypeToken) -> String {
     format!("skypetoken={}", tok.token)
 }
 
+fn json_id_str(v: &Value) -> Option<String> {
+    if v.is_null() || v.is_boolean() {
+        None
+    } else if let Some(s) = v.as_str() {
+        Some(s.to_string())
+    } else {
+        Some(v.to_string())
+    }
+}
+
+fn location_last_segment(loc: Option<&str>) -> Option<String> {
+    let clean = loc?.split(['?', '#']).next()?;
+    clean
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(crate::live::cookies::urlencoding_decode)
+}
+
 pub fn send_message(
     transport: &Transport,
     tok: &SkypeToken,
@@ -35,14 +55,9 @@ pub fn send_message(
     let auth = auth_header(tok);
     let resp = transport.request_json("POST", &url, &[("Authentication", &auth)], Some(payload), &[&tok.token])?;
     let msg_id = resp.json().and_then(|v| {
-        let oat = v.get("OriginalArrivalTime").or_else(|| v.get("originalArrivalTime"))?;
-        if oat.is_boolean() || oat.is_null() {
-            None
-        } else if let Some(s) = oat.as_str() {
-            Some(s.to_string())
-        } else {
-            Some(oat.to_string())
-        }
+        v.get("OriginalArrivalTime")
+            .or_else(|| v.get("originalArrivalTime"))
+            .and_then(json_id_str)
     });
     Ok((resp.status, msg_id))
 }
@@ -162,29 +177,14 @@ pub fn forward_message(
             .get("messageId")
             .or_else(|| first.get("OriginalArrivalTime"))
             .or_else(|| first.get("originalArrivalTime"))
-            .and_then(|v| {
-                if v.is_null() || v.is_boolean() {
-                    None
-                } else if let Some(s) = v.as_str() {
-                    Some(s.to_string())
-                } else {
-                    Some(v.to_string())
-                }
-            });
+            .and_then(json_id_str);
         return Ok((inner_status as u16, msg_id));
     }
     let msg_id = parsed.and_then(|v| {
-        let oat = v
-            .get("messageId")
+        v.get("messageId")
             .or_else(|| v.get("OriginalArrivalTime"))
-            .or_else(|| v.get("originalArrivalTime"))?;
-        if oat.is_boolean() || oat.is_null() {
-            None
-        } else if let Some(s) = oat.as_str() {
-            Some(s.to_string())
-        } else {
-            Some(oat.to_string())
-        }
+            .or_else(|| v.get("originalArrivalTime"))
+            .and_then(json_id_str)
     });
     Ok((resp.status, msg_id))
 }
@@ -206,33 +206,12 @@ pub fn set_pinned(transport: &Transport, tok: &SkypeToken, target: &MessageRef, 
     Ok(resp.status)
 }
 
-pub fn set_saved(transport: &Transport, tok: &SkypeToken, target: &MessageRef, save: bool) -> Result<u16, LiveError> {
-    let conv_seg = percent_encode_conv(&target.conversation_id);
-    let root_id = target.thread_root.as_deref().unwrap_or(&target.message_id);
-    let root_seg = percent_encode_segment(root_id);
-    let url = format!(
-        "{}/users/ME/conversations/{conv_seg}/rcmetadata/{root_seg}",
-        chatsvc_base(transport, &tok.region)
-    );
-    let mid_val: Value = target
-        .message_id
-        .parse::<i64>()
-        .map(Value::from)
-        .unwrap_or_else(|_| Value::String(target.message_id.clone()));
-    let body = json!({
-        "s": if save { 1 } else { 0 },
-        "mid": mid_val,
-    });
-    let auth = auth_header(tok);
-    let resp = transport.request_json("PUT", &url, &[("Authentication", &auth)], Some(&body), &[&tok.token])?;
-    Ok(resp.status)
-}
-
-pub fn set_reminder(
+fn put_rcmetadata(
     transport: &Transport,
     tok: &SkypeToken,
     target: &MessageRef,
-    remind_at_ms: Option<i64>,
+    extra_key: &str,
+    extra_val: Value,
 ) -> Result<u16, LiveError> {
     let conv_seg = percent_encode_conv(&target.conversation_id);
     let root_id = target.thread_root.as_deref().unwrap_or(&target.message_id);
@@ -246,13 +225,34 @@ pub fn set_reminder(
         .parse::<i64>()
         .map(Value::from)
         .unwrap_or_else(|_| Value::String(target.message_id.clone()));
-    let body = match remind_at_ms {
-        Some(ms) => json!({ "r": ms, "mid": mid_val }),
-        None => json!({ "dr": true, "mid": mid_val }),
-    };
+    let mut body = serde_json::Map::new();
+    body.insert(extra_key.to_string(), extra_val);
+    body.insert("mid".to_string(), mid_val);
     let auth = auth_header(tok);
-    let resp = transport.request_json("PUT", &url, &[("Authentication", &auth)], Some(&body), &[&tok.token])?;
+    let resp = transport.request_json(
+        "PUT",
+        &url,
+        &[("Authentication", &auth)],
+        Some(&Value::Object(body)),
+        &[&tok.token],
+    )?;
     Ok(resp.status)
+}
+
+pub fn set_saved(transport: &Transport, tok: &SkypeToken, target: &MessageRef, save: bool) -> Result<u16, LiveError> {
+    put_rcmetadata(transport, tok, target, "s", json!(if save { 1 } else { 0 }))
+}
+
+pub fn set_reminder(
+    transport: &Transport,
+    tok: &SkypeToken,
+    target: &MessageRef,
+    remind_at_ms: Option<i64>,
+) -> Result<u16, LiveError> {
+    match remind_at_ms {
+        Some(ms) => put_rcmetadata(transport, tok, target, "r", json!(ms)),
+        None => put_rcmetadata(transport, tok, target, "dr", json!(true)),
+    }
 }
 
 fn build_draft_envelope(
@@ -306,27 +306,9 @@ pub fn create_draft(
                 .or_else(|| v.get("OriginalArrivalTime"))
                 .or_else(|| v.get("originalArrivalTime"))
                 .or_else(|| v.get("message").and_then(|m| m.get("id")))
-                .and_then(|x| {
-                    if x.is_null() || x.is_boolean() {
-                        None
-                    } else if let Some(s) = x.as_str() {
-                        Some(s.to_string())
-                    } else {
-                        Some(x.to_string())
-                    }
-                })
+                .and_then(json_id_str)
         })
-        .or_else(|| {
-            resp.location.as_deref().and_then(|loc| {
-                let clean = loc.split(['?', '#']).next().unwrap_or(loc);
-                clean
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(crate::live::cookies::urlencoding_decode)
-            })
-        });
+        .or_else(|| location_last_segment(resp.location.as_deref()));
     Ok((resp.status, draft_id))
 }
 
@@ -418,22 +400,10 @@ pub fn create_thread(
         Some(&payload),
         &[&tok.token],
     )?;
-    let thread_id = resp
-        .location
-        .as_deref()
-        .and_then(|loc| {
-            let clean = loc.split(['?', '#']).next().unwrap_or(loc);
-            clean
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(crate::live::cookies::urlencoding_decode)
-        })
-        .or_else(|| {
-            resp.json()
-                .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
-        });
+    let thread_id = location_last_segment(resp.location.as_deref()).or_else(|| {
+        resp.json()
+            .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
+    });
     Ok((resp.status, thread_id))
 }
 

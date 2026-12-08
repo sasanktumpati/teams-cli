@@ -205,7 +205,7 @@ pub fn run_diagnostics() -> Value {
             (Some(ok), _) => {
                 let age_mins = ok
                     .finished_at
-                    .map(|fin| (archive::now_ms() - fin).max(0) / 60_000)
+                    .map(|fin| (crate::timeutil::now_ms() - fin).max(0) / 60_000)
                     .unwrap_or(0);
                 CheckResult::pass("sync", format!("last successful sync {age_mins}m ago"))
             }
@@ -232,7 +232,7 @@ pub fn run_diagnostics() -> Value {
                 .metadata()
                 .ok()
                 .and_then(|m| m.modified().ok()?.duration_since(UNIX_EPOCH).ok())
-                .map(|d| (archive::now_ms() / 1000 - d.as_secs() as i64).max(0) / 3600)
+                .map(|d| (crate::timeutil::now_ms() / 1000 - d.as_secs() as i64).max(0) / 3600)
                 .unwrap_or(0);
             if age_h >= 48 {
                 CheckResult::fail(

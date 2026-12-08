@@ -350,7 +350,7 @@ pub enum Commands {
     )]
     Completions {
         #[arg(value_enum, help = "Target shell")]
-        shell: clap_complete::Shell,
+        shell: completions::Shell,
     },
 
     #[command(about = "Everything on one page: commands, flags, JSON shapes (for agents and scripts)")]
@@ -1580,7 +1580,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
             let q = query.join(" ");
-            let r = api::search_with_options(
+            let r = api::search(
                 &conn,
                 Some(&q),
                 chat.as_deref(),
@@ -2723,13 +2723,25 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
             chat,
             flags,
         } => run_message_react(&live, &principal, message, reaction, chat, flags, false),
-        MessageAction::Pin { message, chat, flags } => run_message_pin(&live, &principal, message, chat, flags, true),
-        MessageAction::Unpin { message, chat, flags } => {
-            run_message_pin(&live, &principal, message, chat, flags, false)
+        MessageAction::Pin { message, chat, flags } => {
+            run_message_toggle(&principal, message, chat, flags, ("pin", "Pinned"), |a, p, r| {
+                live.pin_message(a, p, r, true)
+            })
         }
-        MessageAction::Save { message, chat, flags } => run_message_save(&live, &principal, message, chat, flags, true),
+        MessageAction::Unpin { message, chat, flags } => {
+            run_message_toggle(&principal, message, chat, flags, ("unpin", "Unpinned"), |a, p, r| {
+                live.pin_message(a, p, r, false)
+            })
+        }
+        MessageAction::Save { message, chat, flags } => {
+            run_message_toggle(&principal, message, chat, flags, ("save", "Saved"), |a, p, r| {
+                live.save_message(a, p, r, true)
+            })
+        }
         MessageAction::Unsave { message, chat, flags } => {
-            run_message_save(&live, &principal, message, chat, flags, false)
+            run_message_toggle(&principal, message, chat, flags, ("unsave", "Unsaved"), |a, p, r| {
+                live.save_message(a, p, r, false)
+            })
         }
         MessageAction::Remind {
             message,
@@ -2839,17 +2851,17 @@ fn run_message_react(
     Ok(0)
 }
 
-fn run_message_pin(
-    live: &LiveService,
+fn run_message_toggle(
     principal: &Principal,
     message: String,
     chat: Option<String>,
     flags: LightWriteArgs,
-    pin: bool,
+    verbs: (&str, &str),
+    call: impl FnOnce(ArchiveSource<'_>, &Principal, MessageActionRequest) -> Result<Value, LiveError>,
 ) -> Result<i32, CliError> {
     let conn = open_optional_archive()?;
     let archive = conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
-    let res = live.pin_message(
+    let res = call(
         archive,
         principal,
         MessageActionRequest {
@@ -2857,63 +2869,21 @@ fn run_message_pin(
             message_id: message,
             dry_run: flags.dry_run,
         },
-        pin,
     )?;
     if flags.json {
         fmt::print_json(&res);
         return Ok(0);
     }
-    let verb = if pin { "Pinned" } else { "Unpinned" };
     if res["dryRun"].as_bool().unwrap_or(false) {
         println!(
             "[dry run] Would {} message {}.",
-            if pin { "pin" } else { "unpin" },
+            verbs.0,
             res["messageId"].as_str().unwrap_or("")
         );
     } else {
         println!(
-            "{verb} message {} in {}.",
-            res["messageId"].as_str().unwrap_or(""),
-            res["chatName"].as_str().unwrap_or("")
-        );
-    }
-    Ok(0)
-}
-
-fn run_message_save(
-    live: &LiveService,
-    principal: &Principal,
-    message: String,
-    chat: Option<String>,
-    flags: LightWriteArgs,
-    save: bool,
-) -> Result<i32, CliError> {
-    let conn = open_optional_archive()?;
-    let archive = conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
-    let res = live.save_message(
-        archive,
-        principal,
-        MessageActionRequest {
-            chat,
-            message_id: message,
-            dry_run: flags.dry_run,
-        },
-        save,
-    )?;
-    if flags.json {
-        fmt::print_json(&res);
-        return Ok(0);
-    }
-    let verb = if save { "Saved" } else { "Unsaved" };
-    if res["dryRun"].as_bool().unwrap_or(false) {
-        println!(
-            "[dry run] Would {} message {}.",
-            if save { "save" } else { "unsave" },
-            res["messageId"].as_str().unwrap_or("")
-        );
-    } else {
-        println!(
-            "{verb} message {} in {}.",
+            "{} message {} in {}.",
+            verbs.1,
             res["messageId"].as_str().unwrap_or(""),
             res["chatName"].as_str().unwrap_or("")
         );
@@ -3300,7 +3270,7 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
                 api::require_data(&c)?;
                 Some(c)
             };
-            let res = fetch::fetch_attachment_with_limit(
+            let res = fetch::fetch_attachment(
                 conn.as_ref(),
                 t_opt,
                 message.as_deref(),

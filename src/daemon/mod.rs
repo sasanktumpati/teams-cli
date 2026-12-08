@@ -330,7 +330,7 @@ fn dispatch_get(
                 api::as_bool(gs("allVersions")),
             ),
         },
-        "/v1/search" => api::search_with_options(
+        "/v1/search" => api::search(
             conn,
             Some(gs("query").unwrap_or("")),
             gs("chat"),
@@ -424,6 +424,29 @@ fn parse_target(target: &str) -> (String, HashMap<String, String>) {
             (p, map)
         }
         Err(_) => ("/".to_string(), HashMap::new()),
+    }
+}
+
+fn finish_handler(
+    req: HttpRequest,
+    method: &str,
+    path: &str,
+    outcome: std::thread::Result<Result<Value, LiveError>>,
+    to_file: bool,
+) {
+    match outcome {
+        Ok(Ok(val)) => send_json(req, 200, &val),
+        Ok(Err(err)) => send_live_error(req, &err),
+        Err(payload) => {
+            let what = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            log_line(to_file, "ERROR", &format!("handler panic on {method} {path}: {what}"));
+            let e = ApiError::with_status("internal", format!("panic: {what}"), 500);
+            send_json(req, 500, &e.to_json());
+        }
     }
 }
 
@@ -521,20 +544,7 @@ fn handle(
             live_routes::dispatch(live, pool, &principal, &method, &path, &q, &body, idempotency_key)
         }));
         drop(permit);
-        match outcome {
-            Ok(Ok(val)) => send_json(req, 200, &val),
-            Ok(Err(err)) => send_live_error(req, &err),
-            Err(payload) => {
-                let what = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
-                log_line(to_file, "ERROR", &format!("handler panic on {method} {path}: {what}"));
-                let e = ApiError::with_status("internal", format!("panic: {what}"), 500);
-                send_json(req, 500, &e.to_json());
-            }
-        }
+        finish_handler(req, &method, &path, outcome, to_file);
         return;
     }
 
@@ -547,20 +557,7 @@ fn handle(
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         route_archive(&method, &path, &q, pool, syncer, &principal)
     }));
-    match outcome {
-        Ok(Ok(body)) => send_json(req, 200, &body),
-        Ok(Err(err)) => send_live_error(req, &err),
-        Err(payload) => {
-            let what = payload
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            log_line(to_file, "ERROR", &format!("handler panic on {method} {path}: {what}"));
-            let e = ApiError::with_status("internal", format!("panic: {what}"), 500);
-            send_json(req, 500, &e.to_json());
-        }
-    }
+    finish_handler(req, &method, &path, outcome, to_file);
 }
 
 pub struct DaemonHandle {

@@ -192,12 +192,6 @@ pub fn get_keychain_aes_key() -> Result<[u8; 16], AuthError> {
     Ok(key)
 }
 
-pub fn clear_keychain_cache() {
-    if let Ok(mut guard) = DERIVED_KEY_CACHE.lock() {
-        *guard = None;
-    }
-}
-
 pub fn is_expired(expires_utc: i64, now_ts: f64) -> bool {
     if expires_utc <= 0 {
         return false;
@@ -447,10 +441,6 @@ pub fn is_login_host(host: Option<&str>) -> bool {
     h == "login.microsoftonline.com" || h == "login.live.com" || h.ends_with(".login.microsoftonline.com")
 }
 
-pub fn cookie_matches_host(host_key: &str, req_host: &str) -> bool {
-    domain_matches(host_key, req_host)
-}
-
 pub fn sharepoint_sibling_host(host: &str) -> Option<String> {
     let h = host.trim().to_ascii_lowercase();
     let h = h.trim_end_matches('.').trim_start_matches('.');
@@ -482,7 +472,7 @@ pub fn cookie_matches_sharepoint_sibling(cookie: &Cookie, req_host: &str) -> boo
     hk == sibling
 }
 
-fn domain_matches(host_key: &str, req_host: &str) -> bool {
+pub fn cookie_matches_host(host_key: &str, req_host: &str) -> bool {
     let req = req_host.trim().to_ascii_lowercase();
     let req = req.trim_end_matches('.');
     let hk = host_key.trim().to_ascii_lowercase();
@@ -532,7 +522,7 @@ pub fn build_cookie_header(cookies: &[Cookie], url_str: &str, now_opt: Option<f6
             if c.name == "SPOIDCRL" && c.value.trim().is_empty() {
                 return None;
             }
-            if domain_matches(&c.host_key, &host) {
+            if cookie_matches_host(&c.host_key, &host) {
                 Some((false, c))
             } else if cookie_matches_sharepoint_sibling(c, &host) {
                 Some((true, c))

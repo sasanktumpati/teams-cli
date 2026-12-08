@@ -97,6 +97,14 @@ pub fn log_dir() -> PathBuf {
     ensure_private_dir_once(p)
 }
 
+pub fn env_is_truthy(name: &str) -> bool {
+    let Ok(val) = env::var(name) else {
+        return false;
+    };
+    let trimmed = val.trim();
+    !trimmed.is_empty() && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+}
+
 pub fn port() -> u16 {
     env::var("TEAMS_CLI_PORT")
         .ok()

@@ -74,14 +74,11 @@ fn fake_session() -> Arc<SessionCache> {
             region: "amer".to_string(),
             expires_at: 4_000_000_000.0,
             skype_id: ME.to_string(),
-            tenant_id: "tenant-1".to_string(),
             display_name: "Me User".to_string(),
         }),
         bearer: Some(TeamsBearerToken {
             token: "fake-bearer-token-secret".to_string(),
-            audience: "https://api.spaces.skype.com".to_string(),
             expires_at: 4_000_000_000.0,
-            tenant_id: "tenant-1".to_string(),
         }),
         sharepoint: Some(SharePointSession {
             personal_host: "contoso-my.sharepoint.com".to_string(),

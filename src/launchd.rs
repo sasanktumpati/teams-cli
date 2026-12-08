@@ -119,21 +119,14 @@ pub fn install(interval: u64, port_opt: Option<u16>, allow_writes: bool) -> Resu
 }
 
 pub fn write_plist_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".teams-cli-plist-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    tmp.as_file_mut().write_all(contents.as_bytes())?;
-    tmp.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    if let Ok(d) = fs::File::open(parent) {
-        let _ = d.sync_all();
+    if !parent.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("parent directory does not exist: {}", parent.display()),
+        ));
     }
-    Ok(())
+    paths::atomic_write_bytes(path, contents.as_bytes(), 0o644)
 }
 
 fn bootstrap(path: &Path) -> Result<PathBuf, String> {

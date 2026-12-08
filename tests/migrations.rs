@@ -439,6 +439,7 @@ fn upgraded_archive_accepts_new_snapshots() {
         false,
         false,
         false,
+        false,
     )
     .unwrap();
     assert_eq!(hits["matched"], 1);

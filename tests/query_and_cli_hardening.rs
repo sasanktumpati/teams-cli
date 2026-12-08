@@ -94,6 +94,10 @@ fn open_archive_readonly_opens_an_existing_archive() {
     let c = api::open_archive_readonly().unwrap();
     let n: i64 = c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
     assert!(n > 0);
+    assert!(
+        c.execute("INSERT INTO meta (key, value) VALUES ('x', 'y')", [])
+            .is_err()
+    );
 }
 
 #[test]
@@ -116,30 +120,6 @@ fn cli_read_commands_without_an_archive_error_cleanly_and_create_nothing() {
             "{argv:?} created an empty archive"
         );
     }
-}
-
-#[test]
-fn daemon_without_an_archive_answers_json_errors_and_creates_nothing() {
-    let _g = env_lock();
-    let td = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("TEAMS_CLI_HOME", td.path());
-    }
-    let h = teams_cli::daemon::start(0, None, false).unwrap();
-    for path in ["/v1/status", "/v1/chats", "/v1/inbox"] {
-        let (status, body) = http_get(h.addr(), path);
-        assert!(status >= 400, "{path}: {status} {body}");
-        assert!(body["error"]["code"].is_string(), "{path}: {body}");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("No archive yet"),
-            "{path}: {body}"
-        );
-    }
-    h.shutdown();
-    assert!(!td.path().join("archive.sqlite3").exists());
 }
 
 #[test]
@@ -183,6 +163,7 @@ fn search_validates_sort() {
         false,
         false,
         false,
+        false,
     )
     .unwrap_err();
     assert_eq!((e.code.as_str(), e.status), ("bad_param", 400));
@@ -196,6 +177,7 @@ fn search_validates_sort() {
             None,
             10,
             sort,
+            false,
             false,
             false,
             false,
@@ -281,6 +263,7 @@ fn search_surfaces_real_sqlite_errors_as_500() {
         false,
         false,
         false,
+        false,
     )
     .unwrap_err();
     assert_eq!((e.code.as_str(), e.status), ("internal", 500), "{}", e.message);
@@ -302,6 +285,7 @@ fn search_with_history_surfaces_real_sqlite_errors_as_500() {
         false,
         true,
         false,
+        false,
     )
     .unwrap_err();
     assert_eq!((e.code.as_str(), e.status), ("internal", 500), "{}", e.message);
@@ -321,6 +305,7 @@ fn search_with_history_snippets_and_history_for_winners() {
         "recent",
         false,
         true,
+        false,
         false,
     )
     .unwrap();
@@ -349,6 +334,7 @@ fn search_with_history_snippets_and_history_for_winners() {
         false,
         true,
         false,
+        false,
     )
     .unwrap();
     let hit = &r["results"][0];
@@ -369,6 +355,7 @@ fn search_with_history_snippets_and_history_for_winners() {
         false,
         true,
         false,
+        false,
     )
     .unwrap();
     let plain = api::search(
@@ -380,6 +367,7 @@ fn search_with_history_snippets_and_history_for_winners() {
         None,
         2,
         "relevance",
+        false,
         false,
         false,
         false,
@@ -403,6 +391,7 @@ fn search_with_history_snippets_and_history_for_winners() {
         false,
         true,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(r["countOnly"], true);
@@ -788,21 +777,6 @@ fn agent_interval_label_handles_sub_minute_intervals() {
 }
 
 #[test]
-fn executor_app_contract() {
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("executor-app/index.ts")).unwrap();
-    assert!(src.contains("TEAMS_CLI_PORT"), "BASE port must be configurable");
-    assert!(src.contains("47613"), "default port kept");
-    assert!(src.contains(r#"k !== "since""#), "empty since must be forwarded");
-    assert!(src.contains("if (v === undefined) continue;"));
-    let chats_tool = src.find("chats: query(").unwrap();
-    let kind_line = &src[chats_tool..chats_tool + 600];
-    assert!(
-        kind_line.contains("chat | channel | meeting | team | community | system"),
-        "{kind_line}"
-    );
-}
-
-#[test]
 fn status_reports_backup_warnings_as_problems() {
     let (_g, _td, conn) = fixture();
     let before = teams_cli::query::api::status(&conn).unwrap();
@@ -846,7 +820,7 @@ fn search_exclusion_subject_weighting_snippets_and_has_attachments() {
     });
     teams_cli::storage::archive::apply_snapshot(&conn, &snapshot(vec![m_subj, m_body], vec![], vec![]), None).unwrap();
 
-    let rel = teams_cli::query::api::search_with_options(
+    let rel = teams_cli::query::api::search(
         &conn,
         Some("orion"),
         None,
@@ -872,7 +846,7 @@ fn search_exclusion_subject_weighting_snippets_and_has_attachments() {
     let m_or = msg(GROUP, "9003", ADA, "<p>alpha cherry note</p>", t(0.3), "Ada Lovelace");
     let m_or2 = msg(GROUP, "9004", ADA, "<p>beta clean note</p>", t(0.2), "Ada Lovelace");
     teams_cli::storage::archive::apply_snapshot(&conn, &snapshot(vec![m_or, m_or2], vec![], vec![]), None).unwrap();
-    let or_excl = teams_cli::query::api::search_with_options(
+    let or_excl = teams_cli::query::api::search(
         &conn,
         Some("alpha OR beta -cherry"),
         None,
@@ -890,7 +864,7 @@ fn search_exclusion_subject_weighting_snippets_and_has_attachments() {
     assert_eq!(or_excl["matched"], 1);
     assert_eq!(or_excl["results"][0]["id"], "9004");
 
-    let excl = teams_cli::query::api::search_with_options(
+    let excl = teams_cli::query::api::search(
         &conn,
         Some("orion -body"),
         None,
@@ -910,7 +884,7 @@ fn search_exclusion_subject_weighting_snippets_and_has_attachments() {
     let bad = teams_cli::query::api::fts_query("-onlynegated", true).unwrap_err();
     assert_eq!(bad.code, "bad_query");
 
-    let att_only = teams_cli::query::api::search_with_options(
+    let att_only = teams_cli::query::api::search(
         &conn,
         Some(""),
         None,

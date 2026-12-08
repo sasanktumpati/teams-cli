@@ -938,36 +938,6 @@ pub fn search(
     include_events: bool,
     include_history: bool,
     count_only: bool,
-) -> Result<Value, ApiError> {
-    search_with_options(
-        conn,
-        query,
-        chat,
-        sender,
-        since,
-        until,
-        limit,
-        sort,
-        include_events,
-        include_history,
-        count_only,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn search_with_options(
-    conn: &Connection,
-    query: Option<&str>,
-    chat: Option<&str>,
-    sender: Option<&str>,
-    since: Option<&str>,
-    until: Option<&str>,
-    limit: usize,
-    sort: &str,
-    include_events: bool,
-    include_history: bool,
-    count_only: bool,
     has_attachments: bool,
 ) -> Result<Value, ApiError> {
     if !SEARCH_SORTS.contains(&sort) {
@@ -1563,7 +1533,7 @@ pub fn matching_senders(conn: &Connection, sender: &str) -> Result<Vec<Value>, A
     Ok(rows)
 }
 
-fn file_type_ext(name: Option<&str>) -> Option<String> {
+pub(crate) fn file_type_ext(name: Option<&str>) -> Option<String> {
     let n = name?.trim_matches(|c| c == '.' || c == ' ');
     let (_, ext) = n.rsplit_once('.')?;
     let ext = ext.trim().to_ascii_lowercase();
@@ -2228,7 +2198,7 @@ pub fn status(conn: &Connection) -> Result<Value, ApiError> {
         })
         .collect();
     let free = paths::disk_free_bytes(&db_path);
-    let now = archive::now_ms();
+    let now = crate::timeutil::now_ms();
     let mut problems: Vec<String> = Vec::new();
     if ok.is_none() {
         problems.push("No successful sync yet. Run `teams sync`.".to_string());

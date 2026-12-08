@@ -66,7 +66,6 @@ pub struct ForwardSpec {
     pub conversation_id: String,
     pub chat_kind: String,
     pub sender_mri: String,
-    pub sender_name: String,
     pub arrived_at_ms: Option<i64>,
     pub content_html: String,
     pub text: String,
@@ -122,6 +121,14 @@ pub fn html_escape_text(s: &str) -> String {
         }
     }
     out
+}
+
+pub fn render_body(format: BodyFormat, text: &str) -> String {
+    match format {
+        BodyFormat::Plain => format_plain_html(text),
+        BodyFormat::Markdown => render_markdown_to_teams_html(text),
+        BodyFormat::Html => text.to_string(),
+    }
 }
 
 pub fn format_plain_html(text: &str) -> String {
@@ -431,11 +438,7 @@ pub fn compose_message(input: &ComposeInput) -> Result<ComposedPayload, LiveErro
             .collect();
         content.push_str(&format!("<p>{}</p>", spans.join(" ")));
     } else if has_text {
-        let mut body_html = match input.format {
-            BodyFormat::Plain => format_plain_html(&input.text),
-            BodyFormat::Markdown => render_markdown_to_teams_html(&input.text),
-            BodyFormat::Html => input.text.clone(),
-        };
+        let mut body_html = render_body(input.format, &input.text);
         if !input.mentions.is_empty() {
             let mut order: Vec<(usize, &MentionSpec)> = input.mentions.iter().enumerate().collect();
             order.sort_by(|(ia, a), (ib, b)| b.display_name.len().cmp(&a.display_name.len()).then(ia.cmp(ib)));

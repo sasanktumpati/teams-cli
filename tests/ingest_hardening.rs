@@ -1,3 +1,6 @@
+mod common;
+
+use common::env_lock;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -7,10 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use teams_cli::ingest::extract::{self, derive_name};
 use teams_cli::ingest::indexeddb::{IdbKey, TeamsCache};
-use teams_cli::ingest::leveldb::{self, KeyState};
 use teams_cli::ingest::render::html_to_text;
 use teams_cli::ingest::{sync, v8};
-use teams_cli::json_codec;
 use teams_cli::paths;
 
 fn push_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -382,21 +383,6 @@ fn idb_key_parse_rejects_deeply_nested_arrays() {
 }
 
 #[test]
-fn leveldb_records_are_ordered_by_seq_across_files() {
-    let src = source();
-    let k = data_key(1, 1, "k");
-    write_leveldb_log(&src.ldb.join("000003.log"), &[(k.clone(), b"new".to_vec(), 900, true)]);
-    write_ldb(&src.ldb.join("000007.ldb"), &[(k.clone(), b"old".to_vec(), 10, true)]);
-    write_ldb(&src.ldb.join("000009.ldb"), &[(k.clone(), Vec::new(), 5, false)]);
-    let recs = leveldb::read_all_records(&src.ldb).unwrap();
-    let seqs: Vec<u64> = recs.iter().map(|r| r.seq).collect();
-    assert_eq!(seqs, vec![5, 10, 900]);
-    assert_eq!(recs[0].state, KeyState::Deleted);
-    assert_eq!(recs[1].value, b"old");
-    assert_eq!(recs[2].value, b"new");
-}
-
-#[test]
 fn newer_records_win_regardless_of_file_number() {
     let src = source();
     let conv_db = db_name("conversation-manager");
@@ -656,21 +642,6 @@ fn derive_name_excludes_me_by_identity_not_display_name() {
 }
 
 #[test]
-fn canonical_sorted_json_orders_keys_deterministically() {
-    let v = json!({
-        "z": {"b": [{"d": 1, "c": 2.0}], "a": "é"},
-        "y": null,
-        "ä": [[], {}],
-        "B": true
-    });
-    assert_eq!(
-        json_codec::to_sorted(&v),
-        r#"{"B": true, "y": null, "z": {"a": "é", "b": [{"c": 2.0, "d": 1}]}, "ä": [[], {}]}"#
-    );
-    assert_eq!(json_codec::to_sorted(&json!(1.0)), "1.0");
-}
-
-#[test]
 fn stale_temp_dirs_are_cleaned_up() {
     let td = tempfile::tempdir().unwrap();
     let old = td.path().join("teams-cli-old");
@@ -696,15 +667,25 @@ fn stale_temp_dirs_are_cleaned_up() {
 
 #[test]
 fn missing_cache_is_not_retried() {
+    let _g = env_lock();
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", home.path());
+    }
     let td = tempfile::tempdir().unwrap();
     let t0 = Instant::now();
-    let err = sync::snapshot_source(td.path(), 4, 5).unwrap_err();
-    assert!(err.0.contains("Teams cache not found"), "{err}");
+    let err = sync::run_sync_with_retries(Some(td.path()), false, false, 4, 5).unwrap_err();
+    assert!(err.contains("Teams cache not found"), "{err}");
     assert!(t0.elapsed() < Duration::from_secs(2), "missing cache was retried");
 }
 
 #[test]
 fn torn_snapshot_on_final_attempt_fails_loudly() {
+    let _g = env_lock();
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", home.path());
+    }
     let src = source();
     write_leveldb_log(&src.ldb.join("000002.log"), &[db_meta(&db_name("profiles"), 1, 1)]);
     fs::write(src.ldb.join("000003.blob"), vec![0xAB; 8 * 1024 * 1024]).unwrap();
@@ -728,12 +709,12 @@ fn torn_snapshot_on_final_attempt_fails_loudly() {
     while !ready.load(Ordering::Acquire) {
         std::thread::yield_now();
     }
-    let res = sync::snapshot_source(&src.root, 2, 0);
+    let res = sync::run_sync_with_retries(Some(&src.root), false, false, 2, 0);
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
     let err = res.expect_err("a torn snapshot must not be accepted");
-    assert!(err.0.contains("consistent snapshot"), "{err}");
-    assert!(err.0.contains("during the copy"), "{err}");
+    assert!(err.contains("consistent snapshot"), "{err}");
+    assert!(err.contains("during the copy"), "{err}");
 }
 
 #[test]
@@ -810,6 +791,7 @@ fn links_and_mentions_are_scoped_to_their_blockquote_frame() {
 
 #[test]
 fn incremental_sync_applies_delta_skips_noise_and_falls_back_on_meta() {
+    let _g = env_lock();
     const GROUP: &str = "19:delta-room@thread.v2";
     let home = tempfile::tempdir().unwrap();
     unsafe {

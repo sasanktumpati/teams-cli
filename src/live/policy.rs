@@ -331,30 +331,13 @@ pub fn authorize(
                 "Daemon live writes are disabled. Reinstall with `teams daemon install --allow-writes` or run with `--allow-writes`.",
             ));
         }
-        if action == Action::CreateChat && global_allowlist().is_some() {
-            return Err(LiveError::forbidden(
-                "chat_not_allowed",
-                format!("Creating new conversations is blocked while {ALLOWLIST_ENV} is set."),
-            ));
-        }
-        if let Some(cid) = conversation_id
-            && action.is_write()
-            && !is_conversation_globally_allowed(cid)
-        {
-            return Err(LiveError::forbidden(
-                "chat_not_allowed",
-                format!("Conversation {} is not in {ALLOWLIST_ENV}.", Quoted(cid)),
-            ));
-        }
-        return Ok(());
-    }
-
-    if action.requires_cli_confirm() && !is_cli_writes_enabled() {
+    } else if action.requires_cli_confirm() && !is_cli_writes_enabled() {
         return Err(LiveError::forbidden(
             "writes_disabled",
             format!("Live writes are restricted. Set {ENABLE_WRITES_ENV}=1 to enable (or use --dry-run to preview)."),
         ));
     }
+
     if action == Action::CreateChat && global_allowlist().is_some() {
         return Err(LiveError::forbidden(
             "chat_not_allowed",

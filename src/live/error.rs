@@ -1,4 +1,3 @@
-use crate::query::api::ApiError;
 use crate::query::resolve::ResolveError;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -122,10 +121,6 @@ impl LiveError {
             err["details"] = (**d).clone();
         }
         json!({ "error": err })
-    }
-
-    pub fn to_api_error(&self) -> ApiError {
-        ApiError::with_status(self.code.as_ref(), self.message.clone(), self.http_status())
     }
 }
 

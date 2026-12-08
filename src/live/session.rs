@@ -23,7 +23,6 @@ pub struct SkypeToken {
     pub region: String,
     pub expires_at: f64,
     pub skype_id: String,
-    pub tenant_id: String,
     pub display_name: String,
 }
 
@@ -33,7 +32,6 @@ impl fmt::Debug for SkypeToken {
             .field("region", &self.region)
             .field("expires_at", &self.expires_at)
             .field("skype_id", &self.skype_id)
-            .field("tenant_id", &self.tenant_id)
             .field("display_name", &self.display_name)
             .finish()
     }
@@ -42,17 +40,13 @@ impl fmt::Debug for SkypeToken {
 #[derive(Clone)]
 pub struct TeamsBearerToken {
     pub token: String,
-    pub audience: String,
     pub expires_at: f64,
-    pub tenant_id: String,
 }
 
 impl fmt::Debug for TeamsBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TeamsBearerToken")
-            .field("audience", &self.audience)
             .field("expires_at", &self.expires_at)
-            .field("tenant_id", &self.tenant_id)
             .finish()
     }
 }
@@ -181,7 +175,6 @@ fn parse_skypetoken(raw_token: &str, now_ts: f64) -> Result<SkypeToken, (bool, A
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        tenant_id: payload.get("tid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         display_name: String::new(),
     })
 }
@@ -266,8 +259,7 @@ fn extract_teams_bearer(loaded: &[Cookie], now_ts: f64) -> Option<TeamsBearerTok
             if exp > 0.0 && exp <= now_ts {
                 continue;
             }
-            let aud = payload.get("aud").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let tid = payload.get("tid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let aud = payload.get("aud").and_then(|v| v.as_str()).unwrap_or("");
             let aud_lc = aud.to_ascii_lowercase();
             let non_teams_aud = !(aud_lc.contains("spaces.skype.com")
                 || aud_lc.contains("presence.teams.microsoft.com")
@@ -284,9 +276,7 @@ fn extract_teams_bearer(loaded: &[Cookie], now_ts: f64) -> Option<TeamsBearerTok
                     -exp,
                     TeamsBearerToken {
                         token: cand,
-                        audience: aud,
                         expires_at: exp,
-                        tenant_id: tid,
                     },
                 ));
             }
@@ -305,19 +295,21 @@ fn extract_sharepoint_session(loaded: &[Cookie], now_ts: f64) -> Option<SharePoi
         {
             continue;
         }
-        let host = c.host_key.trim_start_matches('.').to_ascii_lowercase();
-        if let Some(prefix) = host.strip_suffix("-my.sharepoint.com") {
-            if !prefix.is_empty() && !prefix.contains('.') && !prefix.ends_with("-admin") && !prefix.ends_with("-my") {
-                personal_host.get_or_insert_with(|| host.clone());
-                team_host.get_or_insert_with(|| format!("{prefix}.sharepoint.com"));
-            }
-        } else if let Some(prefix) = host.strip_suffix(".sharepoint.com")
-            && !prefix.is_empty()
-            && !prefix.contains('.')
-            && !prefix.ends_with("-admin")
-        {
-            team_host.get_or_insert_with(|| host.clone());
-            personal_host.get_or_insert_with(|| format!("{prefix}-my.sharepoint.com"));
+        let host = c
+            .host_key
+            .trim()
+            .trim_end_matches('.')
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let Some(sibling) = cookies::sharepoint_sibling_host(&host) else {
+            continue;
+        };
+        if host.ends_with("-my.sharepoint.com") {
+            personal_host.get_or_insert(host);
+            team_host.get_or_insert(sibling);
+        } else {
+            team_host.get_or_insert(host);
+            personal_host.get_or_insert(sibling);
         }
     }
     let personal_host = personal_host?;
@@ -512,10 +504,6 @@ impl SessionCache {
                 "Teams bearer token (authtoken) not found or expired. Open Microsoft Teams to refresh your session.",
             )
         })
-    }
-
-    pub fn sharepoint_session(&self) -> Result<SharePointSession, LiveError> {
-        self.sharepoint_session_for(false)
     }
 
     pub fn sharepoint_session_for(&self, is_channel: bool) -> Result<SharePointSession, LiveError> {

@@ -1,5 +1,5 @@
 use crate::formatters::Quoted;
-use crate::live::{cookies, local_onedrive, transport};
+use crate::live::{compose, cookies, local_onedrive, transport};
 use crate::paths;
 use crate::storage::db;
 use regex::Regex;
@@ -42,8 +42,6 @@ pub struct ResolvedAttachment {
     pub name: Option<String>,
     pub kind: String,
     pub message_id: Option<String>,
-    #[allow(dead_code)]
-    pub chat_id: Option<String>,
 }
 
 pub fn downloads_dir() -> PathBuf {
@@ -90,7 +88,6 @@ fn direct_url_attachment(url_str: &str) -> ResolvedAttachment {
         name: None,
         kind: kind.to_string(),
         message_id: None,
-        chat_id: None,
     }
 }
 
@@ -140,11 +137,10 @@ fn query_att_rows(
     let rows = stmt
         .query_map(params, |r| {
             Ok(ResolvedAttachment {
-                chat_id: r.get(1)?,
-                message_id: r.get(2)?,
-                kind: r.get(3)?,
-                name: r.get(4)?,
-                url: r.get(5)?,
+                message_id: r.get(0)?,
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                url: r.get(3)?,
             })
         })
         .map_err(|e| FetchError(e.to_string()))?
@@ -174,7 +170,7 @@ pub fn resolve_attachment(
     if lower.starts_with("https://") || lower.starts_with("http://") {
         let rows = query_att_rows(
             conn,
-            "SELECT a.id, a.conversation_id, a.message_id, a.kind, a.name, a.url \
+            "SELECT a.message_id, a.kind, a.name, a.url \
              FROM attachments a LEFT JOIN messages m ON m.conversation_id = a.conversation_id AND m.message_id = a.message_id \
              WHERE a.url = ? ORDER BY COALESCE(m.arrived_at, 0) DESC, a.id DESC LIMIT 1",
             &[&target_s],
@@ -189,13 +185,13 @@ pub fn resolve_attachment(
         let rows = if let Some((cid, mid)) = msg_id_s.rsplit_once('/') {
             query_att_rows(
                 conn,
-                "SELECT id, conversation_id, message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
+                "SELECT message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
                 &[&cid, &mid],
             )?
         } else {
             query_att_rows(
                 conn,
-                "SELECT id, conversation_id, message_id, kind, name, url FROM attachments WHERE message_id = ? ORDER BY id",
+                "SELECT message_id, kind, name, url FROM attachments WHERE message_id = ? ORDER BY id",
                 &[&msg_id_s],
             )?
         };
@@ -208,7 +204,7 @@ pub fn resolve_attachment(
     {
         let rows = query_att_rows(
             conn,
-            "SELECT id, conversation_id, message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
+            "SELECT message_id, kind, name, url FROM attachments WHERE conversation_id = ? AND message_id = ? ORDER BY id",
             &[&cid, &mid],
         )?;
         if !rows.is_empty() {
@@ -235,7 +231,7 @@ pub fn resolve_attachment(
     if target_s.chars().all(|c| c.is_ascii_digit()) {
         let rows = query_att_rows(
             conn,
-            "SELECT id, conversation_id, message_id, kind, name, url FROM attachments WHERE message_id = ? ORDER BY id",
+            "SELECT message_id, kind, name, url FROM attachments WHERE message_id = ? ORDER BY id",
             &[&target_s],
         )?;
         if !rows.is_empty() {
@@ -246,7 +242,7 @@ pub fn resolve_attachment(
     let pat = db::like_pattern(target_s);
     let rows = query_att_rows(
         conn,
-        "SELECT a.id, a.conversation_id, a.message_id, a.kind, a.name, a.url \
+        "SELECT a.message_id, a.kind, a.name, a.url \
          FROM attachments a JOIN messages m ON m.conversation_id = a.conversation_id AND m.message_id = a.message_id \
          WHERE a.name LIKE ? ESCAPE '\\' OR a.url LIKE ? ESCAPE '\\' \
          ORDER BY COALESCE(m.arrived_at, 0) DESC, a.id DESC",
@@ -522,38 +518,8 @@ fn resolve_dest(out: Option<&str>, filename: &str, msg_id: Option<&str>) -> Path
     p
 }
 
-fn guess_content_type(name: &str) -> &'static str {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "txt" => "text/plain",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        "zip" => "application/zip",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        _ => "application/octet-stream",
-    }
-}
-
-pub fn fetch_attachment(
-    conn: Option<&Connection>,
-    target: Option<&str>,
-    message_id: Option<&str>,
-    index: Option<usize>,
-    out: Option<&str>,
-    force_download: bool,
-) -> Result<Value, FetchError> {
-    fetch_attachment_with_limit(conn, target, message_id, index, out, force_download, DEFAULT_MAX_BYTES)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub fn fetch_attachment_with_limit(
+pub fn fetch_attachment(
     conn: Option<&Connection>,
     target: Option<&str>,
     message_id: Option<&str>,
@@ -582,7 +548,7 @@ pub fn fetch_attachment_with_limit(
             && let Some(od_path) = local_onedrive::find_onedrive_file(&lname, None)
         {
             let fname = od_path.file_name().unwrap().to_string_lossy().into_owned();
-            let ct = guess_content_type(&fname);
+            let ct = compose::guess_mime_from_filename(&fname);
             if out.is_none() {
                 let sz = od_path.metadata().map(|m| m.len()).unwrap_or(0);
                 return Ok(json!({

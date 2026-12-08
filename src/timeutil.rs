@@ -175,10 +175,6 @@ pub fn parse_when_at(value: Option<&str>, end: bool, now: &ZonedDateTime) -> Res
     Err(bad_time_msg(raw))
 }
 
-pub fn local_midnight_ms(day: Date) -> Option<i64> {
-    first_valid_local_ms(&local_tz(), day)
-}
-
 pub fn first_valid_local_ms(tz: &TimeZone, day: Date) -> Option<i64> {
     let midnight = day.at(0, 0, 0, 0);
     tz.to_ambiguous_zoned_datetime(midnight)

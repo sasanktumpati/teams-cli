@@ -42,10 +42,6 @@ impl From<rusqlite::Error> for ArchiveError {
     }
 }
 
-pub fn now_ms() -> i64 {
-    timeutil::now_ms()
-}
-
 pub fn connect(path: Option<&Path>) -> Result<Connection, ArchiveError> {
     let conn = db::connect_rw(path)?;
     migrations::migrate(&conn)?;
@@ -190,11 +186,6 @@ pub fn compress_bytes(raw: &[u8]) -> Vec<u8> {
 pub fn encode_record(data: &Value) -> Vec<u8> {
     let s = json_codec::to_compact(data);
     compress_bytes(s.as_bytes())
-}
-
-pub fn decode_record_bytes(raw: &[u8]) -> Result<Value, String> {
-    let mut scratch = Vec::new();
-    decode_record_bytes_into(raw, &mut scratch)
 }
 
 pub fn decode_record_bytes_into<T: serde::de::DeserializeOwned>(
@@ -699,7 +690,7 @@ fn apply_cache_with_seed(
     now_override: Option<i64>,
 ) -> Result<ApplyCacheResult, ApplyCacheError> {
     let incremental = seed.incremental;
-    let now = now_override.unwrap_or_else(now_ms);
+    let now = now_override.unwrap_or_else(timeutil::now_ms);
     let (has_member_table, has_mention_table, has_read_cols) =
         schema_capabilities(conn).map_err(ApplyCacheError::Archive)?;
     conn.execute_batch("BEGIN IMMEDIATE;")
@@ -754,7 +745,7 @@ pub fn apply_snapshot(
     snap: &Snapshot,
     now_override: Option<i64>,
 ) -> Result<BTreeMap<String, i64>, ArchiveError> {
-    let now = now_override.unwrap_or_else(now_ms);
+    let now = now_override.unwrap_or_else(timeutil::now_ms);
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
     let (has_member_table, has_mention_table, has_read_cols) = schema_capabilities(conn)?;
 
@@ -1348,8 +1339,6 @@ pub fn rerender(conn: &Connection, force: bool) -> Result<i64, ArchiveError> {
 
 #[derive(Debug, Clone)]
 pub struct SyncRun {
-    #[allow(dead_code)]
-    pub id: i64,
     pub started_at: i64,
     pub finished_at: Option<i64>,
     pub status: String,
@@ -1360,7 +1349,7 @@ pub struct SyncRun {
 pub fn start_run(conn: &Connection, source: &str) -> Result<i64, ArchiveError> {
     conn.execute(
         "INSERT INTO sync_runs (started_at, status, source) VALUES (?, 'running', ?)",
-        params![now_ms(), source],
+        params![timeutil::now_ms(), source],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -1375,13 +1364,13 @@ pub fn finish_run(
     let stats_s = stats.map(json_codec::to_compact).unwrap_or_else(|| "{}".to_string());
     conn.execute(
         "UPDATE sync_runs SET finished_at = ?, status = ?, stats = ?, message = ? WHERE id = ?",
-        params![now_ms(), status, stats_s, message, run_id],
+        params![timeutil::now_ms(), status, stats_s, message, run_id],
     )?;
     Ok(())
 }
 
 pub fn prune_old_sync_runs(conn: &Connection, retention_days: i64, keep_min: i64) -> Result<usize, ArchiveError> {
-    let cutoff = now_ms().saturating_sub(retention_days.max(1) * identity::DAY_MS);
+    let cutoff = timeutil::now_ms().saturating_sub(retention_days.max(1) * identity::DAY_MS);
     let keep = keep_min.max(1);
     let n = conn.execute(
         "DELETE FROM sync_runs \
@@ -1399,16 +1388,15 @@ pub fn last_run(conn: &Connection, ok_only: bool) -> Option<SyncRun> {
         "WHERE status != 'running'"
     };
     conn.query_row(
-        &format!("SELECT id, started_at, finished_at, status, COALESCE(stats, '{{}}'), message FROM sync_runs {where_sql} ORDER BY id DESC LIMIT 1"),
+        &format!("SELECT started_at, finished_at, status, COALESCE(stats, '{{}}'), message FROM sync_runs {where_sql} ORDER BY id DESC LIMIT 1"),
         [],
         |r| {
             Ok(SyncRun {
-                id: r.get(0)?,
-                started_at: r.get(1)?,
-                finished_at: r.get(2)?,
-                status: r.get(3)?,
-                stats: r.get(4)?,
-                message: r.get(5)?,
+                started_at: r.get(0)?,
+                finished_at: r.get(1)?,
+                status: r.get(2)?,
+                stats: r.get(3)?,
+                message: r.get(4)?,
             })
         },
     )

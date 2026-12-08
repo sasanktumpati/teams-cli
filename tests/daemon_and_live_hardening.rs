@@ -259,11 +259,19 @@ fn slow_requests_do_not_spawn_unbounded_threads_and_shutdown_drains() {
 #[test]
 fn handler_panics_are_logged_to_daemon_log_before_500() {
     let _g = env_lock();
-    let runner: SyncRunner = Arc::new(|_| panic!("boom-from-sync-runner"));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let runner: SyncRunner = Arc::new(move |_| {
+        if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            panic!("boom-from-sync-runner");
+        }
+        Ok(json!({"messages_new": 0}))
+    });
     let d = Daemon::start(Some(SyncConfig { runner, interval: None }), true);
     let (st, body) = req_with(d.addr(), "POST", "/v1/sync", &["Host: 127.0.0.1"]);
     assert_eq!(st, 500, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], "internal");
     assert!(
         v["error"]["message"]
             .as_str()
@@ -278,6 +286,7 @@ fn handler_panics_are_logged_to_daemon_log_before_500() {
         "{log}"
     );
     assert_eq!(req_with(d.addr(), "GET", "/health", &["Host: 127.0.0.1"]).0, 200);
+    assert_eq!(req_with(d.addr(), "POST", "/v1/sync", &["Host: 127.0.0.1"]).0, 200);
     drop(d);
 
     let runner2: SyncRunner = Arc::new(|_| panic!("second-home-panic"));
@@ -909,8 +918,7 @@ fn fetch_enforces_max_bytes_limit() {
         }
     });
     let url = format!("http://{addr}/big.bin");
-    let err =
-        teams_cli::live::fetch::fetch_attachment_with_limit(None, Some(&url), None, None, None, true, 128).unwrap_err();
+    let err = teams_cli::live::fetch::fetch_attachment(None, Some(&url), None, None, None, true, 128).unwrap_err();
     assert!(
         err.0.contains("exceeds limit") || err.0.contains("exceeded limit"),
         "{err}"

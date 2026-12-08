@@ -13,7 +13,7 @@ import {
   secrets,
   string,
 } from "apps";
-import type { AccountRequest, Infer } from "apps";
+import type { AccountRequest } from "apps";
 
 const DEFAULT_PORT = 47613;
 function configuredPort(): number {
@@ -845,5 +845,3 @@ export default defineApp({ app: { accounts: { archive: teamsArchive } } }, {
     },
   ),
 });
-
-export type MessageT = Infer<typeof Message>;

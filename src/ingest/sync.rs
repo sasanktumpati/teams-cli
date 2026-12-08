@@ -1,10 +1,11 @@
 use crate::identity;
-use crate::ingest::extract::{self, Snapshot};
+use crate::ingest::extract;
 use crate::ingest::indexeddb::{IncrementalOpen, TeamsCache};
 use crate::ingest::leveldb;
 use crate::ingest::{SourceError, SyncBusy};
 use crate::paths;
 use crate::storage::{archive, backups, db};
+use crate::timeutil;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -23,14 +24,6 @@ pub const FULL_SYNC_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const FULL_SYNC_ENV: &str = "TEAMS_CLI_FULL_SYNC";
 const INCREMENTAL_STATE_META_KEY: &str = "incremental_state";
 const FULL_SYNC_STARTED_META_KEY: &str = "last_full_sync_started_at";
-
-fn full_sync_forced_by_env() -> bool {
-    let Ok(v) = std::env::var(FULL_SYNC_ENV) else {
-        return false;
-    };
-    let t = v.trim();
-    !t.is_empty() && !matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,48 +134,6 @@ fn cache_missing_error(source: &Path) -> Option<SourceError> {
             ldb.display()
         )))
     }
-}
-
-fn take_snapshot(source: &Path, attempts: usize, wait_secs: u64) -> Result<(Snapshot, String), SourceError> {
-    let attempts = attempts.max(1);
-    for attempt in 1..=attempts {
-        if let Some(e) = cache_missing_error(source) {
-            return Err(e);
-        }
-        let before = source_fingerprint(source);
-        let check = || -> Result<(), SourceError> {
-            if source_fingerprint(source) != before {
-                return Err(SourceError(format!(
-                    "Teams wrote to its cache during the copy (attempt {attempt}/{attempts})"
-                )));
-            }
-            Ok(())
-        };
-        match TeamsCache::open(Some(source), Some(check)) {
-            Ok(mut cache) => {
-                let snap = extract::extract(&mut cache)?;
-                return Ok((snap, before));
-            }
-            Err(e) => {
-                if let Some(missing) = cache_missing_error(source) {
-                    return Err(missing);
-                }
-                if attempt == attempts {
-                    return Err(SourceError(format!(
-                        "Could not take a consistent snapshot of the Teams cache after {attempts} attempts: {}",
-                        e.0
-                    )));
-                }
-                let backoff = wait_secs.saturating_mul(1u64 << (attempt - 1).min(16));
-                thread::sleep(Duration::from_secs(backoff));
-            }
-        }
-    }
-    Err(SourceError("Failed to snapshot Teams cache".to_string()))
-}
-
-pub fn snapshot_source(source: &Path, attempts: usize, wait_secs: u64) -> Result<(Snapshot, String), SourceError> {
-    take_snapshot(source, attempts, wait_secs)
 }
 
 pub fn cleanup_stale_temp_dirs(tmp_root: &Path, max_age: Duration) -> usize {
@@ -482,6 +433,16 @@ fn has_meaningful_delta(merged: &BTreeMap<String, i64>) -> bool {
 }
 
 pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Value, String> {
+    run_sync_with_retries(source, notify, force, 4, 3)
+}
+
+pub fn run_sync_with_retries(
+    source: Option<&Path>,
+    notify: bool,
+    force: bool,
+    attempts: usize,
+    wait_secs: u64,
+) -> Result<Value, String> {
     let src = source.map(|p| p.to_path_buf()).unwrap_or_else(paths::source_dir);
     let _lock = acquire_sync_lock(120.0).map_err(|e| e.to_string())?;
     cleanup_stale_temp_dirs(&std::env::temp_dir(), Duration::from_secs(3600));
@@ -496,7 +457,7 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
             "skipped".to_string(),
             Value::String("Teams cache unchanged since last sync".to_string()),
         );
-        let _ = archive::set_meta(&conn, "last_checked_at", &archive::now_ms().to_string());
+        let _ = archive::set_meta(&conn, "last_checked_at", &timeutil::now_ms().to_string());
         if let Ok(n) = archive::rerender(&conn, false)
             && n > 0
         {
@@ -509,9 +470,9 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
         return Ok(Value::Object(stats));
     }
 
-    let now_before = archive::now_ms();
+    let now_before = timeutil::now_ms();
     let src_str = src.to_string_lossy().into_owned();
-    let inc_state = if !force && !full_sync_forced_by_env() && prev.is_some() {
+    let inc_state = if !force && !paths::env_is_truthy(FULL_SYNC_ENV) && prev.is_some() {
         load_incremental_state(&conn).filter(|st| {
             st.schema_version == archive::SCHEMA_VERSION
                 && st.render_version == extract::RENDER_VERSION
@@ -528,7 +489,7 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
             Ok(IncrementalOutcome::NoChanges { used_fp, next_state }) => {
                 save_incremental_state(&conn, &next_state)?;
                 archive::set_meta(&conn, "source_fingerprint", &used_fp).map_err(|e| e.to_string())?;
-                archive::set_meta(&conn, "last_checked_at", &archive::now_ms().to_string())
+                archive::set_meta(&conn, "last_checked_at", &timeutil::now_ms().to_string())
                     .map_err(|e| e.to_string())?;
                 let _ = db::wal_checkpoint(&conn, "TRUNCATE");
                 let mut stats = Map::new();
@@ -551,7 +512,7 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
             }) => {
                 save_incremental_state(&conn, &next_state)?;
                 archive::set_meta(&conn, "source_fingerprint", &used_fp).map_err(|e| e.to_string())?;
-                archive::set_meta(&conn, "last_checked_at", &archive::now_ms().to_string())
+                archive::set_meta(&conn, "last_checked_at", &timeutil::now_ms().to_string())
                     .map_err(|e| e.to_string())?;
                 let mut stats = Map::new();
                 if has_meaningful_delta(&applied.merged) {
@@ -583,11 +544,11 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
         }
     }
 
-    let full_started_at = archive::now_ms();
+    let full_started_at = timeutil::now_ms();
     let run_id = archive::start_run(&conn, &src_str).map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let res = (|| -> Result<Map<String, Value>, String> {
-        let out = sync_snapshot_into_archive(&conn, &src, full_started_at, 4, 3)?;
+        let out = sync_snapshot_into_archive(&conn, &src, full_started_at, attempts, wait_secs)?;
         db::optimize(&conn);
         let mut stats = Map::new();
         for (k, v) in out.applied.merged {
@@ -611,7 +572,7 @@ pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Valu
         archive::set_meta(&conn, FULL_SYNC_STARTED_META_KEY, &full_started_at.to_string())
             .map_err(|e| e.to_string())?;
         archive::set_meta(&conn, "source_fingerprint", &out.used_fp).map_err(|e| e.to_string())?;
-        archive::set_meta(&conn, "last_checked_at", &archive::now_ms().to_string()).map_err(|e| e.to_string())?;
+        archive::set_meta(&conn, "last_checked_at", &timeutil::now_ms().to_string()).map_err(|e| e.to_string())?;
         let _ = archive::prune_old_sync_runs(&conn, 90, 100);
         let _ = db::wal_checkpoint(&conn, "TRUNCATE");
         Ok(stats)
@@ -667,7 +628,7 @@ fn maybe_backup(conn: &rusqlite::Connection, stats: &mut Map<String, Value>, not
 fn notify_if_stale(conn: &rusqlite::Connection, err: &str) {
     if let Some(ok) = archive::last_run(conn, true)
         && let Some(fin) = ok.finished_at
-        && (archive::now_ms() - fin) < (NOTIFY_AFTER_HOURS * 3_600_000.0) as i64
+        && (timeutil::now_ms() - fin) < (NOTIFY_AFTER_HOURS * 3_600_000.0) as i64
     {
         return;
     }
@@ -684,7 +645,7 @@ fn notify_if_stale(conn: &rusqlite::Connection, err: &str) {
 fn notify_if_cache_stale(conn: &rusqlite::Connection) {
     if let Some(ok) = archive::last_run(conn, true)
         && let Some(fin) = ok.finished_at
-        && archive::now_ms() - fin > STALE_SOURCE_DAYS * identity::DAY_MS
+        && timeutil::now_ms() - fin > STALE_SOURCE_DAYS * identity::DAY_MS
     {
         send_notification(
             "stale-cache",

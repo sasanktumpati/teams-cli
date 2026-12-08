@@ -183,14 +183,6 @@ pub fn list_backups(dir: Option<&Path>) -> Vec<PathBuf> {
     found
 }
 
-pub fn compress_old_backups(dir: Option<&Path>) -> Result<usize, ArchiveError> {
-    let (count, warnings) = compress_old_backups_with_warnings(dir);
-    for w in &warnings {
-        eprintln!("teams-cli: {w}");
-    }
-    Ok(count)
-}
-
 pub fn compress_old_backups_with_warnings(dir: Option<&Path>) -> (usize, Vec<String>) {
     let mut count = 0;
     let mut warnings = Vec::new();

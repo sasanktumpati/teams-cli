@@ -9,8 +9,6 @@ use teams_cli::ingest::extract::{Conversation, Message, Person, RawRecord, Snaps
 use teams_cli::storage::archive;
 
 pub const ME_OID: &str = "aaaaaaaa-0000-0000-0000-000000000001";
-pub const ADA_OID: &str = "bbbbbbbb-0000-0000-0000-000000000002";
-pub const BOB_OID: &str = "cccccccc-0000-0000-0000-000000000003";
 pub const ME: &str = "8:orgid:aaaaaaaa-0000-0000-0000-000000000001";
 pub const ADA: &str = "8:orgid:bbbbbbbb-0000-0000-0000-000000000002";
 pub const BOB: &str = "8:orgid:cccccccc-0000-0000-0000-000000000003";
@@ -29,7 +27,7 @@ pub const PINNED_CHANNEL: &str = "channel-info-pane-manager/pinnedchannelmessage
 
 pub const HOUR: i64 = 3_600_000;
 
-pub static NOW: LazyLock<i64> = LazyLock::new(archive::now_ms);
+pub static NOW: LazyLock<i64> = LazyLock::new(teams_cli::timeutil::now_ms);
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 

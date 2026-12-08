@@ -6,9 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -338,28 +337,13 @@ pub fn install_binary_atomically(dest: &Path, bytes: &[u8]) -> Result<(), String
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("Destination '{}' has no parent directory.", dest.display()))?;
-    let mut rand_bytes = [0u8; 6];
-    getrandom::fill(&mut rand_bytes).map_err(|e| format!("Random suffix failed: {e}"))?;
-    let tmp = parent.join(format!(
-        ".teams-update-{}-{}.tmp",
-        std::process::id(),
-        hex::encode(rand_bytes)
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o755).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Could not stage updated binary in {}: {e}", parent.display()));
+    if !parent.is_dir() {
+        return Err(format!(
+            "Could not stage updated binary in {}: directory does not exist",
+            parent.display()
+        ));
     }
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Could not replace {}: {e}", dest.display()));
-    }
-    Ok(())
+    paths::atomic_write_bytes(dest, bytes, 0o755).map_err(|e| format!("Could not replace {}: {e}", dest.display()))
 }
 
 pub fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome, String> {
@@ -395,19 +379,8 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome, String> {
     Ok(outcome)
 }
 
-fn env_is_truthy(name: &str) -> bool {
-    let Ok(val) = env::var(name) else {
-        return false;
-    };
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-}
-
 pub fn update_check_disabled() -> bool {
-    env_is_truthy(NO_UPDATE_CHECK_ENV) || env_is_truthy("CI")
+    paths::env_is_truthy(NO_UPDATE_CHECK_ENV) || paths::env_is_truthy("CI")
 }
 
 pub fn now_unix_secs() -> u64 {

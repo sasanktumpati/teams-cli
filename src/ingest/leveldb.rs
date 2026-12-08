@@ -15,14 +15,6 @@ pub enum KeyState {
     Unknown,
 }
 
-#[derive(Debug, Clone)]
-pub struct Record {
-    pub user_key: Vec<u8>,
-    pub value: Vec<u8>,
-    pub seq: u64,
-    pub state: KeyState,
-}
-
 pub fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     let mut result = 0u64;
     let mut shift = 0u32;
@@ -353,18 +345,4 @@ pub fn for_each_record(dir: &Path, cb: impl FnMut(&[u8], &[u8], u64, KeyState)) 
     let files = list_data_files(dir)?;
     for_each_record_in_files(&files, cb);
     Ok(())
-}
-
-pub fn read_all_records(dir: &Path) -> Result<Vec<Record>, String> {
-    let mut out = Vec::with_capacity(65_536);
-    for_each_record(dir, |user_key, value, seq, state| {
-        out.push(Record {
-            user_key: user_key.to_vec(),
-            value: value.to_vec(),
-            seq,
-            state,
-        });
-    })?;
-    out.sort_by_key(|r| r.seq);
-    Ok(out)
 }

@@ -240,7 +240,7 @@ fn apply_migration(conn: &Connection, m: &Migration) -> Result<(), ArchiveError>
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at, app_version, duration_ms) \
              VALUES (?, ?, ?, ?, ?)",
-            params![m.version, m.name, archive::now_ms(), APP_VERSION, elapsed_ms],
+            params![m.version, m.name, crate::timeutil::now_ms(), APP_VERSION, elapsed_ms],
         )?;
     }
     Ok(())

@@ -46,11 +46,42 @@ fn stored_record_json_is_stable() {
     }
 }
 
+fn stable_view(source: &str, data: &Value) -> Value {
+    let volatile = teams_cli::ingest::extract::volatile_fields(source);
+    if volatile.is_empty() {
+        return data.clone();
+    }
+    let Some(obj) = data.as_object() else {
+        return data.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if volatile.contains(&k.as_str()) {
+            continue;
+        }
+        let nested_pfx = format!("{k}.");
+        if let Some(sub) = v.as_object()
+            && volatile.iter().any(|f| f.starts_with(&nested_pfx))
+        {
+            let mut sub_out = serde_json::Map::new();
+            for (kk, vv) in sub {
+                let full = format!("{k}.{kk}");
+                if !volatile.contains(&full.as_str()) {
+                    sub_out.insert(kk.clone(), vv.clone());
+                }
+            }
+            out.insert(k.clone(), Value::Object(sub_out));
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Value::Object(out)
+}
+
 #[test]
 fn streaming_record_hash_matches_stable_view_for_all_sources() {
     use serde_json::json;
     use sha2::{Digest, Sha256};
-    use teams_cli::ingest::extract::stable_view;
 
     let cases = [
         (
