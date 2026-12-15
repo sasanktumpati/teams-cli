@@ -160,7 +160,7 @@ impl SyncCoordinator {
 pub fn run_sync_subprocess(notify: bool) -> Result<Value, SyncFailure> {
     let exe = env::current_exe().map_err(|e| (500, "internal".into(), e.to_string()))?;
     let mut cmd = Command::new(exe);
-    cmd.args(["sync", "--json"]);
+    cmd.env("TEAMS_CLI_CALLER", "internal").args(["sync", "--json"]);
     if notify {
         cmd.arg("--notify");
     }
@@ -359,7 +359,7 @@ pub(crate) fn ensure_migrated_in_subprocess() {
     }
     if let Ok(exe) = env::current_exe() {
         let mut cmd = Command::new(exe);
-        cmd.args(["status", "--json"]);
+        cmd.env("TEAMS_CLI_CALLER", "internal").args(["status", "--json"]);
         let _ = paths::run_command_with_timeout(&mut cmd, MIGRATE_SUBPROCESS_TIMEOUT);
     }
 }

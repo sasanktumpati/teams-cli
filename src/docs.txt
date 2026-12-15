@@ -90,6 +90,8 @@ Commands
   teams meetings [--since T] [--until T] [--grep Q] [--recaps|--live] [-n|--limit N=50] [--json]
   teams sync [--source DIR] [--force] [--json]
   teams status [--json]
+  teams stats [--since 7d|today|DATE] [--errors] [--raw] [--json] | on [--raw] | off | reset
+    Local only, off by default. TEAMS_CLI_CALLER=agent|human labels calls. Raw arguments may contain private text.
   teams doctor [--json]
   teams daemon install [--interval SEC=60] [--port PORT] [--allow-writes] | uninstall | restart | status | logs [--lines N=50] [--follow] | run [--port PORT] [--interval SEC=60] [--no-sync] [--allow-writes] [--log-stderr]
   teams archive backup [--out PATH] | restore BACKUP [--yes] [--no-safety-backup] [--json] | verify [FILE] [--no-backups] [--json] | reindex | repair-people [--json] | migrations [--json]

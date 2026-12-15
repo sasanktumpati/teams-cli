@@ -175,6 +175,24 @@ teams debug trace off
 
 Each line records a timestamp, version, process and thread IDs, and a diagnostic event. Look for `session.load_error` versus `session.cached_error`, `session.missing`, `session.expired`, or a `live.response` / `download.response` status. `daemon.error` with `unauthorized` refers to the local API. Traces include command names, timings, error categories, retry delays and failed transfer byte counts, never arguments, raw error messages, URLs, headers, credentials, or content. Nothing is uploaded. Review the relevant lines before sharing.
 
+### Local usage statistics
+
+Statistics are independent of tracing and off by default. `teams stats on` records daily counts and total execution time by command, caller and outcome, without argument values. Set `TEAMS_CLI_CALLER=agent` in an agent's environment or `TEAMS_CLI_CALLER=human` in an interactive shell. Other calls are `unknown`; the CLI doesn't inspect parent processes.
+
+```sh
+teams stats on
+TEAMS_CLI_CALLER=agent teams search "project" --json
+teams stats --since 7d
+teams stats --errors --json
+teams stats off
+```
+
+`--since 7d` includes today and the previous six local calendar days. `--errors` counts failed calls only. Usage errors include parser failures such as unknown flags, missing arguments and unknown subcommands, plus bad input rejected after parsing. Other failures are counted separately. Background sync, migration probes, automatic update checks, shell completion requests, help/version output, trace controls and stats commands are excluded.
+
+**Optional argument history:** `teams stats on --raw` also keeps up to 100 recent argument lists for all callers, including invalid invocations. Inspect them explicitly with `teams stats --raw` or `teams stats --errors --raw --json`. These are arguments after shell expansion, not shell source, environment variables, stdin or output. Token commands, URLs, some credential-like arguments and calls over 4 KiB are skipped for history, but this is not complete redaction. Arguments can include private messages, names, paths or secrets. Use only when needed and don't share the raw report unreviewed.
+
+`teams stats on` returns to counts only. `teams stats off` stops collection without deleting existing data. `teams stats reset` clears both counters and history without changing the collection mode. Data stays in a separate private `stats.sqlite3` in the CLI home, outside the archive. No statistics are uploaded.
+
 ## Development
 
 ```sh

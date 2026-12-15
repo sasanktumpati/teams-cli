@@ -21,6 +21,7 @@ fn teams_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_teams"));
     cmd.args(args)
         .env("TEAMS_CLI_HOME", home)
+        .env_remove("TEAMS_CLI_CALLER")
         .env_remove("TEAMS_CLI_TRACE")
         .env_remove("TEAMS_CLI_ENABLE_WRITES")
         .env_remove("TEAMS_CLI_WRITE_ALLOWLIST")
@@ -49,6 +50,116 @@ fn teams_json(home: &Path, args: &[&str]) -> Value {
 fn home() -> (tempfile::TempDir, std::path::PathBuf) {
     let _g = env_lock();
     home_with_archive()
+}
+
+#[test]
+fn stats_are_opt_in_and_count_parse_failures_separately() {
+    let (_td, h) = home();
+    let path = h.join("stats.sqlite3");
+    let args = ["file", "fetch", "--private-option"];
+    let before = teams(&h, &args);
+    assert_eq!(before.code, 2);
+    assert_eq!(teams_json(&h, &["stats"])["mode"], "off");
+    assert!(!path.exists());
+    assert_eq!(teams_json(&h, &["stats", "on"])["mode"], "on");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let agent = [("TEAMS_CLI_CALLER", "agent")];
+    for _ in 0..2 {
+        let after = teams_env(&h, &args, &agent);
+        assert_eq!(after.code, before.code);
+        assert_eq!(after.err, before.err);
+    }
+    assert_eq!(teams_env(&h, &["msg", "show"], &agent).code, 2);
+    assert_eq!(teams(&h, &["file", "made-up-subcommand"]).code, 2);
+    assert_eq!(teams(&h, &["search", "private-query", "--json"]).code, 0);
+    assert_eq!(teams_env(&h, &["docs"], &[("TEAMS_CLI_CALLER", "human")]).code, 0);
+    assert_eq!(teams_env(&h, &["docs"], &[("TEAMS_CLI_CALLER", "internal")]).code, 0);
+    assert_eq!(teams(&h, &["--help"]).code, 0);
+    assert_eq!(teams(&h, &["--version"]).code, 0);
+    let report = teams_json(&h, &["stats", "--since", "7d", "--raw"]);
+    assert_eq!(report["calls"], 6, "{report}");
+    assert_eq!(report["errors"], 4);
+    assert_eq!(report["usageErrors"], 4);
+    assert_eq!(report["recent"], serde_json::json!([]));
+    let rows = report["commands"].as_array().unwrap();
+    assert_eq!(rows[0]["command"], "file fetch");
+    assert_eq!(rows[0]["caller"], "agent");
+    assert_eq!(rows[0]["outcomes"]["unknown_flag"], 2);
+    assert_eq!(rows[0]["errorRatePct"], 100.0);
+    assert!(rows.iter().any(|r| r["caller"] == "human" && r["command"] == "docs"));
+    assert!(rows.iter().any(|r| r["outcomes"]["missing_argument"] == 1));
+    assert!(rows.iter().any(|r| r["outcomes"]["unknown_subcommand"] == 1));
+    assert_eq!(teams_json(&h, &["stats", "--errors"])["calls"], 4);
+    assert_eq!(teams_json(&h, &["stats", "--since", "2099-01-01"])["calls"], 0);
+    assert_eq!(teams(&h, &["stats", "--since", "0d"]).code, 2);
+    let bytes = std::fs::read(&path).unwrap();
+    for needle in ["private-option", "private-query", "made-up-subcommand"] {
+        assert!(!bytes.windows(needle.len()).any(|b| b == needle.as_bytes()));
+    }
+}
+
+#[test]
+fn raw_stats_require_explicit_capture_and_display() {
+    let (_td, h) = home();
+    assert_eq!(teams_json(&h, &["stats", "on", "--raw"])["mode"], "raw");
+    let args = ["search", "two words", "--json"];
+    assert_eq!(teams(&h, &args).code, 0);
+    assert_eq!(teams(&h, &["search", "--typo=test"]).code, 2);
+    assert_eq!(teams(&h, &["token", "invalid", "sensitive"]).code, 2);
+    assert_eq!(teams(&h, &["search", "https://example.org/private", "--json"]).code, 0);
+    let counts = teams_json(&h, &["stats"]);
+    assert_eq!(counts["calls"], 4);
+    assert!(counts.get("recent").is_none());
+    assert!(!counts.to_string().contains("two words"));
+    let history = teams_json(&h, &["stats", "--raw"]);
+    assert_eq!(history["recent"].as_array().unwrap().len(), 2, "{history}");
+    assert_eq!(
+        history["recent"][1]["argv"],
+        serde_json::json!(["teams", "search", "two words", "--json"])
+    );
+    let errors = teams_json(&h, &["stats", "--errors", "--raw"]);
+    assert_eq!(errors["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(errors["recent"][0]["argv"][2], "--typo=test");
+    assert_eq!(teams(&h, &["stats", "on"]).code, 0);
+    assert_eq!(teams(&h, &["docs"]).code, 0);
+    assert_eq!(teams(&h, &["stats", "off"]).code, 0);
+    assert_eq!(teams(&h, &["docs"]).code, 0);
+    let stopped = teams_json(&h, &["stats", "--raw"]);
+    assert_eq!(stopped["calls"], 5);
+    assert_eq!(stopped["recent"], history["recent"]);
+    assert_eq!(teams(&h, &["stats", "reset"]).code, 0);
+    let reset = teams_json(&h, &["stats", "--raw"]);
+    assert_eq!(reset["calls"], 0);
+    assert_eq!(reset["mode"], "off");
+    assert_eq!(reset["recent"], serde_json::json!([]));
+}
+
+#[test]
+fn raw_stats_rotate_without_losing_counts_and_reject_symlinks() {
+    let td = tempfile::tempdir().unwrap();
+    let h = td.path();
+    let db_path = h.join("stats.sqlite3");
+    assert_eq!(teams(h, &["stats", "on", "--raw"]).code, 0);
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<100)
+         INSERT INTO recent(day,caller,outcome,argv)
+         SELECT '2000-01-01','agent','ok',json_array('teams',i) FROM rows;",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(teams(h, &["docs"]).code, 0);
+    let report = teams_json(h, &["stats", "--raw"]);
+    assert_eq!(report["calls"], 1);
+    let history = report["recent"].as_array().unwrap();
+    assert_eq!(history.len(), 100);
+    assert_eq!(history[0]["argv"][1], "docs");
+    assert_eq!(history[99]["argv"][1], 2);
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(db_path, other.path().join("stats.sqlite3")).unwrap();
+    assert_eq!(teams(other.path(), &["stats", "reset"]).code, 1);
+    assert_eq!(teams(other.path(), &["docs"]).code, 0);
+    assert_eq!(teams_json(h, &["stats"])["calls"], 1);
 }
 
 #[test]

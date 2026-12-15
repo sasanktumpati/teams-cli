@@ -58,11 +58,14 @@ pub fn source_dir() -> PathBuf {
 }
 
 pub fn home() -> PathBuf {
-    let p = match env::var_os("TEAMS_CLI_HOME") {
+    ensure_private_dir_once(home_path())
+}
+
+pub(crate) fn home_path() -> PathBuf {
+    match env::var_os("TEAMS_CLI_HOME") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => home_dir().join("Library/Application Support").join(APP),
-    };
-    ensure_private_dir_once(p)
+    }
 }
 
 pub fn archive_path() -> PathBuf {

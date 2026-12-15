@@ -5,12 +5,23 @@ use std::process::ExitCode;
 use teams_cli::{cli, formatters};
 
 fn main() -> ExitCode {
-    let mut matches = cli::Cli::command().get_matches();
+    let command = cli::Cli::command();
+    let stats = teams_cli::stats::Invocation::start(&command);
+    let parse_error = |e: clap::Error| -> ! {
+        if let Some(invocation) = &stats {
+            invocation.parse_error(&e);
+        }
+        e.exit()
+    };
+    let mut matches = command.try_get_matches().unwrap_or_else(|e| parse_error(e));
     let trace = teams_cli::trace::CommandTrace::start(&matches);
-    let parsed = cli::Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+    let parsed = cli::Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| parse_error(e));
     let notice_mode = parsed.command.update_notice_mode();
     let result = cli::run(parsed);
     trace.finish(&result);
+    if let Some(invocation) = stats {
+        invocation.finish(&result);
+    }
     match result {
         Ok(code) => {
             match notice_mode {

@@ -14,6 +14,7 @@ pub mod launchd;
 pub mod live;
 pub mod paths;
 pub mod query;
+pub mod stats;
 pub mod storage;
 pub mod timeutil;
 pub mod trace;

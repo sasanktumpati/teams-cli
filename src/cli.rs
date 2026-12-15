@@ -373,6 +373,32 @@ pub enum Commands {
         json: bool,
     },
 
+    #[command(
+        about = "Show or manage local CLI usage counts (off by default)",
+        after_help = "Use `teams stats on` for counters only. Set TEAMS_CLI_CALLER=agent or human to label calls. \
+                      `teams stats on --raw` also saves recent arguments locally, which may contain private text. \
+                      `teams stats off` stops collection; `teams stats reset` clears counts and history."
+    )]
+    Stats {
+        #[arg(value_parser = ["on", "off", "reset"])]
+        action: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "action",
+            help = "Include local calendar days starting with DATE, today or 7d"
+        )]
+        since: Option<String>,
+        #[arg(long, conflicts_with = "action", help = "Show only failed invocations")]
+        errors: bool,
+        #[arg(
+            long,
+            help = "With on: save up to 100 recent argument lists. With reports: show saved lists"
+        )]
+        raw: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+
     #[command(about = "Diagnose local setup: Teams cache permissions, archive, daemon, API auth, and backups")]
     Doctor {
         #[arg(long, help = "Output as JSON")]
@@ -1442,6 +1468,7 @@ impl Commands {
             | Commands::Meetings { json, .. }
             | Commands::Sync { json, .. }
             | Commands::Status { json }
+            | Commands::Stats { json, .. }
             | Commands::Doctor { json }
             | Commands::Update { json, .. }
             | Commands::Chats { json, .. }
@@ -1526,6 +1553,7 @@ impl Commands {
     pub fn update_notice_mode(&self) -> UpdateNoticeMode {
         match self {
             Commands::Docs
+            | Commands::Stats { .. }
             | Commands::Watch { .. }
             | Commands::Complete { .. }
             | Commands::Completions { .. }
@@ -1734,6 +1762,16 @@ fn load_media_paths(
 
 pub fn run(cli: Cli) -> Result<i32, CliError> {
     match cli.command {
+        Commands::Stats {
+            action,
+            since,
+            errors,
+            raw,
+            json,
+        } => {
+            crate::stats::run(action.as_deref(), since.as_deref(), errors, raw, json)?;
+            Ok(0)
+        }
         Commands::Docs => {
             print!("{}", docs_text());
             Ok(0)

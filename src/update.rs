@@ -553,7 +553,8 @@ pub fn spawn_background_check_if_due() -> bool {
         return false;
     };
     let mut cmd = Command::new(exe);
-    cmd.args(["update", "--background-check"])
+    cmd.env("TEAMS_CLI_CALLER", "internal")
+        .args(["update", "--background-check"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
