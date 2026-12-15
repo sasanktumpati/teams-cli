@@ -100,6 +100,31 @@ Add `--json` to commands for machine-readable output matching the HTTP API.
 
 Exit codes: `0` ok, `1` runtime/health/auth/policy error, `2` usage/parameter error.
 
+### Finding older attachments
+
+`teams sync` and `--sync` read the desktop cache, which may omit older messages. A recent successful sync does not establish complete history. `teams search`, `teams file list` and `teams msg list` report local archive matches only: even `matched: 0` with `truncated: false` doesn't rule out a message in Teams.
+
+If you know the chat, explicitly fetch history from Teams starting at or before the dates of interest, then repeat the lookup:
+
+```sh
+teams chat backfill "Project" --since 2026-01-01
+teams msg list "Project" --since 2026-01-01 --until 2026-02-01
+teams file list --chat "Project" --type zip --since 2026-01-01
+```
+
+If backfill reports truncation, rerun it with a larger `--max-pages` (default 20). `msg list --live` requests at most two pages. `--history` includes archived edits; it doesn't fetch older messages.
+
+### Downloading large files
+
+Downloads and local copies have no size limit by default. Use `--dry-run` to check the size and optionally set a per-file cap with `--max-bytes` (for example, 5 GiB):
+
+```sh
+teams file fetch --message 1795219003436 --dry-run
+teams file fetch --message 1795219003436 --max-bytes 5368709120 --out ~/Downloads/
+```
+
+An explicit limit also applies while streaming if the size is unknown. Disk space checks still apply without a limit. Each network read can wait up to 60 seconds; there's no overall download deadline. If a transfer stalls, the partial file is discarded and the destination is left untouched. Check the connection and rerun the same command to restart from the beginning.
+
 ## Local HTTP API & Scoped Tokens
 
 The background daemon (`teams daemon install`) listens on `http://127.0.0.1:47613` (`TEAMS_CLI_PORT` to override) and checks for cache changes every 60s.
@@ -134,6 +159,21 @@ teams archive backup --out ~/teams-backup.sqlite3.xz
 teams archive restore ~/teams-backup.sqlite3.xz --yes
 teams debug stores | dump | records
 ```
+
+### Troubleshooting intermittent errors
+
+Tracing is off by default. For one command, prefix it with `TEAMS_CLI_TRACE=1`. For intermittent issues, enable it across CLI invocations and the running daemon (both must be v0.5.2 or newer and use the same log directory):
+
+```sh
+teams debug trace on
+teams debug trace status
+# Reproduce the problem, then stop recording.
+teams debug trace off
+```
+
+`status` prints the path. The default is `~/Library/Logs/teams-cli/trace.jsonl` (`$TEAMS_CLI_HOME/logs/trace.jsonl` with a custom home). Read it locally with `tail -n 50 ~/Library/Logs/teams-cli/trace.jsonl`. Turning tracing off keeps the file for review; unset `TEAMS_CLI_TRACE` if exported. The private log rotates at about 2 MB with one backup (`trace.jsonl.1`).
+
+Each line records a timestamp, version, process and thread IDs, and a diagnostic event. Look for `session.load_error` versus `session.cached_error`, `session.missing`, `session.expired`, or a `live.response` / `download.response` status. `daemon.error` with `unauthorized` refers to the local API. Traces include command names, timings, error categories, retry delays and failed transfer byte counts, never arguments, raw error messages, URLs, headers, credentials, or content. Nothing is uploaded. Review the relevant lines before sharing.
 
 ## Development
 

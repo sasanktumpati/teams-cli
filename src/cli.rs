@@ -153,7 +153,7 @@ pub enum Commands {
         json: bool,
     },
 
-    #[command(about = "Full-text search across every archived message")]
+    #[command(about = "Full-text search of archived messages", after_help = fmt::ARCHIVE_HINT)]
     Search {
         #[arg(help = "Search words, \"exact phrase\", OR, NOT, or -exclude (optional when filters are set)")]
         query: Vec<String>,
@@ -351,7 +351,7 @@ pub enum Commands {
         json: bool,
     },
 
-    #[command(about = "Copy new messages from the Teams cache into the archive")]
+    #[command(about = "Copy messages from the local Teams cache into the archive", after_help = fmt::ARCHIVE_HINT)]
     Sync {
         #[arg(
             long,
@@ -415,7 +415,7 @@ pub enum Commands {
         background_check: bool,
     },
 
-    #[command(about = "Inspect raw archived records and the live Teams IndexedDB cache")]
+    #[command(about = "Manage diagnostic tracing or inspect the archive and desktop cache")]
     Debug {
         #[command(subcommand)]
         action: DebugAction,
@@ -607,7 +607,7 @@ pub enum ChatAction {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
-    #[command(about = "Export a chat as Markdown (whole history by default)")]
+    #[command(about = "Export a chat as Markdown (all archived history by default)", after_help = fmt::ARCHIVE_HINT)]
     Export {
         #[arg(help = "Chat name fragment or conversation id")]
         chat: String,
@@ -696,7 +696,7 @@ pub enum ChatAction {
 
 #[derive(Subcommand)]
 pub enum MessageAction {
-    #[command(about = "Read archived messages in a chat, or around one message")]
+    #[command(about = "Read archived messages in a chat, or around one message", after_help = fmt::ARCHIVE_HINT)]
     List {
         #[arg(help = "Chat name fragment or conversation id")]
         chat: Option<String>,
@@ -729,7 +729,10 @@ pub enum MessageAction {
         limit: usize,
         #[arg(long, help = "Abbreviate long URLs and attachment links in text output")]
         compact: bool,
-        #[arg(long, help = "Fetch latest messages from Teams API into archive before listing")]
+        #[arg(
+            long,
+            help = "Fetch up to two recent pages from Teams into the archive before listing"
+        )]
         live: bool,
         #[arg(long, help = "Sync from Teams cache before listing")]
         sync: bool,
@@ -995,7 +998,7 @@ pub enum MessageAction {
 
 #[derive(Subcommand)]
 pub enum FileAction {
-    #[command(about = "List files, images and links shared in messages")]
+    #[command(about = "List files, images and links in archived messages", after_help = fmt::ARCHIVE_HINT)]
     List {
         #[arg(help = "Filter by file name or URL substring")]
         query: Vec<String>,
@@ -1025,7 +1028,11 @@ pub enum FileAction {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
-    #[command(about = "Download one or more shared files or pasted images on demand")]
+    #[command(
+        about = "Download one or more shared files or pasted images on demand",
+        after_help = "Downloads time out after 60 seconds without network data, not after 60 seconds total. \
+                      Use --dry-run to check the size. Set --max-bytes only if you want a per-file limit."
+    )]
     Fetch {
         #[arg(help = "One or more attachment URLs, message ids, or filename queries")]
         target: Vec<String>,
@@ -1054,7 +1061,7 @@ pub enum FileAction {
         #[arg(
             long,
             default_value_t = fetch::DEFAULT_MAX_BYTES,
-            help = "Maximum allowed download size in bytes (default 2 GiB, 0 = unlimited)"
+            help = "Optional per-file byte limit for downloads and copies (0 = unlimited)"
         )]
         max_bytes: u64,
         #[arg(long, help = "Output as JSON")]
@@ -1376,6 +1383,11 @@ pub enum ArchiveAction {
 
 #[derive(Subcommand)]
 pub enum DebugAction {
+    #[command(about = "Turn private CLI and daemon tracing on or off, or show the local trace path")]
+    Trace {
+        #[arg(default_value = "status", value_parser = ["on", "off", "status"])]
+        mode: String,
+    },
     #[command(about = "Raw Teams records kept in the archive")]
     Records {
         #[arg(help = "Raw store source name (omit to list available sources)")]
@@ -2021,6 +2033,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
                 fmt::print_json(&r);
                 return Ok(0);
             }
+            fmt::note_empty_archive_result(&r);
             if count {
                 println!("{}", r["matched"]);
                 fmt::note_senders(r.get("senders"), sender.as_deref());
@@ -2050,7 +2063,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             } else {
                 ""
             };
-            println!("\n# {} of {} {noun}{hint}", results.len(), r["matched"]);
+            println!("\n# {} of {} {noun} in the archive{hint}", results.len(), r["matched"]);
             fmt::note_senders(r.get("senders"), sender.as_deref());
             Ok(0)
         }
@@ -3209,8 +3222,9 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                 }
                 return Ok(0);
             }
+            fmt::note_empty_archive_result(&r);
             println!(
-                "# {}  ({}, showing {} of {})\n",
+                "# {}  ({}, showing {} of {} archived messages)\n",
                 c["name"].as_str().unwrap_or(""),
                 c["kind"].as_str().unwrap_or(""),
                 msgs.len(),
@@ -4160,7 +4174,8 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
             } else {
                 ""
             };
-            println!("\n# {} of {} files{hint}", atts.len(), r["matched"]);
+            println!("\n# {} of {} files in the archive{hint}", atts.len(), r["matched"]);
+            fmt::note_empty_archive_result(&r);
             fmt::note_senders(r.get("senders"), sender.as_deref());
             Ok(0)
         }
@@ -4272,6 +4287,15 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
                     res["contentType"].as_str().unwrap_or(""),
                     res["source"].as_str().unwrap_or("")
                 );
+                if dry_run
+                    && max_bytes > 0
+                    && (res["source"] == "download" || effective_out.is_some())
+                    && let Some(size) = res["sizeBytes"].as_u64().filter(|&size| size > max_bytes)
+                {
+                    eprintln!(
+                        "# Exceeds the {max_bytes}-byte limit. If expected, rerun without --dry-run and with --max-bytes {size}."
+                    );
+                }
             }
             Ok(0)
         }
@@ -4793,6 +4817,10 @@ fn run_token(action: TokenAction) -> Result<i32, CliError> {
 
 fn run_debug(action: DebugAction) -> Result<i32, CliError> {
     match action {
+        DebugAction::Trace { mode } => {
+            crate::trace::configure(&mode).map_err(|e| CliError::Runtime(format!("Cannot configure tracing: {e}")))?;
+            Ok(0)
+        }
         DebugAction::Records {
             source,
             key,

@@ -5,7 +5,10 @@ Conventions
   Chats (--chat, chat export/members/backfill, msg list/threads/send) & people (--from, --mention) accept a name fragment, email, or id.
   Messages on show and live actions accept numeric MSG_ID or chatId/msgId (use --chat if a numeric id collides).
   Times (--since/--until): 30m 12h 7d 2w today yesterday 14:30 2026-11-01 2026-11-01T14:00 (local); --since all clears default windows.
-  -n / --limit 0 = unlimited; "matched" is total count, "truncated": true means more exist.
+  -n / --limit 0 = unlimited; "matched" counts archive matches; "truncated": true means more local matches.
+  sync/--sync reads the desktop cache only. Empty search, file list or msg list results don't rule out older history.
+  Try `teams chat backfill CHAT --since DATE` (live), raise --max-pages if truncated, then repeat the query.
+  file fetch: --dry-run checks size; --max-bytes is optional (0 = unlimited). Timeout: 60s per network read.
   Search: prefix words, "exact phrase", OR, NOT, -exclude / -"phrase"; omit query (or pass "*") with filters; --relevance weights subject > body.
   Exit codes: 0 ok, 1 runtime/archive/auth/policy error, 2 bad input. Errors go to stderr.
 
@@ -93,6 +96,7 @@ Commands
   teams token create NAME [--scope S,...] [--chats CHAT,...] [--expires T] [--json] | list [--include-expired] [--json] | revoke TARGET [--json] | prune [--json]
   teams update [--check] [--version TAG] [--force] [--json]
   teams debug records [SOURCE] [--key KEY] [--since T] [--all-versions] [-n|--limit N=50] [--json] | stores | dump DB STORE
+  teams debug trace [on|off|status] (local CLI/daemon diagnostics; TEAMS_CLI_TRACE=1 for one command)
   teams completions bash|zsh|fish|elvish|powershell
 
 Env

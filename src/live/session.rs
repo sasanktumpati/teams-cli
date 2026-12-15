@@ -458,6 +458,7 @@ impl SessionCache {
             let elapsed = at.elapsed();
             if elapsed < Duration::from_secs(NEGATIVE_CACHE_SECS) {
                 let wait = NEGATIVE_CACHE_SECS.saturating_sub(elapsed.as_secs()).max(1);
+                crate::trace::note("session.cached_error");
                 return Err(LiveError::auth_unavailable(msg.clone(), wait));
             }
         }
@@ -476,6 +477,7 @@ impl SessionCache {
             }
             Err(e) => {
                 g.last_error = Some((Instant::now(), e.0.clone()));
+                crate::trace::note("session.load_error");
                 Err(LiveError::auth_unavailable(e.0, NEGATIVE_CACHE_SECS))
             }
         }
@@ -487,10 +489,12 @@ impl SessionCache {
             return Ok(tok);
         }
         if s.expired_skypetoken_seen {
+            crate::trace::note("session.expired");
             return Err(LiveError::session_expired(
                 "Teams session token has expired. Open Microsoft Teams to refresh your session, then try again.",
             ));
         }
+        crate::trace::note("session.missing");
         Err(LiveError::auth(
             "Teams session token (skypetoken_asm) not found. Open Microsoft Teams and sign in, then try again.",
         ))
@@ -502,6 +506,7 @@ impl SessionCache {
             s = self.get_session_with_max_age(self.missing_credential_retry)?;
         }
         s.bearer.ok_or_else(|| {
+            crate::trace::note("session.bearer_unavailable");
             LiveError::auth(
                 "Teams bearer token (authtoken) not found or expired. Open Microsoft Teams to refresh your session.",
             )
@@ -521,6 +526,7 @@ impl SessionCache {
             s = self.get_session_with_max_age(self.missing_credential_retry)?;
         }
         s.sharepoint.ok_or_else(|| {
+            crate::trace::note("session.sharepoint_unavailable");
             LiveError::auth(
                 "SharePoint/OneDrive session cookie (SPOIDCRL) not found. Open Microsoft Teams and view a file or chat, then try again.",
             )

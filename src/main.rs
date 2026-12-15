@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use std::process::ExitCode;
 use teams_cli::{cli, formatters};
 
 fn main() -> ExitCode {
-    let parsed = cli::Cli::parse();
+    let mut matches = cli::Cli::command().get_matches();
+    let trace = teams_cli::trace::CommandTrace::start(&matches);
+    let parsed = cli::Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     let notice_mode = parsed.command.update_notice_mode();
-    match cli::run(parsed) {
+    let result = cli::run(parsed);
+    trace.finish(&result);
+    match result {
         Ok(code) => {
             match notice_mode {
                 cli::UpdateNoticeMode::Full => teams_cli::update::maybe_print_update_notice(true),

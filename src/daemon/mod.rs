@@ -136,6 +136,14 @@ pub fn since_param<'a>(q: &'a HashMap<String, String>, default: Option<&'a str>)
 }
 
 fn send_json_with_headers(req: HttpRequest, status: u16, extra: &[(&str, &str)], body: &Value) {
+    if status >= 400 {
+        let retry = extra
+            .iter()
+            .find(|(k, _)| *k == "Retry-After")
+            .and_then(|(_, v)| v.parse().ok());
+        let code = body["error"]["code"].as_str().unwrap_or_default();
+        crate::trace::failure("daemon.error", status, code, retry);
+    }
     let data = json_codec::to_string(body).into_bytes();
     let srv = format!("teams-cli/{VERSION}");
     let mut headers = vec![

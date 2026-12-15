@@ -21,6 +21,7 @@ fn teams_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_teams"));
     cmd.args(args)
         .env("TEAMS_CLI_HOME", home)
+        .env_remove("TEAMS_CLI_TRACE")
         .env_remove("TEAMS_CLI_ENABLE_WRITES")
         .env_remove("TEAMS_CLI_WRITE_ALLOWLIST")
         .env("TEAMS_CLI_SOURCE", home.join("no-teams-cache"))
@@ -174,6 +175,146 @@ fn search_count_and_history() {
     assert_eq!(o.code, 0);
     assert!(o.out.contains("(matched earlier version)") && o.out.contains("earlier version"));
     assert!(o.out.contains("budget draft v1") && o.out.contains("final numbers"));
+}
+
+#[test]
+fn missing_history_suggests_live_backfill_only_in_text() {
+    let (_td, h) = home();
+    let queries: &[(&[&str], &str)] = &[
+        (&["search", "samplebundle"], "results"),
+        (&["file", "list", "samplebundle.zip"], "attachments"),
+        (
+            &["msg", "list", GROUP, "--since", "2001-01-01", "--until", "2001-01-02"],
+            "messages",
+        ),
+    ];
+    for &(args, field) in queries {
+        let o = teams(&h, args);
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert!(
+            o.err.contains("local archive") && o.err.contains("teams chat backfill <chat> --since <date>"),
+            "{}",
+            o.err
+        );
+        let json = teams(&h, &[args, &["--json"]].concat());
+        assert_eq!(json.code, 0, "{}", json.err);
+        assert!(json.err.is_empty(), "{}", json.err);
+        let result: Value = serde_json::from_str(&json.out).unwrap();
+        assert_eq!(result["matched"], 0);
+        assert_eq!(result["truncated"], false);
+        assert!(result[field].as_array().unwrap().is_empty());
+        assert!(!json.out.contains("backfill"));
+    }
+    let count = teams(&h, &["search", "samplebundle", "--count"]);
+    assert_eq!(count.out.trim(), "0");
+    let missing = teams(&h, &["file", "fetch", "--message", "978307200000", "--dry-run"]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.err.contains("teams chat backfill"), "{}", missing.err);
+
+    let mut historical = msg(GROUP, "978307200000", ADA, "samplebundle", 978_307_200_000, "Ada");
+    historical.attachments.push(teams_cli::ingest::extract::Attachment {
+        kind: "file".into(),
+        name: "samplebundle.zip".into(),
+        url: "https://example.invalid/samplebundle.zip".into(),
+    });
+    let conn = teams_cli::storage::archive::connect(Some(&h.join("archive.sqlite3"))).unwrap();
+    teams_cli::storage::archive::apply_snapshot(&conn, &snapshot(vec![historical], vec![], vec![]), None).unwrap();
+    for &(args, _) in queries {
+        let o = teams(&h, args);
+        assert_eq!(o.code, 0, "{}", o.err);
+        assert!(o.out.contains("samplebundle"), "{}", o.out);
+        assert!(!o.err.contains("backfill"), "{}", o.err);
+    }
+}
+
+#[test]
+fn archive_and_download_help_explain_limits() {
+    let td = tempfile::tempdir().unwrap();
+    for args in [
+        &["sync", "--help"][..],
+        &["search", "--help"],
+        &["msg", "list", "--help"],
+        &["file", "list", "--help"],
+    ] {
+        let o = teams(td.path(), args);
+        assert!(
+            o.out.contains("cache sync") && o.out.contains("teams chat backfill"),
+            "{}",
+            o.out
+        );
+    }
+    let fetch = teams(td.path(), &["file", "fetch", "--help"]);
+    assert!(fetch.out.contains("without network data"), "{}", fetch.out);
+    assert!(
+        fetch.out.contains("0 = unlimited") && fetch.out.contains("[default: 0]"),
+        "{}",
+        fetch.out
+    );
+}
+
+#[test]
+fn tracing_is_opt_in_private_and_does_not_change_output() {
+    let (_td, h) = home();
+    let path = h.join("logs/trace.jsonl");
+    let args = ["search", "private-chat-name", "--json"];
+    let baseline = teams(&h, &args);
+    assert_eq!(baseline.code, 0);
+    assert!(!path.exists());
+    let traced = teams_env(&h, &args, &[("TEAMS_CLI_TRACE", "1")]);
+    assert_eq!(
+        (traced.code, traced.out, traced.err),
+        (baseline.code, baseline.out, baseline.err)
+    );
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(!content.contains("private-chat-name"));
+    let events: Vec<Value> = content.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(events[0]["command"], "search");
+    assert_eq!(events[1]["exit"], 0);
+    assert!(events[1]["elapsed_ms"].is_number());
+    let failed = teams(&h, &["people", "nobody-here"]);
+    assert_eq!(failed.code, 2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    assert_eq!(teams(&h, &["debug", "trace", "on"]).code, 0);
+    assert!(teams(&h, &["debug", "trace"]).out.contains("Persistent tracing: on"));
+    let error = teams(&h, &["people", "nobody-here"]);
+    assert_eq!((error.code, error.err), (failed.code, failed.err));
+    assert_eq!(teams(&h, &["debug", "trace", "off"]).code, 0);
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert!(log.contains("cli.api_error") && !log.contains("nobody-here"), "{log}");
+    assert!(teams(&h, &["debug", "trace"]).out.contains("Persistent tracing: off"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), log);
+}
+
+#[test]
+fn trace_records_download_rejection_without_url_or_error_text() {
+    let td = tempfile::tempdir().unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/private-file?sig=private-value", server.server_addr());
+    let worker = std::thread::spawn(move || {
+        let req = server
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        req.respond(tiny_http::Response::empty(403)).unwrap();
+    });
+    let o = teams_env(
+        td.path(),
+        &["file", "fetch", &url, "--force-download"],
+        &[("TEAMS_CLI_TRACE", "1")],
+    );
+    worker.join().unwrap();
+    assert_eq!(o.code, 1, "{}", o.err);
+    let log = std::fs::read_to_string(td.path().join("logs/trace.jsonl")).unwrap();
+    assert!(!log.contains("private-") && !log.contains("http://") && !log.contains("Authentication failed"));
+    let events: Vec<Value> = log.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(events[0]["command"], "file fetch");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "download.response" && e["status"] == 403)
+    );
+    assert_eq!(events.last().unwrap()["exit"], 1);
 }
 
 #[test]

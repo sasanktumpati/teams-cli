@@ -126,6 +126,15 @@ pub fn print_more(r: &Value, key: &str, noun: &str) {
     println!("\n# {shown} of {matched} {noun}{hint}");
 }
 
+pub(crate) const ARCHIVE_HINT: &str = "The local archive can have gaps even after a successful Teams cache sync. \
+    For older history, try `teams chat backfill <chat> --since <date>` (live), then repeat the lookup.";
+
+pub(crate) fn note_empty_archive_result(result: &Value) {
+    if result["matched"] == 0 {
+        eprintln!("# {ARCHIVE_HINT}");
+    }
+}
+
 pub fn note_senders(senders: Option<&Value>, asked: Option<&str>) {
     let Some(arr) = senders.and_then(|v| v.as_array()) else {
         return;

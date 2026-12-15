@@ -16,6 +16,7 @@ pub mod paths;
 pub mod query;
 pub mod storage;
 pub mod timeutil;
+pub mod trace;
 pub mod update;
 pub mod watch;
 

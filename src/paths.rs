@@ -92,9 +92,16 @@ pub fn backups_dir() -> PathBuf {
 pub fn log_dir() -> PathBuf {
     let p = match env::var_os("TEAMS_CLI_HOME") {
         Some(v) if !v.is_empty() => home().join("logs"),
-        _ => home_dir().join("Library/Logs").join(APP),
+        _ => log_dir_path(),
     };
     ensure_private_dir_once(p)
+}
+
+pub(crate) fn log_dir_path() -> PathBuf {
+    match env::var_os("TEAMS_CLI_HOME") {
+        Some(v) if !v.is_empty() => PathBuf::from(v).join("logs"),
+        _ => home_dir().join("Library/Logs").join(APP),
+    }
 }
 
 pub fn env_is_truthy(name: &str) -> bool {

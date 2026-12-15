@@ -1,4 +1,4 @@
-use crate::formatters::Quoted;
+use crate::formatters::{ARCHIVE_HINT, Quoted};
 use crate::live::{compose, cookies, local_onedrive, transport};
 use crate::paths;
 use crate::storage::db;
@@ -13,11 +13,15 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 use url::Url;
+
+#[cfg(test)]
+mod tests;
 
 const MAX_REDIRECTS: usize = 10;
 const CHUNK_SIZE: usize = 65_536;
-pub const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES: u64 = 0;
 pub const MAX_FILENAME_BYTES: usize = 200;
 
 static SHAREPOINT_SHARING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/:\w:/").unwrap());
@@ -91,16 +95,20 @@ fn direct_url_attachment(url_str: &str) -> ResolvedAttachment {
     }
 }
 
+fn no_message_attachments(label: &str) -> FetchError {
+    FetchError(format!(
+        "No matching attachments in the archive for message {}. {ARCHIVE_HINT}",
+        Quoted(label)
+    ))
+}
+
 fn select_from_rows(
     rows: Vec<ResolvedAttachment>,
     label: &str,
     index: Option<usize>,
 ) -> Result<ResolvedAttachment, FetchError> {
     if rows.is_empty() {
-        return Err(FetchError(format!(
-            "No attachments found for message {}.",
-            Quoted(label)
-        )));
+        return Err(no_message_attachments(label));
     }
     if let Some(idx) = index {
         if idx < 1 || idx > rows.len() {
@@ -234,10 +242,7 @@ pub fn resolve_attachments_opts(
         }
         if all {
             if rows.is_empty() {
-                return Err(FetchError(format!(
-                    "No attachments found for message {}.",
-                    Quoted(msg_id_s)
-                )));
+                return Err(no_message_attachments(msg_id_s));
             }
             return Ok(rows);
         }
@@ -270,10 +275,7 @@ pub fn resolve_attachments_opts(
             .flatten()
             .is_some();
         if has_msg {
-            return Err(FetchError(format!(
-                "No attachments found for message {}.",
-                Quoted(target_s)
-            )));
+            return Err(no_message_attachments(target_s));
         }
     }
 
@@ -320,7 +322,10 @@ pub fn resolve_attachments_opts(
         )?
     };
     if rows.is_empty() {
-        return Err(FetchError(format!("No attachment matches {}.", Quoted(target_s))));
+        return Err(FetchError(format!(
+            "No archived attachment matches {}. {ARCHIVE_HINT}",
+            Quoted(target_s)
+        )));
     }
 
     let mut distinct = Vec::new();
@@ -559,18 +564,14 @@ pub fn disambiguate_dest(dest: PathBuf, msg_id: Option<&str>) -> PathBuf {
     dest
 }
 
-fn read_up_to<R: Read>(reader: &mut R, limit: usize) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(limit.min(CHUNK_SIZE));
-    let mut chunk = [0u8; 8192];
-    while buf.len() < limit {
-        let want = (limit - buf.len()).min(chunk.len());
-        let n = reader.read(&mut chunk[..want])?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
+fn check_download_size(received: u64, max_bytes: u64) -> Result<(), FetchError> {
+    if max_bytes > 0 && received > max_bytes {
+        return Err(FetchError(format!(
+            "Download exceeded limit of {max_bytes} bytes after receiving {received} bytes. \
+             Verify the file size, then retry with a larger --max-bytes value."
+        )));
     }
-    Ok(buf)
+    Ok(())
 }
 
 const FETCH_DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -734,7 +735,8 @@ fn fetch_one_resolved(
             let src_len = sz;
             if max_bytes > 0 && src_len > max_bytes {
                 return Err(FetchError(format!(
-                    "Refusing copy of {src_len} bytes (exceeds limit of {max_bytes} bytes; pass --max-bytes to override)."
+                    "Refusing copy of {src_len} bytes (exceeds limit of {max_bytes} bytes). \
+                     If expected, retry with --max-bytes {src_len}."
                 )));
             }
             let dest = resolve_dest(out, &clean, att.message_id.as_deref());
@@ -754,13 +756,26 @@ fn fetch_one_resolved(
         }
     }
 
+    download_attachment(att, out, max_bytes, dry_run, transport::READ_TIMEOUT)
+}
+
+fn download_attachment(
+    att: &ResolvedAttachment,
+    out: Option<&str>,
+    max_bytes: u64,
+    dry_run: bool,
+    read_timeout: Duration,
+) -> Result<Value, FetchError> {
     let cookies = if cookies::is_trusted_url(&att.url) {
-        cookies::load_cookies(None, None, None).map_err(|e| FetchError(e.to_string()))?
+        cookies::load_cookies(None, None, None).map_err(|e| {
+            crate::trace::note("download.session_load_error");
+            FetchError(e.to_string())
+        })?
     } else {
         Vec::new()
     };
 
-    let agent = transport::agent(transport::READ_TIMEOUT);
+    let agent = transport::agent(read_timeout);
 
     let mut current_url = rewrite_download_url(&att.url);
     let mut final_resp = None;
@@ -777,6 +792,7 @@ fn fetch_one_resolved(
             )));
         }
         if cookies::is_login_host(parsed.host_str()) {
+            crate::trace::note("download.login_redirect");
             if let Some(ref sp_host) = last_sp_host
                 && !last_sp_had_auth
             {
@@ -809,7 +825,16 @@ fn fetch_one_resolved(
             if !hdr.is_empty() {
                 req = req.header("Cookie", &hdr);
             }
+            if !dry_run {
+                req = req
+                    .config()
+                    .timeout_recv_body(None)
+                    .timeout_per_read(Some(read_timeout))
+                    .build();
+            }
             req.call()
+                .inspect(|resp| crate::trace::response("download.response", resp.status().as_u16()))
+                .inspect_err(|_| crate::trace::note("download.network_error"))
         };
         let mut resp =
             call_once(use_head).map_err(|t| FetchError(format!("Download failed for {}: {t}", Quoted(&att.url))))?;
@@ -894,12 +919,37 @@ fn fetch_one_resolved(
         && cl > max_bytes
     {
         return Err(FetchError(format!(
-            "Refusing download of {cl} bytes (exceeds limit of {max_bytes} bytes; pass --max-bytes to override)."
+            "Refusing download of {cl} bytes (exceeds limit of {max_bytes} bytes). \
+             If expected, retry with --max-bytes {cl}."
         )));
     }
 
     let mut reader = resp.into_body().into_reader();
-    let first = read_up_to(&mut reader, CHUNK_SIZE).map_err(|e| FetchError(e.to_string()))?;
+    let read_error = |e: std::io::Error, received: u64| {
+        let timeout = e.kind() == std::io::ErrorKind::TimedOut
+            || matches!(
+                e.get_ref().and_then(|err| err.downcast_ref::<ureq::Error>()),
+                Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+            );
+        crate::trace::read_failure(timeout, received, content_len);
+        let reason = if timeout {
+            format!("timeout: no network data for {read_timeout:?}")
+        } else {
+            e.to_string()
+        };
+        let expected = content_len.map(|n| format!(" of {n}")).unwrap_or_default();
+        FetchError(format!(
+            "Download failed after receiving {received}{expected} bytes ({reason}). \
+             Check the connection and retry `teams file fetch` from the start."
+        ))
+    };
+    let mut first = Vec::with_capacity(CHUNK_SIZE);
+    reader
+        .by_ref()
+        .take(CHUNK_SIZE as u64)
+        .read_to_end(&mut first)
+        .map_err(|e| read_error(e, first.len() as u64))?;
+    check_download_size(first.len() as u64, max_bytes)?;
 
     let exp_html = att
         .name
@@ -908,6 +958,7 @@ fn fetch_one_resolved(
         .map(|n| n.ends_with(".html") || n.ends_with(".htm"))
         .unwrap_or(false);
     if content_type == "text/html" && !exp_html && looks_like_login_html(&first) {
+        crate::trace::note("download.login_page");
         return Err(FetchError(
             "Received a Microsoft login page instead of the file. \
              Open Microsoft Teams to refresh your session cookies, then try again."
@@ -934,29 +985,17 @@ fn fetch_one_resolved(
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| FetchError(e.to_string()))?;
-        let mut total = 0u64;
-        if !first.is_empty() {
-            total += first.len() as u64;
-            if max_bytes > 0 && total > max_bytes {
-                return Err(FetchError(format!(
-                    "Download exceeded limit of {max_bytes} bytes (pass --max-bytes to override)."
-                )));
-            }
-            fout.write_all(&first).map_err(|e| FetchError(e.to_string()))?;
-        }
+        let mut total = first.len() as u64;
+        fout.write_all(&first).map_err(|e| FetchError(e.to_string()))?;
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut next_disk_check = STREAM_DISK_CHECK_STEP;
         loop {
-            let n = reader.read(&mut buf).map_err(|e| FetchError(e.to_string()))?;
+            let n = reader.read(&mut buf).map_err(|e| read_error(e, total))?;
             if n == 0 {
                 break;
             }
             total += n as u64;
-            if max_bytes > 0 && total > max_bytes {
-                return Err(FetchError(format!(
-                    "Download exceeded limit of {max_bytes} bytes (pass --max-bytes to override)."
-                )));
-            }
+            check_download_size(total, max_bytes)?;
             if content_len.is_none() && total >= next_disk_check {
                 check_disk_headroom(parent, STREAM_DISK_CHECK_STEP)?;
                 next_disk_check = total.saturating_add(STREAM_DISK_CHECK_STEP);

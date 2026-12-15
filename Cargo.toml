@@ -1,6 +1,6 @@
 [package]
 name = "teams-cli"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.95"
 description = "Durable local archive, CLI, and authenticated loopback HTTP API for the Microsoft Teams (v2) desktop cache on macOS"
@@ -43,7 +43,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 snap = "1.1"
 tempfile = "3.13"
-ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
 url = "2.5"
 xz2 = "0.1"
 

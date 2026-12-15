@@ -604,6 +604,47 @@ fn live_service_uploads_image_and_file_and_executes_all_actions() {
 }
 
 #[test]
+fn daemon_trace_distinguishes_fresh_and_cached_failures_without_logging_secrets() {
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+    let cache = SessionCache::with_loader_and_retry(
+        |_| Err(teams_cli::live::cookies::AuthError("private-diagnostic".into())),
+        Duration::ZERO,
+    );
+    let service = LiveService::with_session(Arc::new(cache), ServiceEndpoints::default(), false);
+    let server = daemon::start_with_live(0, None, false, Arc::new(service)).unwrap();
+    let reader = daemon::create_named_token("mock", None, &[Scope::PresenceRead], None).unwrap();
+    let token = reader["token"].as_str().unwrap();
+    let switch = |mode: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_teams"))
+            .args(["debug", "trace", mode])
+            .env("TEAMS_CLI_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    };
+    switch("on");
+    let request = || get_with(server.addr(), "/v1/live/presence?test=private-query", token);
+    for _ in 0..2 {
+        let (status, body) = request();
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["error"]["code"], "live_auth_unavailable");
+    }
+    switch("off");
+    let log = home.join("logs/trace.jsonl");
+    let trace = std::fs::read_to_string(&log).unwrap();
+    assert!(trace.contains("session.load_error") && trace.contains("session.cached_error"));
+    assert!(!trace.contains(token) && !trace.contains("private-"));
+    assert!(trace.lines().any(|line| {
+        let e: Value = serde_json::from_str(line).unwrap();
+        e["event"] == "daemon.error" && e["code"] == "live_auth_unavailable" && e["retry_after_secs"] == 60
+    }));
+    assert_eq!(request().0, 503);
+    server.shutdown();
+    assert_eq!(std::fs::read_to_string(log).unwrap(), trace);
+}
+
+#[test]
 fn scoped_tokens_and_http_live_routes_enforce_access_control() {
     let _g = env_lock();
     let (_td, home) = home_with_archive();

@@ -194,6 +194,7 @@ impl Transport {
             let (status, location, raw_body) = match resp {
                 Ok(r) => {
                     let st = r.status().as_u16();
+                    crate::trace::response("live.response", st);
                     let loc = r
                         .headers()
                         .get("location")
@@ -226,6 +227,7 @@ impl Transport {
                     (st, loc, buf)
                 }
                 Err(t) => {
+                    crate::trace::note("live.network_error");
                     let reason = redact_secrets(&t.to_string(), secrets);
                     return Err(LiveError::upstream(format!("Request failed: {reason}")));
                 }
