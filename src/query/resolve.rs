@@ -440,7 +440,7 @@ pub fn resolve_person_scoped(
              ORDER BY (lower(name) = lower(?)) DESC, (email != '') DESC, name ASC",
         )
         .map_err(|e| ResolveError::Db(e.to_string()))?;
-    let rows: Vec<ResolvedPerson> = stmt
+    let mut rows: Vec<ResolvedPerson> = stmt
         .query_map(params![pat, pat, q], |r| {
             let mri: String = r.get(0)?;
             let name: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
@@ -458,6 +458,41 @@ pub fn resolve_person_scoped(
         .map_err(|e| ResolveError::Db(e.to_string()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ResolveError::Db(e.to_string()))?;
+
+    if rows.is_empty() {
+        let q_tokens = crate::query::api::tokenize_person_text(q);
+        if q_tokens.len() >= 2 {
+            let mut all_stmt = c
+                .prepare("SELECT mri, name, email FROM people ORDER BY (email != '') DESC, name ASC")
+                .map_err(|e| ResolveError::Db(e.to_string()))?;
+            let all_people: Vec<ResolvedPerson> = all_stmt
+                .query_map([], |r| {
+                    let mri: String = r.get(0)?;
+                    let name: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+                    let email: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                    Ok(ResolvedPerson {
+                        name: if name.trim().is_empty() {
+                            mri.clone()
+                        } else {
+                            name.trim().to_string()
+                        },
+                        mri,
+                        email: email.trim().to_string(),
+                    })
+                })
+                .map_err(|e| ResolveError::Db(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ResolveError::Db(e.to_string()))?;
+            rows = all_people
+                .into_iter()
+                .filter(|p| {
+                    let hay =
+                        crate::query::api::person_tokens(Some(&p.name), (!p.email.is_empty()).then_some(&p.email));
+                    crate::query::api::all_tokens_match_prefixes(&q_tokens, &hay)
+                })
+                .collect();
+        }
+    }
 
     if rows.is_empty() {
         let hint = crate::query::api::format_person_suggestions(&crate::query::api::suggest_people(c, q, 5));

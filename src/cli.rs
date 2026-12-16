@@ -375,7 +375,8 @@ pub enum Commands {
 
     #[command(
         about = "Show or manage local CLI usage counts (off by default)",
-        after_help = "Use `teams stats on` for counters only. Set TEAMS_CLI_CALLER=agent or human to label calls. \
+        after_help = "Use `teams stats on` for counters only. Known agent env markers and interactive TTYs are detected automatically; \
+                      set TEAMS_CLI_CALLER=agent|human|unknown to override. \
                       `teams stats on --raw` also saves recent arguments locally, which may contain private text. \
                       `teams stats off` stops collection; `teams stats reset` clears counts and history."
     )]
@@ -722,7 +723,11 @@ pub enum ChatAction {
 
 #[derive(Subcommand)]
 pub enum MessageAction {
-    #[command(about = "Read archived messages in a chat, or around one message", after_help = fmt::ARCHIVE_HINT)]
+    #[command(
+        alias = "read",
+        about = "Read archived messages in a chat, or around one message",
+        after_help = fmt::ARCHIVE_HINT
+    )]
     List {
         #[arg(help = "Chat name fragment or conversation id")]
         chat: Option<String>,
@@ -1055,6 +1060,7 @@ pub enum FileAction {
         json: bool,
     },
     #[command(
+        alias = "download",
         about = "Download one or more shared files or pasted images on demand",
         after_help = "Downloads time out after 60 seconds without network data, not after 60 seconds total. \
                       Use --dry-run to check the size. Set --max-bytes only if you want a per-file limit."
@@ -1082,6 +1088,11 @@ pub enum FileAction {
         out: Option<String>,
         #[arg(long, help = "Download from Microsoft even if a local OneDrive copy exists")]
         force_download: bool,
+        #[arg(
+            long,
+            help = "Use Microsoft Graph for SharePoint or OneDrive for Business links. Only this option requires Azure CLI (az login), even with --dry-run"
+        )]
+        graph: bool,
         #[arg(long, help = "Inspect size, MIME type, and destination without downloading")]
         dry_run: bool,
         #[arg(
@@ -1097,7 +1108,10 @@ pub enum FileAction {
 
 #[derive(Subcommand)]
 pub enum PresenceAction {
-    #[command(alias = "me", about = "[LIVE] Get your own live presence or look up people")]
+    #[command(
+        aliases = ["me", "check"],
+        about = "[LIVE] Get your own live presence or look up people"
+    )]
     Get {
         #[arg(help = "Optional people (name, email, or MRI); omit for your own presence")]
         person: Vec<String>,
@@ -2013,6 +2027,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             all,
             out,
             force_download,
+            graph: false,
             dry_run,
             max_bytes,
             json,
@@ -4225,6 +4240,7 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
             all,
             out,
             force_download,
+            graph,
             dry_run,
             max_bytes,
             json,
@@ -4284,17 +4300,20 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
 
             let mut results = Vec::new();
             for t_opt in target_list {
-                let batch = fetch::fetch_attachments_opts(
+                let batch = fetch::fetch_with_options(
                     conn.as_ref(),
                     t_opt.as_deref(),
                     chat.as_deref(),
                     message.as_deref(),
                     index,
                     all,
-                    effective_out.as_deref(),
-                    force_download,
-                    max_bytes,
-                    dry_run,
+                    fetch::FetchOptions {
+                        out: effective_out.as_deref(),
+                        force_download,
+                        max_bytes,
+                        dry_run,
+                        graph,
+                    },
                 )
                 .map_err(|e| CliError::Runtime(e.to_string()))?;
                 results.extend(batch);

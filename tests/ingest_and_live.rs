@@ -384,6 +384,72 @@ fn load_cookies_reads_uncheckpointed_wal_database() {
 }
 
 #[test]
+fn load_cookies_decrypts_v11_and_mixed_rows_and_reports_unknown_prefix() {
+    let td = tempfile::tempdir().unwrap();
+    let db_path = td.path().join("Cookies");
+    let pw = "safe-storage-pw";
+    let enc_v10 = auth::encrypt_cookie_value("tok-v10", ".asm.skype.com", pw, 24);
+    let enc_v11 = auth::encrypt_cookie_value_v11("tok-v11", "teams.microsoft.com", pw, 24);
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO meta VALUES ('version', '24');
+         CREATE TABLE cookies (
+             host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,
+             path TEXT, expires_utc INTEGER, top_frame_site_key TEXT
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cookies VALUES ('.asm.skype.com', 'skypetoken_asm', '', ?, '/', 0, '')",
+        [&enc_v10],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cookies VALUES ('teams.microsoft.com', 'authtoken', '', ?, '/', 0, '')",
+        [&enc_v11],
+    )
+    .unwrap();
+    drop(conn);
+
+    let loaded = auth::load_cookies(Some(&db_path), Some(pw), Some(1_700_000_000.0)).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(
+        loaded
+            .iter()
+            .any(|c| c.name == "skypetoken_asm" && c.value == "tok-v10")
+    );
+    assert!(loaded.iter().any(|c| c.name == "authtoken" && c.value == "tok-v11"));
+
+    let unknown_db = td.path().join("CookiesUnknown");
+    let conn2 = Connection::open(&unknown_db).unwrap();
+    conn2
+        .execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO meta VALUES ('version', '24');
+             CREATE TABLE cookies (
+                 host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,
+                 path TEXT, expires_utc INTEGER, top_frame_site_key TEXT
+             );",
+        )
+        .unwrap();
+    conn2
+        .execute(
+            "INSERT INTO cookies VALUES ('.asm.skype.com', 'skypetoken_asm', '', ?, '/', 0, '')",
+            [b"v12\x00\x01\x02\x03".as_slice()],
+        )
+        .unwrap();
+    drop(conn2);
+
+    let err = auth::load_cookies(Some(&unknown_db), Some(pw), Some(1_700_000_000.0)).unwrap_err();
+    assert!(
+        err.0.contains("Unsupported Teams cookie encryption version (v12)"),
+        "{err}"
+    );
+}
+
+#[test]
 fn urlencoding_decode_handles_multibyte_utf8_after_percent() {
     assert_eq!(auth::urlencoding_decode("hello%20world"), "hello world");
     assert_eq!(auth::urlencoding_decode("%é"), "%é");

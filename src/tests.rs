@@ -62,12 +62,24 @@ fn test_cookies_sharepoint_siblings_and_onedrive() {
 
     let pw = "test-safe-storage-secret";
     let key = cookies::derive_aes_key(pw);
+    let key_v11 = cookies::derive_v11_aes_key(pw);
+    assert_ne!(key, key_v11);
     let enc = cookies::encrypt_cookie_value("secret-token-123", ".asm.skype.com", pw, 24);
     assert_eq!(
         cookies::decrypt_cookie_value(&enc, ".asm.skype.com", &key, 24, "").unwrap(),
         "secret-token-123"
     );
     assert!(cookies::decrypt_cookie_value(&enc, ".sharepoint.com", &key, 24, "").is_err());
+    assert!(cookies::decrypt_cookie_value(&enc, ".asm.skype.com", &key_v11, 24, "").is_err());
+
+    let enc_v11 = cookies::encrypt_cookie_value_v11("secret-v11-token", ".asm.skype.com", pw, 24);
+    assert!(enc_v11.starts_with(b"v11"));
+    assert_eq!(
+        cookies::decrypt_cookie_value(&enc_v11, ".asm.skype.com", &key_v11, 24, "").unwrap(),
+        "secret-v11-token"
+    );
+    assert!(cookies::decrypt_cookie_value(&enc_v11, ".sharepoint.com", &key_v11, 24, "").is_err());
+    assert!(cookies::decrypt_cookie_value(&enc_v11, ".asm.skype.com", &key, 24, "").is_err());
 
     let cks = vec![
         cookies::Cookie {

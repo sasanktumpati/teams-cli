@@ -5,7 +5,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::time::{Duration, Instant};
 
@@ -92,14 +92,53 @@ pub struct Invocation {
     raw: bool,
 }
 
+const AGENT_TRUTHY_ENV: &[&str] = &[
+    "CURSOR_AGENT",
+    "CLAUDECODE",
+    "CODEX_CI",
+    "OPENCODE",
+    "AIDER",
+    "GEMINI_CLI",
+    "GROK_AGENT",
+];
+
+const AGENT_PRESENT_ENV: &[&str] = &[
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "T3_THREAD_ID",
+    "CURSOR_CONVERSATION_ID",
+];
+
+fn detect_caller() -> Option<&'static str> {
+    if let Ok(explicit) = std::env::var("TEAMS_CLI_CALLER") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return match trimmed.to_ascii_lowercase().as_str() {
+                "internal" => None,
+                "agent" => Some("agent"),
+                "human" => Some("human"),
+                _ => Some("unknown"),
+            };
+        }
+    }
+    if AGENT_TRUTHY_ENV.iter().any(|name| paths::env_is_truthy(name))
+        || AGENT_PRESENT_ENV
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        return Some("agent");
+    }
+    if !paths::env_is_truthy("CI") && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return Some("human");
+    }
+    Some("unknown")
+}
+
 impl Invocation {
     pub fn start(mut cmd: &clap::Command) -> Option<Self> {
-        let caller = match std::env::var("TEAMS_CLI_CALLER").as_deref() {
-            Ok("internal") => return None,
-            Ok("agent") => "agent",
-            Ok("human") => "human",
-            _ => "unknown",
-        };
+        let caller = detect_caller()?;
         let mut names = Vec::new();
         for word in std::env::args_os().skip(1) {
             let Some(sub) = word.to_str().and_then(|s| cmd.find_subcommand(s)) else {

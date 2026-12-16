@@ -9,6 +9,8 @@ Conventions
   sync/--sync reads the desktop cache only. Empty search, file list or msg list results don't rule out older history.
   Try `teams chat backfill CHAT --since DATE` (live), raise --max-pages if truncated, then repeat the query.
   file fetch: --dry-run checks size; --max-bytes is optional (0 = unlimited). Timeout: 60s per network read.
+  Only file fetch --graph requires Azure CLI, even with --dry-run. For SharePoint/OneDrive for Business links,
+  run `brew install azure-cli` if needed, then `az login` with an authorized account. Omit --graph for standard downloads.
   Search: prefix words, "exact phrase", OR, NOT, -exclude / -"phrase"; omit query (or pass "*") with filters; --relevance weights subject > body.
   Exit codes: 0 ok, 1 runtime/archive/auth/policy error, 2 bad input. Errors go to stderr.
 
@@ -83,7 +85,7 @@ Commands
   teams message|msg draft list [--chat CHAT] [--scheduled] [-n|--limit N=50] [--json] | create TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--idempotency-key KEY] [--dry-run] [--yes] [--json] | update DRAFT_ID TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--dry-run] [--yes] [--json] | delete DRAFT_ID [--dry-run] [--json]
   teams message|msg forward MSG TO_CHAT [--from-chat CHAT] [--comment TEXT] [--markdown] [--idempotency-key KEY] [--dry-run] [--yes] [--json]
   teams file list [QUERY...] [--grep Q] [--chat CHAT] [--kind file|image|link] [--type EXT] [--since T] [--until T] [--from PERSON] [-n|--limit N=50] [--sync] [--json]
-  teams file fetch [TARGET...] [--chat CHAT] [--message MSG_ID] [--index N] [--all] [--out PATH] [--force-download] [--dry-run] [--max-bytes BYTES] [--json]
+  teams file fetch [TARGET...] [--chat CHAT] [--message MSG_ID] [--index N] [--all] [--out PATH] [--force-download] [--graph] [--dry-run] [--max-bytes BYTES] [--json]
   teams people [PERSON...] [--grep Q] [--bots] [--live] [-n|--limit N] [--json]
   teams presence [get|me [PERSON...]] | set available|busy|dnd|brb|away|offline|reset [--for T] | message set TEXT... [--for T] | message clear | location office|remote|time-off|clear [--for T] [--dry-run] [--json]
   teams calls [--since T] [--until T] [--with PERSON] [--missed] [-n|--limit N=50] [--json]
@@ -91,7 +93,7 @@ Commands
   teams sync [--source DIR] [--force] [--json]
   teams status [--json]
   teams stats [--since 7d|today|DATE] [--errors] [--raw] [--json] | on [--raw] | off | reset
-    Local only, off by default. TEAMS_CLI_CALLER=agent|human labels calls. Raw arguments may contain private text.
+    Local only, off by default. Auto-detects agent markers/TTY; TEAMS_CLI_CALLER=agent|human overrides. Raw args may hold private text.
   teams doctor [--json]
   teams daemon install [--interval SEC=60] [--port PORT] [--allow-writes] | uninstall | restart | status | logs [--lines N=50] [--follow] | run [--port PORT] [--interval SEC=60] [--no-sync] [--allow-writes] [--log-stderr]
   teams archive backup [--out PATH] | restore BACKUP [--yes] [--no-safety-backup] [--json] | verify [FILE] [--no-backups] [--json] | reindex | repair-people [--json] | migrations [--json]

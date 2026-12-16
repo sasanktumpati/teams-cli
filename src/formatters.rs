@@ -405,6 +405,12 @@ pub fn print_items(items: &[Value], time_key: &str, extra: impl Fn(&Value) -> St
 }
 
 pub fn print_error_details(details: &Value) {
+    if let Some(obj) = details.as_object()
+        && obj.len() == 1
+        && obj.contains_key("suggestions")
+    {
+        return;
+    }
     if let Some(chats) = details.get("chats").and_then(|v| v.as_array()) {
         eprintln!("teams: candidate chats (pass one with --chat or as chatId/msgId):");
         for c in chats {

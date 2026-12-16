@@ -83,6 +83,13 @@ pub(crate) fn response(event: &'static str, status: u16) {
     record(event, || json!({"status": status}));
 }
 
+pub(crate) fn download_response(status: u16, hop: usize, head: bool, sharepoint: bool) {
+    record(
+        "download.response",
+        || json!({"status": status, "hop": hop, "method": if head { "HEAD" } else { "GET" }, "sharepoint": sharepoint}),
+    );
+}
+
 pub(crate) fn read_failure(timeout: bool, received: u64, expected: Option<u64>) {
     record(
         "download.read_error",

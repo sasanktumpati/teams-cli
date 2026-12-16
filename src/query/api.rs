@@ -1923,71 +1923,133 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[n]
 }
 
+pub(crate) fn tokenize_person_text(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+}
+
+pub(crate) fn person_tokens(name: Option<&str>, email: Option<&str>) -> Vec<String> {
+    let mut tokens = name.map(tokenize_person_text).unwrap_or_default();
+    if let Some(local) = email.and_then(|e| e.split('@').next()) {
+        tokens.extend(tokenize_person_text(local));
+    }
+    tokens
+}
+
+pub(crate) fn all_tokens_match_prefixes(q_tokens: &[String], hay_tokens: &[String]) -> bool {
+    !q_tokens.is_empty() && q_tokens.iter().all(|qt| hay_tokens.iter().any(|ht| ht.starts_with(qt)))
+}
+
 pub fn suggest_people(conn: &Connection, query: &str, limit: usize) -> Vec<(String, Option<String>)> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() || limit == 0 {
+    let q_tokens = tokenize_person_text(query);
+    if q_tokens.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let q_tokens: Vec<&str> = q.split_whitespace().collect();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT name, email FROM people WHERE name IS NOT NULL AND name != '' AND COALESCE(kind, '') != 'bot'",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |r| {
+    let mut candidates: Vec<(String, Option<String>, i64)> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT p.name, p.email, \
+                (SELECT COUNT(*) FROM messages m WHERE m.sender_mri = p.mri AND m.kind = 'message') AS sent \
+         FROM people p \
+         WHERE p.name IS NOT NULL AND p.name != '' AND COALESCE(p.kind, '') != 'bot'",
+    ) && let Ok(rows) = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
+            r.get::<_, i64>(2)?,
         ))
-    }) else {
-        return Vec::new();
-    };
-    let mut scored: Vec<(usize, String, Option<String>)> = Vec::new();
-    let max_dist = (q.chars().count() / 3).clamp(1, 3);
-    for (name, email) in rows.flatten() {
-        if identity::is_placeholder_name(&name) {
+    }) {
+        for (name, email, sent) in rows.flatten() {
+            if identity::is_placeholder_name(&name) {
+                continue;
+            }
+            seen_names.insert(name.to_ascii_lowercase());
+            candidates.push((name, email, sent));
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT sender_name, COUNT(*) FROM messages \
+         WHERE kind = 'message' AND sender_name IS NOT NULL AND sender_name != '' \
+         GROUP BY sender_name",
+    ) && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+    {
+        for (name, sent) in rows.flatten() {
+            if identity::is_placeholder_name(&name) || !seen_names.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            candidates.push((name, None, sent));
+        }
+    }
+
+    let mut scored: Vec<(usize, i64, String, Option<String>)> = Vec::new();
+    for (name, email, sent) in candidates {
+        let words = tokenize_person_text(&name);
+        let email_local = email
+            .as_deref()
+            .and_then(|e| e.split('@').next())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut all_tokens = words.clone();
+        all_tokens.extend(tokenize_person_text(&email_local));
+        if all_tokens.is_empty() {
             continue;
         }
-        let nl = name.to_ascii_lowercase();
-        let words: Vec<&str> = nl.split_whitespace().collect();
         let best = if q_tokens.len() > 1 {
             let mut sum = 0usize;
             let mut ok = true;
             for qt in &q_tokens {
-                let d = words
+                let qt_len = qt.chars().count();
+                let max_t = if qt_len <= 2 { 0 } else { (qt_len / 3).clamp(1, 2) };
+                let d = all_tokens
                     .iter()
                     .map(|w| if w.starts_with(qt) { 0 } else { edit_distance(qt, w) })
                     .min()
                     .unwrap_or(99);
-                if d > 2 {
+                if d > max_t {
                     ok = false;
                     break;
                 }
                 sum += d;
             }
-            if ok { Some(sum) } else { None }
+            ok.then_some(sum)
         } else {
-            let d_full = edit_distance(&q, &nl);
-            let d_word = words.iter().map(|w| edit_distance(&q, w)).min().unwrap_or(99);
-            let d_email = email
-                .as_deref()
-                .and_then(|e| e.split('@').next())
-                .map(|u| edit_distance(&q, &u.to_ascii_lowercase()))
-                .unwrap_or(99);
-            let best_d = d_full.min(d_word).min(d_email);
-            (best_d <= max_dist).then_some(best_d)
+            let q = &q_tokens[0];
+            let q_len = q.chars().count();
+            if q_len <= 2 {
+                all_tokens.iter().any(|w| w.starts_with(q)).then_some(0)
+            } else {
+                let max_dist = (q_len / 3).clamp(1, 3);
+                let nl = name.to_ascii_lowercase();
+                let compact = words.concat();
+                let d_prefix = if all_tokens.iter().any(|w| w.starts_with(q)) {
+                    0
+                } else {
+                    99
+                };
+                let d_sub = if compact.contains(q.as_str()) || email_local.contains(q.as_str()) {
+                    1
+                } else {
+                    99
+                };
+                let d_full = edit_distance(q, &nl).min(edit_distance(q, &compact));
+                let d_word = all_tokens.iter().map(|w| edit_distance(q, w)).min().unwrap_or(99);
+                let best_d = d_prefix.min(d_sub).min(d_full).min(d_word);
+                (best_d <= max_dist).then_some(best_d)
+            }
         };
         if let Some(score) = best {
-            scored.push((score, name, email));
+            scored.push((score, sent, name, email));
         }
     }
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
     let mut seen = HashSet::new();
     scored
         .into_iter()
-        .filter(|(_, n, _)| seen.insert(n.clone()))
+        .filter(|(_, _, n, _)| seen.insert(n.to_ascii_lowercase()))
         .take(limit)
-        .map(|(_, n, e)| (n, e))
+        .map(|(_, _, n, e)| (n, e))
         .collect()
 }
 
@@ -2009,13 +2071,27 @@ pub fn people(conn: &Connection, query: Option<&str>, limit: usize, include_bots
     let dep_col = has_departed_col(conn);
     let mut where_parts: Vec<String> = Vec::new();
     let mut args: Vec<SqlVal> = Vec::new();
-    if let Some(q) = query.filter(|s| !s.is_empty()) {
-        where_parts
-            .push("(name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR job_title LIKE ? ESCAPE '\\')".to_string());
-        let p = db::like_pattern(q);
-        args.push(SqlVal::Text(p.clone()));
-        args.push(SqlVal::Text(p.clone()));
-        args.push(SqlVal::Text(p));
+    if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+        let tokens = tokenize_person_text(q);
+        if tokens.len() >= 2 {
+            for tok in tokens {
+                where_parts.push(
+                    "(name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR job_title LIKE ? ESCAPE '\\')".to_string(),
+                );
+                let p = db::like_pattern(&tok);
+                args.push(SqlVal::Text(p.clone()));
+                args.push(SqlVal::Text(p.clone()));
+                args.push(SqlVal::Text(p));
+            }
+        } else {
+            where_parts.push(
+                "(name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR job_title LIKE ? ESCAPE '\\')".to_string(),
+            );
+            let p = db::like_pattern(q);
+            args.push(SqlVal::Text(p.clone()));
+            args.push(SqlVal::Text(p.clone()));
+            args.push(SqlVal::Text(p));
+        }
     }
     if !include_bots {
         where_parts.push("COALESCE(p.kind, '') != 'bot'".to_string());
@@ -2158,12 +2234,78 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
         }
     }
     if cands.is_empty() {
-        let hint = format_person_suggestions(&suggest_people(conn, q, 5));
-        return Err(ApiError::with_status(
+        let q_tokens = tokenize_person_text(q);
+        if q_tokens.len() >= 2 {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT p.mri, p.name, p.email, p.job_title, p.department, p.kind, \
+                        (SELECT COUNT(*) FROM messages m WHERE m.sender_mri = p.mri AND m.kind = 'message') AS sent, \
+                        {dep_select} \
+                 FROM people p WHERE p.name IS NOT NULL OR p.email IS NOT NULL"
+            ))?;
+            for r in stmt.query_map([], |r| {
+                Ok(Cand {
+                    id: r.get(0)?,
+                    name: r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
+                    email: r.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty()),
+                    job_title: r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
+                    department: r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()),
+                    kind: r.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
+                    sent: r.get(6)?,
+                    departed_at: r.get(7)?,
+                })
+            })? {
+                let c = r?;
+                let hay = person_tokens(c.name.as_deref(), c.email.as_deref());
+                if all_tokens_match_prefixes(&q_tokens, &hay) {
+                    cands.insert(c.id.clone(), c);
+                }
+            }
+            if cands.is_empty() {
+                let mut stmt = conn.prepare(
+                    "SELECT m.sender_mri, MAX(NULLIF(m.sender_name, '')), SUM(m.kind = 'message') \
+                     FROM messages m WHERE m.sender_mri IS NOT NULL AND m.sender_mri != '' \
+                       AND m.sender_name IS NOT NULL AND m.sender_name != '' GROUP BY m.sender_mri",
+                )?;
+                let rows: Vec<(String, Option<String>, Option<i64>)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                for (mri, sname, sent) in rows {
+                    let hay = person_tokens(sname.as_deref(), None);
+                    if all_tokens_match_prefixes(&q_tokens, &hay) {
+                        cands.insert(
+                            mri.clone(),
+                            Cand {
+                                id: mri,
+                                name: sname,
+                                email: None,
+                                job_title: None,
+                                department: None,
+                                kind: None,
+                                departed_at: None,
+                                sent: sent.unwrap_or(0),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        let suggestions = suggest_people(conn, q, 5);
+        let hint = format_person_suggestions(&suggestions);
+        let mut err = ApiError::with_status(
             "person_not_found",
             format!("No person matches {}.{}", Quoted(person_q), hint),
             404,
-        ));
+        );
+        if !suggestions.is_empty() {
+            let items: Vec<Value> = suggestions
+                .iter()
+                .map(|(n, e)| json!({"name": n, "email": e}))
+                .collect();
+            err = err.with_details(json!({"suggestions": items}));
+        }
+        return Err(err);
     }
     let ql = q.to_ascii_lowercase();
     let mut ranked: Vec<Cand> = cands.into_values().collect();

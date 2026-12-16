@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use url::Url;
 
+mod graph;
 #[cfg(test)]
 mod tests;
 
@@ -54,13 +55,16 @@ pub fn downloads_dir() -> PathBuf {
     d
 }
 
+fn is_sharepoint(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    host == "sharepoint.com" || host.ends_with(".sharepoint.com")
+}
+
 pub fn rewrite_download_url(url_str: &str) -> String {
     let Ok(mut u) = Url::parse(url_str) else {
         return url_str.to_string();
     };
-    let host = u.host_str().unwrap_or("").trim().to_ascii_lowercase();
-    let host = host.trim_end_matches('.');
-    if !(host == "sharepoint.com" || host.ends_with(".sharepoint.com")) {
+    if !is_sharepoint(&u) {
         return url_str.to_string();
     }
     if !SHAREPOINT_SHARING_RE.is_match(u.path()) {
@@ -641,6 +645,42 @@ pub fn fetch_attachments_opts(
     max_bytes: u64,
     dry_run: bool,
 ) -> Result<Vec<Value>, FetchError> {
+    fetch_with_options(
+        conn,
+        target,
+        chat,
+        message_id,
+        index,
+        all,
+        FetchOptions {
+            out,
+            force_download,
+            max_bytes,
+            dry_run,
+            graph: false,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FetchOptions<'a> {
+    pub out: Option<&'a str>,
+    pub force_download: bool,
+    pub max_bytes: u64,
+    pub dry_run: bool,
+    pub graph: bool,
+}
+
+pub(crate) fn fetch_with_options(
+    conn: Option<&Connection>,
+    target: Option<&str>,
+    chat: Option<&str>,
+    message_id: Option<&str>,
+    index: Option<usize>,
+    all: bool,
+    options: FetchOptions<'_>,
+) -> Result<Vec<Value>, FetchError> {
+    let out = options.out;
     let atts = match conn {
         None => {
             let ts = target.unwrap_or("").trim();
@@ -680,27 +720,22 @@ pub fn fetch_attachments_opts(
         out.map(String::from)
     };
 
-    let mut results = Vec::with_capacity(atts.len());
-    for att in atts {
-        results.push(fetch_one_resolved(
-            &att,
-            multi_out.as_deref(),
-            force_download,
-            max_bytes,
-            dry_run,
-        )?);
-    }
-    Ok(results)
+    let options = FetchOptions {
+        out: multi_out.as_deref(),
+        ..options
+    };
+    atts.iter().map(|att| fetch_one_resolved(att, options)).collect()
 }
 
-fn fetch_one_resolved(
-    att: &ResolvedAttachment,
-    out: Option<&str>,
-    force_download: bool,
-    max_bytes: u64,
-    dry_run: bool,
-) -> Result<Value, FetchError> {
-    if att.kind == "file" && !force_download {
+fn fetch_one_resolved(att: &ResolvedAttachment, options: FetchOptions<'_>) -> Result<Value, FetchError> {
+    let FetchOptions {
+        out,
+        force_download,
+        max_bytes,
+        dry_run,
+        ..
+    } = options;
+    if att.kind == "file" && !force_download && !options.graph {
         let lookup = att.name.clone().or_else(|| url_basename_candidate(&att.url));
         if let Some(lname) = lookup
             && let Some(od_path) = local_onedrive::find_onedrive_file(&lname, None)
@@ -756,16 +791,74 @@ fn fetch_one_resolved(
         }
     }
 
-    download_attachment(att, out, max_bytes, dry_run, transport::READ_TIMEOUT)
+    download_attachment(att, options, transport::READ_TIMEOUT)
+}
+
+fn sign_in_required(att: &ResolvedAttachment, options: FetchOptions<'_>, reason: &str) -> FetchError {
+    let next = if options.graph {
+        "Check the Azure CLI account's access to the file and retry with --graph."
+    } else if graph::supported(&att.url) {
+        "Retry `teams file fetch` with --graph using an authorized Azure CLI account, or open the file in Teams and retry."
+    } else {
+        "Open the original file in Teams and complete any sign-in prompt, then retry."
+    };
+    FetchError(format!("{reason} {next}"))
+}
+
+fn check_login_html(att: &ResolvedAttachment, options: FetchOptions<'_>, sample: &[u8]) -> Result<(), FetchError> {
+    if looks_like_login_html(sample) {
+        crate::trace::note("download.login_page");
+        return Err(sign_in_required(
+            att,
+            options,
+            "Received a Microsoft login page instead of the file.",
+        ));
+    }
+    Ok(())
+}
+
+fn media_type(headers: &ureq::http::HeaderMap) -> &str {
+    headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("application/octet-stream")
+        .trim()
 }
 
 fn download_attachment(
     att: &ResolvedAttachment,
-    out: Option<&str>,
-    max_bytes: u64,
-    dry_run: bool,
+    options: FetchOptions<'_>,
     read_timeout: Duration,
 ) -> Result<Value, FetchError> {
+    if options.graph {
+        let file = graph::resolve(att)?;
+        if options.dry_run {
+            let name = sanitize_filename(&file.name);
+            let dest = resolve_dest(options.out, &name, att.message_id.as_deref());
+            return Ok(json!({
+                "dryRun": true,
+                "path": dest.to_string_lossy(),
+                "sizeBytes": file.size,
+                "contentType": compose::guess_mime_from_filename(&name),
+                "url": att.url,
+                "name": name,
+                "kind": att.kind,
+                "source": "download",
+            }));
+        }
+        if options.max_bytes > 0 && file.size > options.max_bytes {
+            return Err(FetchError(format!(
+                "Refusing download of {} bytes (exceeds limit of {} bytes). If expected, retry with --max-bytes {}.",
+                file.size, options.max_bytes, file.size
+            )));
+        }
+        let resolved = ResolvedAttachment {
+            name: Some(file.name),
+            ..att.clone()
+        };
+        return transfer(&resolved, options, read_timeout, file.url, &[], Some(file.size));
+    }
     let cookies = if cookies::is_trusted_url(&att.url) {
         cookies::load_cookies(None, None, None).map_err(|e| {
             crate::trace::note("download.session_load_error");
@@ -775,16 +868,40 @@ fn download_attachment(
         Vec::new()
     };
 
-    let agent = transport::agent(read_timeout);
+    transfer(
+        att,
+        options,
+        read_timeout,
+        rewrite_download_url(&att.url),
+        &cookies,
+        None,
+    )
+}
 
-    let mut current_url = rewrite_download_url(&att.url);
-    let mut final_resp = None;
-    let mut last_sp_host: Option<String> = None;
-    let mut last_sp_had_auth = false;
+fn transfer(
+    att: &ResolvedAttachment,
+    options: FetchOptions<'_>,
+    read_timeout: Duration,
+    initial_url: String,
+    cookies: &[cookies::Cookie],
+    expected_size: Option<u64>,
+) -> Result<Value, FetchError> {
+    let FetchOptions {
+        out,
+        max_bytes,
+        dry_run,
+        ..
+    } = options;
+    let agent = transport::agent(read_timeout);
+    let mut current_url = initial_url.clone();
     let mut use_head = dry_run;
-    for hop in 0..=MAX_REDIRECTS {
-        let parsed =
-            Url::parse(&current_url).map_err(|e| FetchError(format!("Invalid URL {}: {e}", Quoted(&current_url))))?;
+    let mut hop = 0;
+    let exp_html = att.name.as_deref().is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        name.ends_with(".html") || name.ends_with(".htm")
+    });
+    let resp = loop {
+        let parsed = Url::parse(&current_url).map_err(|_| FetchError("Invalid download URL.".into()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(FetchError(format!(
                 "Unsupported URL scheme: {}",
@@ -792,33 +909,27 @@ fn download_attachment(
             )));
         }
         if cookies::is_login_host(parsed.host_str()) {
-            crate::trace::note("download.login_redirect");
-            if let Some(ref sp_host) = last_sp_host
-                && !last_sp_had_auth
-            {
-                return Err(FetchError(format!(
-                    "SharePoint session cookie for '{sp_host}' is missing or expired (redirected to Microsoft login). \
-                     Open a file or Files tab in Microsoft Teams to refresh your SharePoint session, then try again."
-                )));
+            if use_head && hop > 0 {
+                crate::trace::note("download.retry_get");
+                use_head = false;
+                current_url = initial_url.clone();
+                hop = 0;
+                continue;
             }
+            crate::trace::note("download.login_redirect");
+            return Err(sign_in_required(
+                att,
+                options,
+                "The download points to Microsoft sign-in instead of a file.",
+            ));
+        }
+        if options.graph && !graph::supported(&current_url) {
             return Err(FetchError(
-                "Teams session cookies have expired (redirected to Microsoft login). \
-                 Open Microsoft Teams to refresh your session, then try again."
-                    .to_string(),
+                "Unexpected Graph download destination. Expected an HTTPS SharePoint file.".into(),
             ));
         }
         let req_url = parsed.as_str();
-        let hdr = cookies::build_cookie_header(&cookies, req_url, None);
-        if let Some(h) = parsed.host_str() {
-            let h_lc = h.trim_end_matches('.').to_ascii_lowercase();
-            if h_lc == "sharepoint.com" || h_lc.ends_with(".sharepoint.com") {
-                last_sp_host = Some(h_lc);
-                last_sp_had_auth = hdr
-                    .split(';')
-                    .map(str::trim)
-                    .any(|p| p.starts_with("SPOIDCRL=") || p.starts_with("FedAuth="));
-            }
-        }
+        let hdr = cookies::build_cookie_header(cookies, req_url, None);
         let call_once = |head: bool| {
             let mut req =
                 if head { agent.head(req_url) } else { agent.get(req_url) }.header("User-Agent", cookies::USER_AGENT);
@@ -833,23 +944,39 @@ fn download_attachment(
                     .build();
             }
             req.call()
-                .inspect(|resp| crate::trace::response("download.response", resp.status().as_u16()))
+                .inspect(|resp| {
+                    crate::trace::download_response(resp.status().as_u16(), hop, head, is_sharepoint(&parsed))
+                })
                 .inspect_err(|_| crate::trace::note("download.network_error"))
+                .map_err(|e| {
+                    if options.graph {
+                        FetchError("Graph file transfer failed. Check the connection and retry with --graph.".into())
+                    } else {
+                        FetchError(format!("Download failed: {e}"))
+                    }
+                })
         };
-        let mut resp =
-            call_once(use_head).map_err(|t| FetchError(format!("Download failed for {}: {t}", Quoted(&att.url))))?;
-        if use_head && matches!(resp.status().as_u16(), 405 | 501) {
-            use_head = false;
-            resp =
-                call_once(false).map_err(|t| FetchError(format!("Download failed for {}: {t}", Quoted(&att.url))))?;
-        }
+        let resp = call_once(use_head)?;
         let status = resp.status().as_u16();
-        if matches!(status, 401 | 403) {
-            return Err(FetchError(format!(
-                "Authentication failed (HTTP {status}) for {}. \
-                 Open Microsoft Teams to refresh your session cookies, then try again.",
-                Quoted(&att.url)
-            )));
+        if use_head
+            && (matches!(status, 405 | 501)
+                || (status == 200 && !exp_html && media_type(resp.headers()).eq_ignore_ascii_case("text/html")))
+        {
+            crate::trace::note("download.retry_get");
+            use_head = false;
+            continue;
+        }
+        if status == 401 {
+            return Err(sign_in_required(
+                att,
+                options,
+                "The file service rejected the request (HTTP 401).",
+            ));
+        }
+        if status == 403 {
+            return Err(FetchError(
+                "File access denied (HTTP 403). Check that your account has permission to download this file.".into(),
+            ));
         }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp
@@ -862,34 +989,23 @@ fn download_attachment(
                     "Too many redirects (exceeded {MAX_REDIRECTS} hops)"
                 )));
             }
-            current_url = parsed
+            let next = parsed
                 .join(loc)
-                .map_err(|e| FetchError(format!("Invalid redirect URL: {e}")))?
-                .to_string();
+                .map_err(|e| FetchError(format!("Invalid redirect URL: {e}")))?;
+            if parsed.scheme() == "https" && next.scheme() != "https" {
+                return Err(FetchError("Refusing an insecure download redirect.".into()));
+            }
+            current_url = next.to_string();
+            hop += 1;
             continue;
         }
-        if status >= 400 {
-            return Err(FetchError(format!(
-                "Download failed with HTTP {status} for {}",
-                Quoted(&att.url)
-            )));
+        if !(200..300).contains(&status) {
+            return Err(FetchError(format!("Download failed with HTTP {status}.")));
         }
-        final_resp = Some(resp);
-        break;
-    }
+        break resp;
+    };
 
-    let resp = final_resp.ok_or_else(|| FetchError(format!("Too many redirects (exceeded {MAX_REDIRECTS} hops)")))?;
-    let raw_ct = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = raw_ct
-        .split(';')
-        .next()
-        .unwrap_or("application/octet-stream")
-        .trim()
-        .to_ascii_lowercase();
+    let content_type = media_type(resp.headers()).to_ascii_lowercase();
     let content_disp = resp
         .headers()
         .get("content-disposition")
@@ -899,7 +1015,19 @@ fn download_attachment(
         .headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(expected_size);
+    let inspect_html = content_type == "text/html" && !exp_html;
+    let mut reader = resp.into_body().into_reader();
+    if dry_run && inspect_html {
+        let mut sample = Vec::new();
+        reader
+            .by_ref()
+            .take(CHUNK_SIZE as u64)
+            .read_to_end(&mut sample)
+            .map_err(|_| FetchError("Unable to check the HTML download response.".into()))?;
+        check_login_html(att, options, &sample)?;
+    }
     if dry_run {
         let filename = choose_filename(att, content_disp.as_deref(), &current_url, &content_type);
         let dest = resolve_dest(out, &filename, att.message_id.as_deref());
@@ -924,7 +1052,6 @@ fn download_attachment(
         )));
     }
 
-    let mut reader = resp.into_body().into_reader();
     let read_error = |e: std::io::Error, received: u64| {
         let timeout = e.kind() == std::io::ErrorKind::TimedOut
             || matches!(
@@ -951,19 +1078,8 @@ fn download_attachment(
         .map_err(|e| read_error(e, first.len() as u64))?;
     check_download_size(first.len() as u64, max_bytes)?;
 
-    let exp_html = att
-        .name
-        .as_deref()
-        .map(|n| n.to_ascii_lowercase())
-        .map(|n| n.ends_with(".html") || n.ends_with(".htm"))
-        .unwrap_or(false);
-    if content_type == "text/html" && !exp_html && looks_like_login_html(&first) {
-        crate::trace::note("download.login_page");
-        return Err(FetchError(
-            "Received a Microsoft login page instead of the file. \
-             Open Microsoft Teams to refresh your session cookies, then try again."
-                .to_string(),
-        ));
+    if inspect_html {
+        check_login_html(att, options, &first)?;
     }
 
     let filename = choose_filename(att, content_disp.as_deref(), &current_url, &content_type);
@@ -1001,6 +1117,13 @@ fn download_attachment(
                 next_disk_check = total.saturating_add(STREAM_DISK_CHECK_STEP);
             }
             fout.write_all(&buf[..n]).map_err(|e| FetchError(e.to_string()))?;
+        }
+        if let Some(size) = expected_size
+            && total != size
+        {
+            return Err(FetchError(format!(
+                "Graph reported {size} bytes but received {total}. Retry with --graph."
+            )));
         }
         fout.sync_all().map_err(|e| FetchError(e.to_string()))?;
         drop(fout);

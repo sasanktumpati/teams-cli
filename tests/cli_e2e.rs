@@ -22,6 +22,19 @@ fn teams_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
     cmd.args(args)
         .env("TEAMS_CLI_HOME", home)
         .env_remove("TEAMS_CLI_CALLER")
+        .env_remove("CURSOR_AGENT")
+        .env_remove("CURSOR_CONVERSATION_ID")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("CLAUDE_AGENT_SDK_VERSION")
+        .env_remove("CODEX_CI")
+        .env_remove("CODEX_SANDBOX")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("OPENCODE")
+        .env_remove("AIDER")
+        .env_remove("GEMINI_CLI")
+        .env_remove("GROK_AGENT")
+        .env_remove("T3_THREAD_ID")
         .env_remove("TEAMS_CLI_TRACE")
         .env_remove("TEAMS_CLI_ENABLE_WRITES")
         .env_remove("TEAMS_CLI_WRITE_ALLOWLIST")
@@ -132,6 +145,69 @@ fn raw_stats_require_explicit_capture_and_display() {
     assert_eq!(reset["calls"], 0);
     assert_eq!(reset["mode"], "off");
     assert_eq!(reset["recent"], serde_json::json!([]));
+}
+
+#[test]
+fn stats_auto_detect_agent_markers_and_respect_caller_override() {
+    let (_td, h) = home();
+    assert_eq!(teams_json(&h, &["stats", "on"])["mode"], "on");
+    assert_eq!(teams_env(&h, &["docs"], &[("CURSOR_AGENT", "1")]).code, 0);
+    assert_eq!(teams_env(&h, &["docs"], &[("CLAUDECODE", "1")]).code, 0);
+    assert_eq!(teams_env(&h, &["docs"], &[("CODEX_THREAD_ID", "thread-1")]).code, 0);
+    assert_eq!(
+        teams_env(&h, &["docs"], &[("CURSOR_AGENT", "1"), ("TEAMS_CLI_CALLER", "human")]).code,
+        0
+    );
+    assert_eq!(teams(&h, &["docs"]).code, 0);
+
+    let report = teams_json(&h, &["stats"]);
+    let rows = report["commands"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|r| r["caller"] == "agent" && r["calls"] == 3),
+        "{report}"
+    );
+    assert!(
+        rows.iter().any(|r| r["caller"] == "human" && r["calls"] == 1),
+        "{report}"
+    );
+    assert!(
+        rows.iter().any(|r| r["caller"] == "unknown" && r["calls"] == 1),
+        "{report}"
+    );
+}
+
+#[test]
+fn people_lookup_and_fuzzy_suggestions_handle_word_order_and_typos() {
+    let (_td, h) = home();
+    let reversed = teams_json(&h, &["people", "Lovelace", "Ada"]);
+    assert_eq!(reversed["person"]["id"], ADA);
+
+    let grep_reversed = teams_json(&h, &["people", "--grep", "Lovelace Ada"]);
+    let people = grep_reversed["people"].as_array().unwrap();
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0]["id"], ADA);
+
+    let typo = teams(&h, &["people", "Lovlace"]);
+    assert_eq!(typo.code, 2);
+    assert!(typo.err.contains("Did you mean: Ada Lovelace"), "{}", typo.err);
+    assert!(!typo.err.contains("\"suggestions\""), "{}", typo.err);
+
+    let conn = teams_cli::storage::archive::connect_readonly(Some(&h.join("archive.sqlite3"))).unwrap();
+    let api_err = teams_cli::query::api::person(&conn, "Lovlace", 10).unwrap_err();
+    assert_eq!(api_err.status, 404);
+    assert_eq!(api_err.code, "person_not_found");
+    let details = api_err.details.expect("structured suggestions");
+    assert_eq!(details["suggestions"][0]["name"], "Ada Lovelace");
+    assert_eq!(details["suggestions"][0]["email"], "ada@corp.test");
+}
+
+#[test]
+fn intuitive_subcommand_aliases_work() {
+    let (_td, h) = home();
+    let read = teams_json(&h, &["msg", "read", "Launch crew", "-n", "2"]);
+    assert_eq!(read["chat"]["name"], "Launch crew");
+    assert_eq!(teams(&h, &["file", "download", "--help"]).code, 0);
+    assert_eq!(teams(&h, &["presence", "check", "--help"]).code, 0);
 }
 
 #[test]
@@ -356,6 +432,7 @@ fn archive_and_download_help_explain_limits() {
     }
     let fetch = teams(td.path(), &["file", "fetch", "--help"]);
     assert!(fetch.out.contains("without network data"), "{}", fetch.out);
+    assert!(fetch.out.contains("--graph") && fetch.out.contains("Azure CLI") && fetch.out.contains("az login"));
     assert!(
         fetch.out.contains("0 = unlimited") && fetch.out.contains("[default: 0]"),
         "{}",
@@ -398,6 +475,67 @@ fn tracing_is_opt_in_private_and_does_not_change_output() {
 }
 
 #[test]
+fn graph_fetch_uses_the_original_sharing_link_and_keeps_download_links_private() {
+    use base64::Engine;
+    let td = tempfile::tempdir().unwrap();
+    let h = td.path();
+    let az = h.join("az");
+    std::fs::write(&az, r#"#!/bin/sh
+test "$1" = rest && test "$2" = --method && test "$3" = get && test "$4" = --url && test "$5" = "$EXPECTED_ENDPOINT" || exit 1
+printf '%s' "$MOCK_GRAPH"
+"#).unwrap();
+    std::fs::set_permissions(&az, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = "https://tenant.sharepoint.com/:u:/s/project/abc?e=share";
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(link);
+    let endpoint = format!("https://graph.microsoft.com/v1.0/shares/u!{encoded}/driveItem");
+    let invoke = |link: &str, extra: &[&str], destination: &str| {
+        let metadata = serde_json::json!({
+            "name":"result.zip", "size":5368709120_u64,
+            "@microsoft.graph.downloadUrl":destination,
+        })
+        .to_string();
+        let mut args = vec!["file", "fetch", link, "--graph", "--json"];
+        args.extend_from_slice(extra);
+        let o = teams_env(
+            h,
+            &args,
+            &[
+                ("PATH", h.to_str().unwrap()),
+                ("TEAMS_CLI_TRACE", "1"),
+                ("EXPECTED_ENDPOINT", &endpoint),
+                ("MOCK_GRAPH", &metadata),
+            ],
+        );
+        assert!(!o.out.contains("private-value") && !o.err.contains("private-value"));
+        o
+    };
+    let url = "https://tenant.sharepoint.com/download?sig=private-value";
+    let o = invoke(link, &["--dry-run"], url);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let result: Value = serde_json::from_str(&o.out).unwrap();
+    assert_eq!(result["name"], "result.zip");
+    assert_eq!(result["sizeBytes"], 5_368_709_120_u64);
+    assert_eq!(result["url"], link);
+    assert!(!Path::new(result["path"].as_str().unwrap()).exists());
+    let limited = invoke(link, &["--max-bytes", "100"], url);
+    assert_eq!(limited.code, 1);
+    assert!(limited.err.contains("exceeds limit of 100 bytes"), "{}", limited.err);
+    let bad = invoke(
+        link,
+        &["--dry-run"],
+        "https://unrelated.example/download?sig=private-value",
+    );
+    assert_eq!(bad.code, 1);
+    assert!(bad.err.contains("unsupported"));
+    let unsupported = invoke("https://tenant.sharepoint.com.example/file", &["--dry-run"], url);
+    assert_eq!(unsupported.code, 1);
+    assert!(unsupported.err.contains("--graph requires"));
+    let trace = std::fs::read_to_string(h.join("logs/trace.jsonl")).unwrap();
+    assert!(trace.contains("download.graph_resolved"));
+    assert!(!trace.contains("private-value") && !trace.contains(link) && !trace.contains(&encoded));
+}
+
+#[test]
 fn trace_records_download_rejection_without_url_or_error_text() {
     let td = tempfile::tempdir().unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -416,6 +554,7 @@ fn trace_records_download_rejection_without_url_or_error_text() {
     );
     worker.join().unwrap();
     assert_eq!(o.code, 1, "{}", o.err);
+    assert!(o.err.contains("access denied") && !o.err.contains("expired") && !o.err.contains("private-"));
     let log = std::fs::read_to_string(td.path().join("logs/trace.jsonl")).unwrap();
     assert!(!log.contains("private-") && !log.contains("http://") && !log.contains("Authentication failed"));
     let events: Vec<Value> = log.lines().map(|s| serde_json::from_str(s).unwrap()).collect();

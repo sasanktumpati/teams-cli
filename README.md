@@ -6,7 +6,7 @@ Reads the Teams desktop IndexedDB/LevelDB cache into an append-only SQLite archi
 
 ## Install
 
-Requires macOS with Microsoft Teams (v2).
+Requires macOS with Microsoft Teams (v2). **Azure CLI is optional.** Only `teams file fetch --graph` needs it, including `--graph --dry-run`. Archive commands, sync, and standard downloads work without `az`. See [Microsoft Graph downloads](#microsoft-graph-downloads) for setup.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sasanktumpati/teams-cli/master/install.sh | sh
@@ -125,6 +125,28 @@ teams file fetch --message 1795219003436 --max-bytes 5368709120 --out ~/Download
 
 An explicit limit also applies while streaming if the size is unknown. Disk space checks still apply without a limit. Each network read can wait up to 60 seconds; there's no overall download deadline. If a transfer stalls, the partial file is discarded and the destination is left untouched. Check the connection and rerun the same command to restart from the beginning.
 
+### Microsoft Graph downloads
+
+**Without Azure CLI:** Start with `teams file fetch --message 1795219003436 --out ~/Downloads/`. It checks for a local OneDrive copy first and follows ordinary download redirects. If Microsoft asks for sign-in, open the original file in Teams with the account that has access, complete any prompt, and retry. A sign-in redirect does not mean the Teams desktop app has signed out.
+
+**With Azure CLI:** For SharePoint and OneDrive for Business sharing links, `--graph` uses the account signed in to `az` instead of the Teams desktop session. It skips the local OneDrive lookup. Install [Azure CLI for macOS](https://learn.microsoft.com/cli/azure/install-azure-cli-macos) if needed, then sign in with a work account that can access the file:
+
+```sh
+brew install azure-cli  # Skip if az is already installed
+az login               # Skip if already signed in with the right account
+```
+
+Check the file metadata before downloading. If an agent runs the command, `az` must be on its `PATH` and signed in under the same macOS user.
+
+```sh
+teams file fetch --message 1795219003436 --graph --dry-run
+teams file fetch --message 1795219003436 --graph --out ~/Downloads/
+```
+
+If Graph cannot resolve an archived URL, try `teams file fetch '<HTTPS sharing link>' --graph` with the file's **Copy link** URL. Your organization must allow Microsoft Graph access through Azure CLI. A `403` means access was denied; changing the download method does not grant permission.
+
+`--graph` is never selected automatically. It checks the downloaded size before replacing the destination and keeps the short-lived download URL out of CLI output and traces.
+
 ## Local HTTP API & Scoped Tokens
 
 The background daemon (`teams daemon install`) listens on `http://127.0.0.1:47613` (`TEAMS_CLI_PORT` to override) and checks for cache changes every 60s.
@@ -177,7 +199,7 @@ Each line records a timestamp, version, process and thread IDs, and a diagnostic
 
 ### Local usage statistics
 
-Statistics are independent of tracing and off by default. `teams stats on` records daily counts and total execution time by command, caller and outcome, without argument values. Set `TEAMS_CLI_CALLER=agent` in an agent's environment or `TEAMS_CLI_CALLER=human` in an interactive shell. Other calls are `unknown`; the CLI doesn't inspect parent processes.
+Statistics are independent of tracing and off by default. `teams stats on` records daily counts and total execution time by command, caller and outcome, without argument values. Calls are classified automatically using known agent environment markers (such as `CURSOR_AGENT`, `CLAUDECODE`, `CODEX_THREAD_ID`, `T3_THREAD_ID`) or interactive TTY detection for `human`, with non-interactive scripts recorded as `unknown`. Set `TEAMS_CLI_CALLER=agent`, `human`, or `unknown` to override explicitly; the CLI doesn't inspect parent processes.
 
 ```sh
 teams stats on

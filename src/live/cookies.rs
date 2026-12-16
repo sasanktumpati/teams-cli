@@ -22,7 +22,8 @@ type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
 const KEYCHAIN_SERVICE: &str = "Microsoft Teams Safe Storage";
 const KEYCHAIN_ACCOUNT: &str = "Microsoft Teams";
-const PBKDF2_SALT: &[u8] = b"saltysalt";
+const PBKDF2_SALT_V10: &[u8] = b"saltysalt";
+const PBKDF2_SALT_V11: &[u8] = b"pepper";
 const PBKDF2_ITERS: u32 = 1003;
 const AES_IV: [u8; 16] = [b' '; 16];
 const WEBKIT_EPOCH_OFFSET_SEC: f64 = 11_644_473_600.0;
@@ -41,7 +42,13 @@ pub const TRUSTED_HOST_SUFFIXES: &[&str] = &[
     ".microsoftonline.com",
 ];
 
-static DERIVED_KEY_CACHE: Mutex<Option<[u8; 16]>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+pub struct KeychainAesKeys {
+    pub v10: [u8; 16],
+    pub v11: [u8; 16],
+}
+
+static DERIVED_KEY_CACHE: Mutex<Option<KeychainAesKeys>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
 pub struct AuthError(pub String);
@@ -85,10 +92,25 @@ pub fn cookies_path() -> PathBuf {
         .join("Microsoft/MSTeams/EBWebView/WV2Profile_tfw/Cookies")
 }
 
-pub fn derive_aes_key(password: &str) -> [u8; 16] {
+fn derive_aes_key_with_salt(password: &str, salt: &[u8]) -> [u8; 16] {
     let mut key = [0u8; 16];
-    pbkdf2_hmac::<Sha1>(password.as_bytes(), PBKDF2_SALT, PBKDF2_ITERS, &mut key);
+    pbkdf2_hmac::<Sha1>(password.as_bytes(), salt, PBKDF2_ITERS, &mut key);
     key
+}
+
+pub fn derive_aes_key(password: &str) -> [u8; 16] {
+    derive_aes_key_with_salt(password, PBKDF2_SALT_V10)
+}
+
+pub fn derive_v11_aes_key(password: &str) -> [u8; 16] {
+    derive_aes_key_with_salt(password, PBKDF2_SALT_V11)
+}
+
+pub fn derive_aes_keys(password: &str) -> KeychainAesKeys {
+    KeychainAesKeys {
+        v10: derive_aes_key(password),
+        v11: derive_v11_aes_key(password),
+    }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -102,8 +124,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub fn encrypt_cookie_value(plaintext: &str, host_key: &str, password: &str, db_version: i64) -> Vec<u8> {
-    let key = derive_aes_key(password);
+fn encrypt_cookie_value_versioned(
+    plaintext: &str,
+    host_key: &str,
+    password: &str,
+    db_version: i64,
+    prefix: &[u8; 3],
+    salt: &[u8],
+) -> Vec<u8> {
+    let key = derive_aes_key_with_salt(password, salt);
     let mut raw = Vec::new();
     if db_version >= 24 {
         raw.extend_from_slice(&Sha256::digest(host_key.as_bytes()));
@@ -111,9 +140,17 @@ pub fn encrypt_cookie_value(plaintext: &str, host_key: &str, password: &str, db_
     raw.extend_from_slice(plaintext.as_bytes());
     let ct = Aes128CbcEnc::new(&key.into(), &AES_IV.into()).encrypt_padded_vec::<Pkcs7>(&raw);
     let mut out = Vec::with_capacity(3 + ct.len());
-    out.extend_from_slice(b"v10");
+    out.extend_from_slice(prefix);
     out.extend_from_slice(&ct);
     out
+}
+
+pub fn encrypt_cookie_value(plaintext: &str, host_key: &str, password: &str, db_version: i64) -> Vec<u8> {
+    encrypt_cookie_value_versioned(plaintext, host_key, password, db_version, b"v10", PBKDF2_SALT_V10)
+}
+
+pub fn encrypt_cookie_value_v11(plaintext: &str, host_key: &str, password: &str, db_version: i64) -> Vec<u8> {
+    encrypt_cookie_value_versioned(plaintext, host_key, password, db_version, b"v11", PBKDF2_SALT_V11)
 }
 
 pub fn decrypt_cookie_value(
@@ -126,7 +163,7 @@ pub fn decrypt_cookie_value(
     if encrypted_value.is_empty() {
         return Ok(plain_value.to_string());
     }
-    if !encrypted_value.starts_with(b"v10") {
+    if !(encrypted_value.starts_with(b"v10") || encrypted_value.starts_with(b"v11")) {
         if !plain_value.is_empty() {
             return Ok(plain_value.to_string());
         }
@@ -145,7 +182,7 @@ pub fn decrypt_cookie_value(
     String::from_utf8(dec).map_err(|e| AuthError(format!("Decrypted cookie is not valid UTF-8: {e}")))
 }
 
-pub fn get_keychain_aes_key() -> Result<[u8; 16], AuthError> {
+pub fn get_keychain_aes_keys() -> Result<KeychainAesKeys, AuthError> {
     if let Ok(guard) = DERIVED_KEY_CACHE.lock()
         && let Some(k) = *guard
     {
@@ -185,11 +222,15 @@ pub fn get_keychain_aes_key() -> Result<[u8; 16], AuthError> {
                 .to_string(),
         ));
     }
-    let key = derive_aes_key(&pw);
+    let keys = derive_aes_keys(&pw);
     if let Ok(mut guard) = DERIVED_KEY_CACHE.lock() {
-        *guard = Some(key);
+        *guard = Some(keys);
     }
-    Ok(key)
+    Ok(keys)
+}
+
+pub fn get_keychain_aes_key() -> Result<[u8; 16], AuthError> {
+    get_keychain_aes_keys().map(|k| k.v10)
 }
 
 pub fn is_expired(expires_utc: i64, now_ts: f64) -> bool {
@@ -306,10 +347,11 @@ pub fn load_cookies(
         return Err(AuthError(format!("Could not read Teams cookie database: {err}")));
     }
 
-    let mut aes_key: Option<[u8; 16]> = None;
+    let mut aes_keys: Option<KeychainAesKeys> = None;
     let mut cookies = Vec::new();
-    let mut v10_seen = 0usize;
-    let mut v10_ok = 0usize;
+    let mut enc_seen = 0usize;
+    let mut enc_ok = 0usize;
+    let mut unsupported_prefixes: Vec<String> = Vec::new();
 
     for (host_key, name, plain, enc, path, exp, partitioned) in raw_rows {
         if is_expired(exp, now_ts) {
@@ -317,22 +359,23 @@ pub fn load_cookies(
         }
         let val = if enc.is_empty() {
             plain
-        } else if enc.starts_with(b"v10") {
-            v10_seen += 1;
-            let key = match aes_key {
+        } else if enc.starts_with(b"v10") || enc.starts_with(b"v11") {
+            enc_seen += 1;
+            let keys = match aes_keys {
                 Some(k) => k,
                 None => {
                     let k = match password {
-                        Some(p) => derive_aes_key(p),
-                        None => get_keychain_aes_key()?,
+                        Some(p) => derive_aes_keys(p),
+                        None => get_keychain_aes_keys()?,
                     };
-                    aes_key = Some(k);
+                    aes_keys = Some(k);
                     k
                 }
             };
-            match decrypt_cookie_value(&enc, &host_key, &key, db_version, &plain) {
+            let key = if enc.starts_with(b"v11") { &keys.v11 } else { &keys.v10 };
+            match decrypt_cookie_value(&enc, &host_key, key, db_version, &plain) {
                 Ok(v) => {
-                    v10_ok += 1;
+                    enc_ok += 1;
                     v
                 }
                 Err(_) => continue,
@@ -340,6 +383,12 @@ pub fn load_cookies(
         } else if !plain.is_empty() {
             plain
         } else {
+            if enc.len() >= 3 && enc[..3].iter().all(|b| b.is_ascii_alphanumeric()) {
+                let pfx = String::from_utf8_lossy(&enc[..3]).into_owned();
+                if !unsupported_prefixes.contains(&pfx) {
+                    unsupported_prefixes.push(pfx);
+                }
+            }
             continue;
         };
         cookies.push(Cookie {
@@ -351,12 +400,20 @@ pub fn load_cookies(
             partitioned,
         });
     }
-    if v10_seen > 0 && v10_ok == 0 {
+    if enc_seen > 0 && enc_ok == 0 {
         return Err(AuthError(
             "Failed to decrypt any Teams cookies. \
              Check Keychain access or reopen Microsoft Teams to refresh cookies."
                 .to_string(),
         ));
+    }
+    if enc_seen == 0 && cookies.is_empty() && !unsupported_prefixes.is_empty() {
+        unsupported_prefixes.sort();
+        return Err(AuthError(format!(
+            "Unsupported Teams cookie encryption version ({}). \
+             Update teams-cli to support this Microsoft Teams / WebView2 version.",
+            unsupported_prefixes.join(", ")
+        )));
     }
     Ok(cookies)
 }
