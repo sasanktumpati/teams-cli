@@ -3,6 +3,7 @@ pub mod compose;
 pub mod cookies;
 pub mod error;
 pub mod fetch;
+pub mod graph_auth;
 pub mod local_onedrive;
 pub mod policy;
 pub mod refs;

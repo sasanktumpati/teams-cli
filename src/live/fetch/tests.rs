@@ -150,7 +150,9 @@ fn metadata_size_mismatch_cannot_replace_a_file() {
         out: dest.to_str(),
         ..Default::default()
     };
-    let error = transfer(&att, opts, Duration::from_secs(3), att.url.clone(), &[], Some(5)).unwrap_err();
+    let error = transfer(&att, opts, Duration::from_secs(3), att.url.clone(), &[], Some(5))
+        .unwrap_err()
+        .into_fetch_error();
     worker.join().unwrap();
     assert!(error.0.contains("Graph reported 5 bytes"));
     assert_eq!(fs::read(&dest).unwrap(), b"existing");

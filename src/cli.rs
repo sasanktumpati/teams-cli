@@ -424,7 +424,19 @@ pub enum Commands {
         action: TokenAction,
     },
 
-    #[command(about = "Check for or install the latest teams-cli release from GitHub")]
+    #[command(
+        about = "Sign in to Microsoft Graph for SharePoint/OneDrive file uploads and downloads",
+        after_help = "One-time sign-in stored privately in macOS Keychain with automatic refresh. \
+                      Enables file uploads (`teams msg send --file`) and downloads (`teams file fetch`)."
+    )]
+    Auth {
+        #[command(subcommand)]
+        action: Option<AuthAction>,
+        #[arg(long, help = "Output as JSON (when showing status)")]
+        json: bool,
+    },
+
+    #[command(about = "Check for, install, or configure automatic teams-cli updates from GitHub")]
     Update {
         #[arg(long, help = "Check if a newer release is available without installing")]
         check: bool,
@@ -436,6 +448,14 @@ pub enum Commands {
         target_version: Option<String>,
         #[arg(long, help = "Reinstall even if already on the latest version")]
         force: bool,
+        #[arg(
+            long,
+            value_name = "MODE",
+            value_parser = ["on", "off", "status"],
+            conflicts_with_all = ["check", "target_version", "force"],
+            help = "Configure background auto-updates (on, off, or status)"
+        )]
+        auto: Option<String>,
         #[arg(long, help = "Output as JSON")]
         json: bool,
         #[arg(long, hide = true)]
@@ -1090,7 +1110,7 @@ pub enum FileAction {
         force_download: bool,
         #[arg(
             long,
-            help = "Use Microsoft Graph for SharePoint or OneDrive for Business links. Only this option requires Azure CLI (az login), even with --dry-run"
+            help = "Use Microsoft Graph for SharePoint or OneDrive for Business links (requires `teams auth login`)"
         )]
         graph: bool,
         #[arg(long, help = "Inspect size, MIME type, and destination without downloading")]
@@ -1257,6 +1277,36 @@ pub enum PresenceMessageAction {
     Clear {
         #[command(flatten)]
         flags: LightWriteArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AuthAction {
+    #[command(about = "Sign in once via browser PKCE (or --device-code) and store refresh token in Keychain")]
+    Login {
+        #[arg(
+            long,
+            help = "Use Microsoft device code flow instead of opening a local browser callback"
+        )]
+        device_code: bool,
+        #[arg(long, help = "Entra ID tenant id or domain (default: organizations)")]
+        tenant: Option<String>,
+        #[arg(long, help = "Override OAuth public client id (default: Microsoft Graph CLI)")]
+        client_id: Option<String>,
+        #[arg(long, help = "Override space-separated OAuth scopes")]
+        scope: Option<String>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Show Microsoft Graph sign-in status, account, scopes, and token expiry")]
+    Status {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Remove the stored Microsoft Graph OAuth token from Keychain")]
+    Logout {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
 }
 
@@ -1556,6 +1606,12 @@ impl Commands {
                 | TokenAction::Revoke { json, .. }
                 | TokenAction::Prune { json } => *json,
             },
+            Commands::Auth { action, json } => match action {
+                None => *json,
+                Some(
+                    AuthAction::Login { json: j, .. } | AuthAction::Status { json: j } | AuthAction::Logout { json: j },
+                ) => *j || *json,
+            },
             Commands::Debug { .. }
             | Commands::Daemon { .. }
             | Commands::Completions { .. }
@@ -1573,6 +1629,7 @@ impl Commands {
             | Commands::Completions { .. }
             | Commands::Debug { .. }
             | Commands::Token { .. }
+            | Commands::Auth { .. }
             | Commands::Update { .. }
             | Commands::Chat {
                 action: ChatAction::Export { .. },
@@ -1833,6 +1890,8 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             let conn = api::open_archive_readonly()?;
             let mut s = api::status(&conn)?;
             s["daemon"] = launchd::status();
+            s["graphAuth"] = crate::live::graph_auth::status();
+            s["autoUpdate"] = update::auto_update_status();
             let healthy = s["healthy"].as_bool().unwrap_or(false);
             if json {
                 fmt::print_json(&s);
@@ -1888,6 +1947,26 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
                 );
             } else {
                 println!("Daemon    not installed - run `teams daemon install`");
+            }
+            let g = &s["graphAuth"];
+            if g["authenticated"].as_bool().unwrap_or(false) {
+                println!(
+                    "Graph     signed in as {}",
+                    g["account"].as_str().unwrap_or("active account")
+                );
+            } else {
+                println!("Graph     not signed in - run `teams auth login` for file uploads & downloads");
+            }
+            let au = &s["autoUpdate"];
+            let au_state = if au["enabled"].as_bool().unwrap_or(false) {
+                "on"
+            } else {
+                "off"
+            };
+            if let Some(to_v) = au["lastAutoUpdatedTo"].as_str() {
+                println!("Auto-upd  {au_state} (last upgraded to v{to_v})");
+            } else {
+                println!("Auto-upd  {au_state} (configure with `teams update --auto on|off`)");
             }
             println!(
                 "Backups   {} (latest: {})",
@@ -2560,6 +2639,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
         Commands::Archive { action } => run_archive(action),
         Commands::Daemon { action } => run_daemon(action),
         Commands::Token { action } => run_token(action),
+        Commands::Auth { action, json } => run_auth(action.unwrap_or(AuthAction::Status { json }), json),
         Commands::Debug { action } => run_debug(action),
         Commands::Completions { shell } => {
             print!("{}", completions::generate_script(shell));
@@ -2569,11 +2649,34 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             check,
             target_version,
             force,
+            auto,
             json,
             background_check,
         } => {
             if background_check {
                 update::run_background_check();
+                return Ok(0);
+            }
+            if let Some(mode) = auto {
+                let st = update::set_auto_update(&mode).map_err(CliError::Runtime)?;
+                if json {
+                    fmt::print_json(&st);
+                } else {
+                    let state = if st["enabled"].as_bool().unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    println!("Background auto-updates: {state}");
+                    if let (Some(from_v), Some(to_v)) =
+                        (st["lastAutoUpdatedFrom"].as_str(), st["lastAutoUpdatedTo"].as_str())
+                    {
+                        println!("Last auto-update: v{from_v} -> v{to_v}");
+                    }
+                    if let Some(err) = st["lastError"].as_str() {
+                        println!("Last auto-update error: {err}");
+                    }
+                }
                 return Ok(0);
             }
             let opts = update::UpdateOptions {
@@ -2604,6 +2707,12 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
                     println!("  {green}{:<12}{reset} {}", "installed", outcome.binary_path);
                     if outcome.daemon_restarted {
                         println!("  {green}{:<12}{reset} restarted", "daemon");
+                    }
+                    if !crate::live::graph_auth::is_authenticated() {
+                        println!(
+                            "  {dim}{:<12}{reset} run `teams auth login` once for file uploads & downloads",
+                            "tip"
+                        );
                     }
                 } else if outcome.update_available {
                     println!(
@@ -3567,6 +3676,9 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                 if let Some(fs) = res["files"].as_array().filter(|a| !a.is_empty()) {
                     let names: Vec<&str> = fs.iter().filter_map(|f| f["name"].as_str()).collect();
                     println!("  Files:   {}", names.join(", "));
+                    if !crate::live::graph_auth::is_authenticated() {
+                        println!("  Auth:    not signed in - run `teams auth login` before sending files");
+                    }
                 }
                 if let Some(at) = res["scheduledAt"].as_str() {
                     println!("  Send at: {at}");
@@ -4721,6 +4833,73 @@ fn run_daemon(action: DaemonAction) -> Result<i32, CliError> {
             log_stderr,
         } => {
             daemon::serve(port, interval, !no_sync, allow_writes, !log_stderr).map_err(CliError::Runtime)?;
+            Ok(0)
+        }
+    }
+}
+
+fn run_auth(action: AuthAction, parent_json: bool) -> Result<i32, CliError> {
+    match action {
+        AuthAction::Login {
+            device_code,
+            tenant,
+            client_id,
+            scope,
+            json,
+        } => {
+            let json = json || parent_json;
+            crate::live::graph_auth::validate_login_params(tenant.as_deref(), client_id.as_deref(), scope.as_deref())
+                .map_err(|e| CliError::Api(api::ApiError::bad("bad_param", e)))?;
+            let st =
+                crate::live::graph_auth::login(device_code, tenant.as_deref(), client_id.as_deref(), scope.as_deref())
+                    .map_err(CliError::Runtime)?;
+            if json {
+                fmt::print_json(&st);
+            } else {
+                let acct = st["account"].as_str().unwrap_or("unknown account");
+                let storage = st["storage"].as_str().unwrap_or("keychain");
+                println!("Signed in to Microsoft Graph as {acct} (stored in {storage}).");
+                if let Some(exp) = st["expiresAt"].as_str() {
+                    println!("Access token expires {exp} (refreshes automatically).");
+                }
+            }
+            Ok(0)
+        }
+        AuthAction::Status { json } => {
+            let json = json || parent_json;
+            let st = crate::live::graph_auth::status();
+            if json {
+                fmt::print_json(&st);
+            } else if st["authenticated"].as_bool().unwrap_or(false) {
+                let acct = st["account"].as_str().unwrap_or("signed in");
+                let tenant = st["tenant"].as_str().unwrap_or("");
+                let exp = st["expiresAt"].as_str().unwrap_or("unknown");
+                let storage = st["storage"].as_str().unwrap_or("keychain");
+                println!("Microsoft Graph: signed in as {acct} (tenant: {tenant}, storage: {storage})");
+                println!("Access token expires: {exp} (refreshes automatically)");
+                if let Some(scopes) = st["scopes"].as_array() {
+                    let list: Vec<&str> = scopes.iter().filter_map(Value::as_str).collect();
+                    println!("Scopes: {}", list.join(" "));
+                }
+            } else {
+                println!("Microsoft Graph: not signed in");
+                if let Some(err) = st["error"].as_str() {
+                    println!("Error: {err}");
+                }
+                println!("Run `teams auth login` once to enable Graph file uploads and downloads.");
+            }
+            Ok(0)
+        }
+        AuthAction::Logout { json } => {
+            let json = json || parent_json;
+            let removed = crate::live::graph_auth::logout().map_err(CliError::Runtime)?;
+            if json {
+                fmt::print_json(&json!({"ok": true, "removed": removed}));
+            } else if removed {
+                println!("Removed Microsoft Graph sign-in token.");
+            } else {
+                println!("Microsoft Graph was not signed in.");
+            }
             Ok(0)
         }
     }

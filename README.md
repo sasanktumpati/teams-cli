@@ -6,7 +6,7 @@ Reads the Teams desktop IndexedDB/LevelDB cache into an append-only SQLite archi
 
 ## Install
 
-Requires macOS with Microsoft Teams (v2). **Azure CLI is optional.** Only `teams file fetch --graph` needs it, including `--graph --dry-run`. Archive commands, sync, and standard downloads work without `az`. See [Microsoft Graph downloads](#microsoft-graph-downloads) for setup.
+Requires macOS with Microsoft Teams (v2). For SharePoint/OneDrive file uploads (`teams msg send --file`) and Graph downloads (`teams file fetch`), run the optional one-time `teams auth login` (no external CLI required). See [Microsoft Graph file auth](#microsoft-graph-file-auth) for setup.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sasanktumpati/teams-cli/master/install.sh | sh
@@ -125,27 +125,27 @@ teams file fetch --message 1795219003436 --max-bytes 5368709120 --out ~/Download
 
 An explicit limit also applies while streaming if the size is unknown. Disk space checks still apply without a limit. Each network read can wait up to 60 seconds; there's no overall download deadline. If a transfer stalls, the partial file is discarded and the destination is left untouched. Check the connection and rerun the same command to restart from the beginning.
 
-### Microsoft Graph downloads
+### Microsoft Graph file auth
 
-**Without Azure CLI:** Start with `teams file fetch --message 1795219003436 --out ~/Downloads/`. It checks for a local OneDrive copy first and follows ordinary download redirects. If Microsoft asks for sign-in, open the original file in Teams with the account that has access, complete any prompt, and retry. A sign-in redirect does not mean the Teams desktop app has signed out.
-
-**With Azure CLI:** For SharePoint and OneDrive for Business sharing links, `--graph` uses the account signed in to `az` instead of the Teams desktop session. It skips the local OneDrive lookup. Install [Azure CLI for macOS](https://learn.microsoft.com/cli/azure/install-azure-cli-macos) if needed, then sign in with a work account that can access the file:
+Sign in once to enable zero-friction SharePoint/OneDrive file uploads (`teams msg send --file`) and downloads (`teams file fetch`):
 
 ```sh
-brew install azure-cli  # Skip if az is already installed
-az login               # Skip if already signed in with the right account
+teams auth login                 # Opens browser; stores refresh token in macOS Keychain
+teams auth login --device-code   # Headless / SSH alternative
+teams auth status
+teams auth logout
 ```
 
-Check the file metadata before downloading. If an agent runs the command, `az` must be on its `PATH` and signed in under the same macOS user.
+Tokens refresh automatically in the background (no external `az` CLI required). Under a custom `TEAMS_CLI_HOME`, the token record is stored in private `0600` `$TEAMS_CLI_HOME/graph-auth.json` instead of macOS Keychain. Once signed in:
+- `teams msg send "Project" "Report attached" --file ./report.pdf --yes` uploads to OneDrive / SharePoint via Microsoft Graph and attaches the file natively.
+- `teams file fetch` automatically falls back to Microsoft Graph when a SharePoint link redirects to sign-in, or pass `--graph` explicitly to go straight to Graph.
 
 ```sh
 teams file fetch --message 1795219003436 --graph --dry-run
 teams file fetch --message 1795219003436 --graph --out ~/Downloads/
 ```
 
-If Graph cannot resolve an archived URL, try `teams file fetch '<HTTPS sharing link>' --graph` with the file's **Copy link** URL. Your organization must allow Microsoft Graph access through Azure CLI. A `403` means access was denied; changing the download method does not grant permission.
-
-`--graph` is never selected automatically. It checks the downloaded size before replacing the destination and keeps the short-lived download URL out of CLI output and traces.
+If Graph cannot resolve an archived URL, try `teams file fetch '<HTTPS sharing link>' --graph` with the file's **Copy link** URL. It checks the downloaded size before replacing the destination and keeps the short-lived download URL out of CLI output and traces.
 
 ## Local HTTP API & Scoped Tokens
 
@@ -176,6 +176,7 @@ An optional typed Executor wrapper lives in `executor-app/` (`executor-app/deplo
 
 ```sh
 teams daemon status | restart | uninstall | logs [--follow] | run [--allow-writes]
+teams update [--check] [--auto on|off|status]
 teams archive verify | migrations | reindex | repair-people
 teams archive backup --out ~/teams-backup.sqlite3.xz
 teams archive restore ~/teams-backup.sqlite3.xz --yes

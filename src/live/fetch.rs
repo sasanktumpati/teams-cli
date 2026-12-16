@@ -9,11 +9,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 mod graph;
@@ -796,23 +796,42 @@ fn fetch_one_resolved(att: &ResolvedAttachment, options: FetchOptions<'_>) -> Re
 
 fn sign_in_required(att: &ResolvedAttachment, options: FetchOptions<'_>, reason: &str) -> FetchError {
     let next = if options.graph {
-        "Check the Azure CLI account's access to the file and retry with --graph."
+        "Run `teams auth login` and verify your Microsoft account has access to the file, then retry."
     } else if graph::supported(&att.url) {
-        "Retry `teams file fetch` with --graph using an authorized Azure CLI account, or open the file in Teams and retry."
+        "Run `teams auth login` once to enable automatic Microsoft Graph downloads, or open the file in Teams and retry."
     } else {
         "Open the original file in Teams and complete any sign-in prompt, then retry."
     };
     FetchError(format!("{reason} {next}"))
 }
 
-fn check_login_html(att: &ResolvedAttachment, options: FetchOptions<'_>, sample: &[u8]) -> Result<(), FetchError> {
+enum TransferError {
+    SignInRequired(FetchError),
+    Other(FetchError),
+}
+
+impl TransferError {
+    fn into_fetch_error(self) -> FetchError {
+        match self {
+            TransferError::SignInRequired(e) | TransferError::Other(e) => e,
+        }
+    }
+}
+
+impl From<FetchError> for TransferError {
+    fn from(e: FetchError) -> Self {
+        TransferError::Other(e)
+    }
+}
+
+fn check_login_html(att: &ResolvedAttachment, options: FetchOptions<'_>, sample: &[u8]) -> Result<(), TransferError> {
     if looks_like_login_html(sample) {
         crate::trace::note("download.login_page");
-        return Err(sign_in_required(
+        return Err(TransferError::SignInRequired(sign_in_required(
             att,
             options,
             "Received a Microsoft login page instead of the file.",
-        ));
+        )));
     }
     Ok(())
 }
@@ -826,56 +845,82 @@ fn media_type(headers: &ureq::http::HeaderMap) -> &str {
         .trim()
 }
 
+fn download_via_graph(
+    att: &ResolvedAttachment,
+    options: FetchOptions<'_>,
+    read_timeout: Duration,
+) -> Result<Value, FetchError> {
+    let file = graph::resolve(att)?;
+    if options.dry_run {
+        let name = sanitize_filename(&file.name);
+        let dest = resolve_dest(options.out, &name, att.message_id.as_deref());
+        return Ok(json!({
+            "dryRun": true,
+            "path": dest.to_string_lossy(),
+            "sizeBytes": file.size,
+            "contentType": compose::guess_mime_from_filename(&name),
+            "url": att.url,
+            "name": name,
+            "kind": att.kind,
+            "source": "download",
+        }));
+    }
+    if options.max_bytes > 0 && file.size > options.max_bytes {
+        return Err(FetchError(format!(
+            "Refusing download of {} bytes (exceeds limit of {} bytes). If expected, retry with --max-bytes {}.",
+            file.size, options.max_bytes, file.size
+        )));
+    }
+    let resolved = ResolvedAttachment {
+        name: Some(file.name),
+        ..att.clone()
+    };
+    let graph_opts = FetchOptions { graph: true, ..options };
+    transfer(&resolved, graph_opts, read_timeout, file.url, &[], Some(file.size))
+        .map_err(TransferError::into_fetch_error)
+}
+
 fn download_attachment(
     att: &ResolvedAttachment,
     options: FetchOptions<'_>,
     read_timeout: Duration,
 ) -> Result<Value, FetchError> {
     if options.graph {
-        let file = graph::resolve(att)?;
-        if options.dry_run {
-            let name = sanitize_filename(&file.name);
-            let dest = resolve_dest(options.out, &name, att.message_id.as_deref());
-            return Ok(json!({
-                "dryRun": true,
-                "path": dest.to_string_lossy(),
-                "sizeBytes": file.size,
-                "contentType": compose::guess_mime_from_filename(&name),
-                "url": att.url,
-                "name": name,
-                "kind": att.kind,
-                "source": "download",
-            }));
-        }
-        if options.max_bytes > 0 && file.size > options.max_bytes {
-            return Err(FetchError(format!(
-                "Refusing download of {} bytes (exceeds limit of {} bytes). If expected, retry with --max-bytes {}.",
-                file.size, options.max_bytes, file.size
-            )));
-        }
-        let resolved = ResolvedAttachment {
-            name: Some(file.name),
-            ..att.clone()
-        };
-        return transfer(&resolved, options, read_timeout, file.url, &[], Some(file.size));
+        return download_via_graph(att, options, read_timeout);
     }
     let cookies = if cookies::is_trusted_url(&att.url) {
-        cookies::load_cookies(None, None, None).map_err(|e| {
-            crate::trace::note("download.session_load_error");
-            FetchError(e.to_string())
-        })?
+        match cookies::load_cookies(None, None, None) {
+            Ok(c) => c,
+            Err(e) => {
+                crate::trace::note("download.session_load_error");
+                if graph::supported(&att.url) && crate::live::graph_auth::is_authenticated() {
+                    crate::trace::note("download.graph_fallback");
+                    return download_via_graph(att, options, read_timeout);
+                }
+                return Err(FetchError(e.to_string()));
+            }
+        }
     } else {
         Vec::new()
     };
 
-    transfer(
+    match transfer(
         att,
         options,
         read_timeout,
         rewrite_download_url(&att.url),
         &cookies,
         None,
-    )
+    ) {
+        Ok(v) => Ok(v),
+        Err(TransferError::SignInRequired(_))
+            if graph::supported(&att.url) && crate::live::graph_auth::is_authenticated() =>
+        {
+            crate::trace::note("download.graph_fallback");
+            download_via_graph(att, options, read_timeout)
+        }
+        Err(err) => Err(err.into_fetch_error()),
+    }
 }
 
 fn transfer(
@@ -885,7 +930,7 @@ fn transfer(
     initial_url: String,
     cookies: &[cookies::Cookie],
     expected_size: Option<u64>,
-) -> Result<Value, FetchError> {
+) -> Result<Value, TransferError> {
     let FetchOptions {
         out,
         max_bytes,
@@ -903,10 +948,10 @@ fn transfer(
     let resp = loop {
         let parsed = Url::parse(&current_url).map_err(|_| FetchError("Invalid download URL.".into()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(FetchError(format!(
+            return Err(TransferError::Other(FetchError(format!(
                 "Unsupported URL scheme: {}",
                 Quoted(parsed.scheme())
-            )));
+            ))));
         }
         if cookies::is_login_host(parsed.host_str()) {
             if use_head && hop > 0 {
@@ -917,16 +962,16 @@ fn transfer(
                 continue;
             }
             crate::trace::note("download.login_redirect");
-            return Err(sign_in_required(
+            return Err(TransferError::SignInRequired(sign_in_required(
                 att,
                 options,
                 "The download points to Microsoft sign-in instead of a file.",
-            ));
+            )));
         }
-        if options.graph && !graph::supported(&current_url) {
-            return Err(FetchError(
+        if options.graph && !graph::download_destination_allowed(&current_url) {
+            return Err(TransferError::Other(FetchError(
                 "Unexpected Graph download destination. Expected an HTTPS SharePoint file.".into(),
-            ));
+            )));
         }
         let req_url = parsed.as_str();
         let hdr = cookies::build_cookie_header(cookies, req_url, None);
@@ -967,16 +1012,16 @@ fn transfer(
             continue;
         }
         if status == 401 {
-            return Err(sign_in_required(
+            return Err(TransferError::SignInRequired(sign_in_required(
                 att,
                 options,
                 "The file service rejected the request (HTTP 401).",
-            ));
+            )));
         }
         if status == 403 {
-            return Err(FetchError(
+            return Err(TransferError::Other(FetchError(
                 "File access denied (HTTP 403). Check that your account has permission to download this file.".into(),
-            ));
+            )));
         }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp
@@ -985,22 +1030,26 @@ fn transfer(
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| FetchError(format!("HTTP {status} redirect without Location header")))?;
             if hop >= MAX_REDIRECTS {
-                return Err(FetchError(format!(
+                return Err(TransferError::Other(FetchError(format!(
                     "Too many redirects (exceeded {MAX_REDIRECTS} hops)"
-                )));
+                ))));
             }
             let next = parsed
                 .join(loc)
                 .map_err(|e| FetchError(format!("Invalid redirect URL: {e}")))?;
             if parsed.scheme() == "https" && next.scheme() != "https" {
-                return Err(FetchError("Refusing an insecure download redirect.".into()));
+                return Err(TransferError::Other(FetchError(
+                    "Refusing an insecure download redirect.".into(),
+                )));
             }
             current_url = next.to_string();
             hop += 1;
             continue;
         }
         if !(200..300).contains(&status) {
-            return Err(FetchError(format!("Download failed with HTTP {status}.")));
+            return Err(TransferError::Other(FetchError(format!(
+                "Download failed with HTTP {status}."
+            ))));
         }
         break resp;
     };
@@ -1046,10 +1095,10 @@ fn transfer(
         && let Some(cl) = content_len
         && cl > max_bytes
     {
-        return Err(FetchError(format!(
+        return Err(TransferError::Other(FetchError(format!(
             "Refusing download of {cl} bytes (exceeds limit of {max_bytes} bytes). \
              If expected, retry with --max-bytes {cl}."
-        )));
+        ))));
     }
 
     let read_error = |e: std::io::Error, received: u64| {
@@ -1094,6 +1143,90 @@ fn transfer(
         hex::encode(rnd)
     ));
 
+    fn format_human_bytes(n: u64) -> String {
+        const KIB: f64 = 1024.0;
+        const MIB: f64 = KIB * 1024.0;
+        const GIB: f64 = MIB * 1024.0;
+        let v = n as f64;
+        if v >= GIB {
+            format!("{:.2} GB", v / GIB)
+        } else if v >= MIB {
+            format!("{:.1} MB", v / MIB)
+        } else if v >= KIB {
+            format!("{:.1} KB", v / KIB)
+        } else {
+            format!("{n} B")
+        }
+    }
+
+    struct DownloadProgress {
+        enabled: bool,
+        label: String,
+        expected: Option<u64>,
+        started: Instant,
+        last_drawn: Instant,
+        drawn: bool,
+    }
+
+    impl DownloadProgress {
+        fn new(filename: &str, expected: Option<u64>) -> Self {
+            let now = Instant::now();
+            let label: String = filename.chars().take(36).collect();
+            Self {
+                enabled: std::io::stderr().is_terminal(),
+                label,
+                expected,
+                started: now,
+                last_drawn: now - Duration::from_secs(1),
+                drawn: false,
+            }
+        }
+
+        fn update(&mut self, received: u64) {
+            if !self.enabled || self.last_drawn.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+            self.last_drawn = Instant::now();
+            self.drawn = true;
+            let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+            let speed = format_human_bytes((received as f64 / elapsed) as u64);
+            let line = match self.expected.filter(|&e| e > 0) {
+                Some(total) => {
+                    let pct = ((received as f64 / total as f64) * 100.0).min(100.0);
+                    format!(
+                        "\r\x1b[2K  Downloading {}  {} / {} ({pct:.1}%)  {speed}/s",
+                        self.label,
+                        format_human_bytes(received),
+                        format_human_bytes(total)
+                    )
+                }
+                None => format!(
+                    "\r\x1b[2K  Downloading {}  {}  {speed}/s",
+                    self.label,
+                    format_human_bytes(received)
+                ),
+            };
+            let mut err = std::io::stderr();
+            let _ = err.write_all(line.as_bytes());
+            let _ = err.flush();
+        }
+
+        fn clear(&mut self) {
+            if self.drawn {
+                let mut err = std::io::stderr();
+                let _ = err.write_all(b"\r\x1b[2K");
+                let _ = err.flush();
+                self.drawn = false;
+            }
+        }
+    }
+
+    impl Drop for DownloadProgress {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
     let size_bytes = (|| -> Result<u64, FetchError> {
         let mut fout = OpenOptions::new()
             .write(true)
@@ -1101,8 +1234,10 @@ fn transfer(
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| FetchError(e.to_string()))?;
+        let mut progress = DownloadProgress::new(&filename, content_len);
         let mut total = first.len() as u64;
         fout.write_all(&first).map_err(|e| FetchError(e.to_string()))?;
+        progress.update(total);
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut next_disk_check = STREAM_DISK_CHECK_STEP;
         loop {
@@ -1117,7 +1252,9 @@ fn transfer(
                 next_disk_check = total.saturating_add(STREAM_DISK_CHECK_STEP);
             }
             fout.write_all(&buf[..n]).map_err(|e| FetchError(e.to_string()))?;
+            progress.update(total);
         }
+        progress.clear();
         if let Some(size) = expected_size
             && total != size
         {

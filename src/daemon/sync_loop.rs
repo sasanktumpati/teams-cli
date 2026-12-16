@@ -123,10 +123,14 @@ impl SyncCoordinator {
                 )
             };
             if skip {
+                let _ = crate::update::spawn_background_check_if_due();
                 return base_interval;
             }
         }
         let _ = self.sync_now(true, false);
+        if self.fast_change_check {
+            let _ = crate::update::spawn_background_check_if_due();
+        }
         let fails = self.state.lock().unwrap_or_else(|p| p.into_inner()).consecutive_errors;
         if fails == 0 {
             base_interval

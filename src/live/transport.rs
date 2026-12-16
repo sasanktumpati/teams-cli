@@ -56,7 +56,11 @@ pub fn agent_with_timeouts(connect_timeout: Duration, read_timeout: Duration) ->
 
 pub fn is_allowed_endpoint_url(url_str: &str) -> bool {
     Url::parse(url_str).is_ok_and(|u| match u.scheme() {
-        "https" => cookies::is_trusted_host(u.host_str()),
+        "https" => {
+            cookies::is_trusted_host(u.host_str())
+                || u.host_str()
+                    .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("graph.microsoft.com"))
+        }
         "http" => matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
         _ => false,
     })

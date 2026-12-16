@@ -424,30 +424,120 @@ impl LiveService {
 
         let mut uploaded_files = Vec::with_capacity(req.files.len());
         if !req.files.is_empty() {
-            let sp = self.session.sharepoint_session_for(ch_folder.is_some())?;
-            for f in &req.files {
-                let up = match &f.source {
-                    FileSource::Bytes(bytes) => self.track_upstream(sharepoint::upload_file(
-                        &self.transport,
-                        &sp,
-                        ch_folder,
-                        &f.filename,
-                        bytes,
-                    ))?,
-                    FileSource::Path { path, size_bytes } => {
-                        let mut file = File::open(path)
-                            .map_err(|e| LiveError::bad(format!("Cannot open file '{}': {e}", path.display())))?;
-                        self.track_upstream(sharepoint::upload_file_reader(
-                            &self.transport,
-                            &sp,
-                            ch_folder,
-                            &f.filename,
-                            *size_bytes,
-                            &mut file,
-                        ))?
+            let is_ch = ch_folder.is_some();
+            let cookie_sp = match self.session.sharepoint_session_for(is_ch) {
+                Ok(sp) => {
+                    let has_needed = if is_ch {
+                        sp.team_cookie_header.is_some()
+                    } else {
+                        sp.personal_cookie_header.is_some()
+                    };
+                    if has_needed { Ok(Some(sp)) } else { Ok(None) }
+                }
+                Err(e) if e.kind == crate::live::error::LiveErrorKind::Unauthorized => Ok(None),
+                Err(e) => Err(e),
+            };
+            let upload_with_graph = |files: &[FileUpload],
+                                     transport: &crate::live::transport::Transport,
+                                     folder: Option<&str>|
+             -> Result<Vec<crate::live::refs::UploadedFile>, LiveError> {
+                let mut token = crate::live::graph_auth::get_access_token()?.ok_or_else(|| {
+                    LiveError::auth("File uploads require signing in. Run `teams auth login` once, then try again.")
+                })?;
+                let mut out = Vec::with_capacity(files.len());
+                for f in files {
+                    let run_one = |tok: &str| match &f.source {
+                        FileSource::Bytes(bytes) => {
+                            sharepoint::upload_file_graph(transport, tok, folder, &f.filename, bytes)
+                        }
+                        FileSource::Path { path, size_bytes } => {
+                            let mut file = File::open(path)
+                                .map_err(|e| LiveError::bad(format!("Cannot open file '{}': {e}", path.display())))?;
+                            sharepoint::upload_file_graph_reader(
+                                transport,
+                                tok,
+                                folder,
+                                &f.filename,
+                                *size_bytes,
+                                &mut file,
+                            )
+                        }
+                    };
+                    let up = match run_one(&token) {
+                        Ok(u) => u,
+                        Err(e) if e.kind == crate::live::error::LiveErrorKind::Unauthorized => {
+                            if let Ok(Some(fresh)) = crate::live::graph_auth::force_refresh_access_token(&token) {
+                                token = fresh;
+                                run_one(&token)?
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    out.push(up);
+                }
+                Ok(out)
+            };
+
+            match cookie_sp {
+                Ok(Some(sp)) => {
+                    let mut cookie_out = Vec::with_capacity(req.files.len());
+                    let mut cookie_auth_failed = false;
+                    for f in &req.files {
+                        let res = match &f.source {
+                            FileSource::Bytes(bytes) => self.track_upstream(sharepoint::upload_file(
+                                &self.transport,
+                                &sp,
+                                ch_folder,
+                                &f.filename,
+                                bytes,
+                            )),
+                            FileSource::Path { path, size_bytes } => {
+                                let mut file = File::open(path).map_err(|e| {
+                                    LiveError::bad(format!("Cannot open file '{}': {e}", path.display()))
+                                })?;
+                                self.track_upstream(sharepoint::upload_file_reader(
+                                    &self.transport,
+                                    &sp,
+                                    ch_folder,
+                                    &f.filename,
+                                    *size_bytes,
+                                    &mut file,
+                                ))
+                            }
+                        };
+                        match res {
+                            Ok(up) => cookie_out.push(up),
+                            Err(e)
+                                if e.kind == crate::live::error::LiveErrorKind::Unauthorized
+                                    && cookie_out.is_empty()
+                                    && crate::live::graph_auth::is_authenticated() =>
+                            {
+                                cookie_auth_failed = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
-                };
-                uploaded_files.push(up);
+                    if cookie_auth_failed {
+                        uploaded_files =
+                            self.track_upstream(upload_with_graph(&req.files, &self.transport, ch_folder))?;
+                    } else {
+                        uploaded_files = cookie_out;
+                    }
+                }
+                Ok(None) => {
+                    uploaded_files = self.track_upstream(upload_with_graph(&req.files, &self.transport, ch_folder))?;
+                }
+                Err(e) => {
+                    if crate::live::graph_auth::is_authenticated() {
+                        uploaded_files =
+                            self.track_upstream(upload_with_graph(&req.files, &self.transport, ch_folder))?;
+                    } else {
+                        return Err(e);
+                    }
+                }
             }
         }
 

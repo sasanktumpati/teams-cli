@@ -1,8 +1,8 @@
 use super::{FetchError, ResolvedAttachment, is_sharepoint};
-use crate::paths::{self, CommandTimeoutError};
+use crate::live::{graph_auth, transport};
 use base64::Engine;
 use serde::Deserialize;
-use std::process::Command;
+use std::io::Read;
 use std::time::Duration;
 use url::Url;
 
@@ -16,6 +16,17 @@ pub(super) fn supported(raw: &str) -> bool {
     })
 }
 
+pub(super) fn download_destination_allowed(raw: &str) -> bool {
+    if supported(raw) {
+        return true;
+    }
+    if graph_auth::graph_api_base().is_ok_and(|b| b.starts_with("http://")) {
+        return Url::parse(raw)
+            .is_ok_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+    }
+    false
+}
+
 #[derive(Deserialize)]
 pub(super) struct File {
     pub name: String,
@@ -24,49 +35,81 @@ pub(super) struct File {
     pub url: String,
 }
 
-fn endpoint(link: &str) -> Result<String, FetchError> {
+fn endpoint(base: &str, link: &str) -> Result<String, FetchError> {
     if !supported(link) {
         return Err(FetchError(
             "--graph requires an HTTPS SharePoint or OneDrive for Business sharing link.".into(),
         ));
     }
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(link);
-    Ok(format!("https://graph.microsoft.com/v1.0/shares/u!{encoded}/driveItem"))
+    Ok(format!(
+        "{}/v1.0/shares/u!{encoded}/driveItem",
+        base.trim_end_matches('/')
+    ))
 }
 
 pub(super) fn resolve(att: &ResolvedAttachment) -> Result<File, FetchError> {
-    let endpoint = endpoint(&att.url)?;
-    let mut az = Command::new("az");
-    az.args([
-        "rest",
-        "--method",
-        "get",
-        "--url",
-        &endpoint,
-        "--output",
-        "json",
-        "--only-show-errors",
-    ])
-    .env("AZURE_CORE_COLLECT_TELEMETRY", "no")
-    .env("AZURE_LOGGING_ENABLE_LOG_FILE", "no");
-    let result = paths::run_command_with_timeout(&mut az, Duration::from_secs(60)).map_err(|e| {
-        FetchError(match e {
-            CommandTimeoutError::TimedOut => "Azure CLI timed out resolving the SharePoint file.".into(),
-            CommandTimeoutError::Io(_) => "Could not start `az`. Install Azure CLI to use --graph.".into(),
-        })
-    })?;
-    if !result.status.success() {
+    let base = graph_auth::graph_api_base().map_err(|e| FetchError(e.message))?;
+    let endpoint = endpoint(&base, &att.url)?;
+    let mut token = graph_auth::require_access_token().map_err(|e| FetchError(e.message))?;
+    let agent = transport::agent(Duration::from_secs(60));
+    let mut retried = false;
+    let resp = loop {
+        let auth = format!("Bearer {token}");
+        let resp = agent
+            .get(&endpoint)
+            .header("Authorization", &auth)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|_| {
+                crate::trace::note("download.graph_lookup_failed");
+                FetchError("Microsoft Graph request failed. Check your connection and retry.".into())
+            })?;
+        let status = resp.status().as_u16();
+        crate::trace::response("download.graph_response", status);
+        if status == 401 && !retried {
+            retried = true;
+            if let Ok(Some(fresh)) = graph_auth::force_refresh_access_token(&token) {
+                token = fresh;
+                continue;
+            }
+        }
+        break resp;
+    };
+    let status = resp.status().as_u16();
+    if status == 401 {
         crate::trace::note("download.graph_lookup_failed");
         return Err(FetchError(
-            "Microsoft Graph could not resolve the file. Check `az login` for the correct account, \
-             Graph permissions and the original SharePoint sharing link."
+            "Microsoft Graph rejected the token (HTTP 401). Run `teams auth login` and retry.".into(),
+        ));
+    }
+    if status == 403 {
+        crate::trace::note("download.graph_lookup_failed");
+        return Err(FetchError(
+            "Microsoft Graph denied access to this file (HTTP 403). Check file permissions or run `teams auth login`."
                 .into(),
         ));
     }
-    let file: File = serde_json::from_slice(&result.stdout).map_err(|_| {
+    if status == 404 {
+        crate::trace::note("download.graph_lookup_failed");
+        return Err(FetchError(
+            "Microsoft Graph could not find this file (HTTP 404). Try the file's Copy link URL.".into(),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        crate::trace::note("download.graph_lookup_failed");
+        return Err(FetchError(format!("Microsoft Graph lookup failed (HTTP {status}).")));
+    }
+    let mut body = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut body)
+        .map_err(|_| FetchError("Could not read Microsoft Graph response.".into()))?;
+    let file: File = serde_json::from_slice(&body).map_err(|_| {
         FetchError("Graph did not return a downloadable file. Check that the link points to a file.".into())
     })?;
-    if file.name.trim().is_empty() || !supported(&file.url) {
+    if file.name.trim().is_empty() || !download_destination_allowed(&file.url) {
         return Err(FetchError(
             "Graph returned an unsupported file or download destination.".into(),
         ));

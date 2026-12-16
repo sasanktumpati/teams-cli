@@ -88,6 +88,10 @@ pub fn update_check_path() -> PathBuf {
     home().join("update-check.json")
 }
 
+pub fn update_lock_path() -> PathBuf {
+    home().join("update.lock")
+}
+
 pub fn backups_dir() -> PathBuf {
     ensure_private_dir_once(home().join("backups"))
 }
@@ -275,15 +279,45 @@ pub fn run_command_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, CommandTimeoutError> {
+    run_command_io_with_timeout(cmd, None, timeout)
+}
+
+pub fn run_command_with_stdin_and_timeout(
+    cmd: &mut std::process::Command,
+    stdin_bytes: &[u8],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, CommandTimeoutError> {
+    run_command_io_with_timeout(cmd, Some(stdin_bytes), timeout)
+}
+
+fn run_command_io_with_timeout(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, CommandTimeoutError> {
     use std::process::Stdio;
     use std::thread;
     use std::time::Instant;
 
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(CommandTimeoutError::Io)?;
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
+    let in_writer = stdin_bytes.map(|bytes| {
+        let payload = bytes.to_vec();
+        thread::spawn(move || {
+            if let Some(mut s) = stdin_pipe {
+                let _ = s.write_all(&payload);
+            }
+        })
+    });
     let out_reader = thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
         if let Some(mut s) = stdout_pipe {
@@ -307,6 +341,11 @@ pub fn run_command_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(w) = in_writer {
+                        let _ = w.join();
+                    }
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
                     return Err(CommandTimeoutError::TimedOut);
                 }
                 thread::sleep(std::time::Duration::from_millis(25));
@@ -314,12 +353,18 @@ pub fn run_command_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(w) = in_writer {
+                    let _ = w.join();
+                }
                 let _ = out_reader.join();
                 let _ = err_reader.join();
                 return Err(CommandTimeoutError::Io(e));
             }
         }
     };
+    if let Some(w) = in_writer {
+        let _ = w.join();
+    }
     let stdout = out_reader.join().unwrap_or_default();
     let stderr = err_reader.join().unwrap_or_default();
     Ok(std::process::Output { status, stdout, stderr })

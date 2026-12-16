@@ -35,6 +35,8 @@ fn teams_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
         .env_remove("GEMINI_CLI")
         .env_remove("GROK_AGENT")
         .env_remove("T3_THREAD_ID")
+        .env_remove("TEAMS_CLI_GRAPH_AUTH_BASE")
+        .env_remove("TEAMS_CLI_GRAPH_API_BASE")
         .env_remove("TEAMS_CLI_TRACE")
         .env_remove("TEAMS_CLI_ENABLE_WRITES")
         .env_remove("TEAMS_CLI_WRITE_ALLOWLIST")
@@ -432,7 +434,7 @@ fn archive_and_download_help_explain_limits() {
     }
     let fetch = teams(td.path(), &["file", "fetch", "--help"]);
     assert!(fetch.out.contains("without network data"), "{}", fetch.out);
-    assert!(fetch.out.contains("--graph") && fetch.out.contains("Azure CLI") && fetch.out.contains("az login"));
+    assert!(fetch.out.contains("--graph") && fetch.out.contains("teams auth login"));
     assert!(
         fetch.out.contains("0 = unlimited") && fetch.out.contains("[default: 0]"),
         "{}",
@@ -475,64 +477,251 @@ fn tracing_is_opt_in_private_and_does_not_change_output() {
 }
 
 #[test]
+fn graph_auth_device_code_refresh_and_logout() {
+    use base64::Engine;
+    let td = tempfile::tempdir().unwrap();
+    let h = td.path();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let make_jwt = |upn: &str| {
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"preferred_username":"{upn}","exp":4102444800}}"#));
+        format!("{hdr}.{pay}.sig")
+    };
+    let id_jwt = make_jwt("ada@corp.test");
+    let worker = std::thread::spawn(move || {
+        let mut poll = 0usize;
+        for _ in 0..4 {
+            let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_secs(10)) else {
+                break;
+            };
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            let url = req.url().to_string();
+            let ct = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+            if url.ends_with("/oauth2/v2.0/devicecode") {
+                let resp = serde_json::json!({
+                    "device_code": "dc-123",
+                    "user_code": "ABCD-1234",
+                    "verification_uri": "https://microsoft.com/devicelogin",
+                    "expires_in": 300,
+                    "interval": 1,
+                    "message": "Enter ABCD-1234 at https://microsoft.com/devicelogin"
+                })
+                .to_string();
+                let _ = req.respond(tiny_http::Response::from_string(resp).with_header(ct));
+            } else if body.contains("grant_type=refresh_token") {
+                let resp = serde_json::json!({
+                    "access_token": "refreshed-access-tok",
+                    "refresh_token": "rotated-refresh-tok",
+                    "expires_in": 3600,
+                    "scope": "offline_access User.Read Files.ReadWrite.All"
+                })
+                .to_string();
+                let _ = req.respond(tiny_http::Response::from_string(resp).with_header(ct));
+            } else {
+                poll += 1;
+                if poll == 1 {
+                    let resp = serde_json::json!({"error": "authorization_pending"}).to_string();
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(resp)
+                            .with_status_code(400)
+                            .with_header(ct),
+                    );
+                } else {
+                    let resp = serde_json::json!({
+                        "access_token": "initial-access-tok",
+                        "refresh_token": "initial-refresh-tok",
+                        "id_token": id_jwt,
+                        "expires_in": 10,
+                        "scope": "offline_access User.Read Files.ReadWrite.All"
+                    })
+                    .to_string();
+                    let _ = req.respond(tiny_http::Response::from_string(resp).with_header(ct));
+                }
+            }
+        }
+    });
+
+    let env_vars = [("TEAMS_CLI_GRAPH_AUTH_BASE", base.as_str())];
+    let st_short = teams_env(h, &["auth", "--json"], &env_vars);
+    assert_eq!(st_short.code, 0, "{}", st_short.err);
+    assert_eq!(
+        serde_json::from_str::<Value>(&st_short.out).unwrap()["authenticated"],
+        false
+    );
+    let st0 = teams_env(h, &["auth", "status", "--json"], &env_vars);
+    assert_eq!(st0.code, 0, "{}", st0.err);
+    assert_eq!(serde_json::from_str::<Value>(&st0.out).unwrap()["authenticated"], false);
+
+    let login = teams_env(h, &["auth", "login", "--device-code", "--json"], &env_vars);
+    assert_eq!(login.code, 0, "{}", login.err);
+    assert!(!login.out.contains("initial-access-tok") && !login.out.contains("initial-refresh-tok"));
+    let login_v: Value = serde_json::from_str(&login.out).unwrap();
+    assert_eq!(login_v["authenticated"], true);
+    assert_eq!(login_v["account"], "ada@corp.test");
+    assert_eq!(
+        h.join("graph-auth.json").metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let st1 = teams_env(h, &["auth", "status", "--json"], &env_vars);
+    assert_eq!(st1.code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&st1.out).unwrap()["account"],
+        "ada@corp.test"
+    );
+
+    {
+        let _g = env_lock();
+        let prev_home = std::env::var_os("TEAMS_CLI_HOME");
+        unsafe {
+            std::env::set_var("TEAMS_CLI_HOME", h);
+            std::env::set_var("TEAMS_CLI_GRAPH_AUTH_BASE", &base);
+        }
+        let refreshed = teams_cli::live::graph_auth::require_access_token().unwrap();
+        assert_eq!(refreshed, "refreshed-access-tok");
+        let logout_ok = teams_cli::live::graph_auth::logout().unwrap();
+        assert!(logout_ok);
+        assert!(teams_cli::live::graph_auth::get_access_token().unwrap().is_none());
+        assert!(!h.join("graph-auth.json").exists());
+        unsafe {
+            std::env::remove_var("TEAMS_CLI_GRAPH_AUTH_BASE");
+            match prev_home {
+                Some(v) => std::env::set_var("TEAMS_CLI_HOME", v),
+                None => std::env::remove_var("TEAMS_CLI_HOME"),
+            }
+        }
+    }
+
+    let logout = teams_env(h, &["auth", "logout", "--json"], &env_vars);
+    assert_eq!(logout.code, 0, "{}", logout.err);
+    assert_eq!(serde_json::from_str::<Value>(&logout.out).unwrap()["removed"], false);
+    assert!(!h.join("graph-auth.json").exists());
+
+    let bad_scope = teams_env(h, &["auth", "login", "--scope", "User.Read"], &env_vars);
+    assert_eq!(bad_scope.code, 2, "{}", bad_scope.err);
+    assert!(bad_scope.err.contains("offline_access"), "{}", bad_scope.err);
+
+    std::fs::write(h.join("graph-auth.json"), b"{}").unwrap();
+    std::fs::set_permissions(h.join("graph-auth.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_perm = teams_env(h, &["auth", "status", "--json"], &env_vars);
+    let bad_perm_v: Value = serde_json::from_str(&bad_perm.out).unwrap();
+    assert_eq!(bad_perm_v["authenticated"], false);
+    assert!(bad_perm_v["error"].as_str().is_some());
+
+    let doc = teams_env(h, &["doctor", "--json"], &env_vars);
+    let doc_v: Value = serde_json::from_str(&doc.out).unwrap();
+    assert!(
+        doc_v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "graph_auth" && c["ok"] == false)
+    );
+    worker.join().unwrap();
+}
+
+#[test]
 fn graph_fetch_uses_the_original_sharing_link_and_keeps_download_links_private() {
     use base64::Engine;
     let td = tempfile::tempdir().unwrap();
     let h = td.path();
-    let az = h.join("az");
-    std::fs::write(&az, r#"#!/bin/sh
-test "$1" = rest && test "$2" = --method && test "$3" = get && test "$4" = --url && test "$5" = "$EXPECTED_ENDPOINT" || exit 1
-printf '%s' "$MOCK_GRAPH"
-"#).unwrap();
-    std::fs::set_permissions(&az, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let auth_rec = serde_json::json!({
+        "client_id": "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+        "tenant": "organizations",
+        "scope": "offline_access Files.ReadWrite.All",
+        "account": "ada@corp.test",
+        "access_token": "secret-bearer-token-xyz",
+        "refresh_token": "secret-refresh-token-xyz",
+        "expires_at": 4_102_444_800.0
+    });
+    std::fs::write(h.join("graph-auth.json"), auth_rec.to_string()).unwrap();
+    std::fs::set_permissions(h.join("graph-auth.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
     let link = "https://tenant.sharepoint.com/:u:/s/project/abc?e=share";
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(link);
-    let endpoint = format!("https://graph.microsoft.com/v1.0/shares/u!{encoded}/driveItem");
-    let invoke = |link: &str, extra: &[&str], destination: &str| {
-        let metadata = serde_json::json!({
-            "name":"result.zip", "size":5368709120_u64,
-            "@microsoft.graph.downloadUrl":destination,
-        })
-        .to_string();
-        let mut args = vec!["file", "fetch", link, "--graph", "--json"];
+    let expected_path = format!("/v1.0/shares/u!{encoded}/driveItem");
+
+    let run_mock = |destination: String, extra: &[&str], target_link: &str, expect_hit: bool| {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}", server.server_addr());
+        let exp = expected_path.clone();
+        let worker = std::thread::spawn(move || {
+            if !expect_hit {
+                return;
+            }
+            let req = server
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), exp);
+            let auth_ok = req
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer secret-bearer-token-xyz");
+            assert!(auth_ok);
+            let metadata = serde_json::json!({
+                "name": "result.zip",
+                "size": 5_368_709_120_u64,
+                "@microsoft.graph.downloadUrl": destination,
+            })
+            .to_string();
+            let ct = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+            req.respond(tiny_http::Response::from_string(metadata).with_header(ct))
+                .unwrap();
+        });
+        let mut args = vec!["file", "fetch", target_link, "--graph", "--json"];
         args.extend_from_slice(extra);
         let o = teams_env(
             h,
             &args,
             &[
-                ("PATH", h.to_str().unwrap()),
                 ("TEAMS_CLI_TRACE", "1"),
-                ("EXPECTED_ENDPOINT", &endpoint),
-                ("MOCK_GRAPH", &metadata),
+                ("TEAMS_CLI_GRAPH_API_BASE", api_base.as_str()),
             ],
         );
+        worker.join().unwrap();
         assert!(!o.out.contains("private-value") && !o.err.contains("private-value"));
+        assert!(!o.out.contains("secret-bearer-token") && !o.err.contains("secret-bearer-token"));
         o
     };
-    let url = "https://tenant.sharepoint.com/download?sig=private-value";
-    let o = invoke(link, &["--dry-run"], url);
+
+    let url = "https://tenant.sharepoint.com/download?sig=private-value".to_string();
+    let o = run_mock(url.clone(), &["--dry-run"], link, true);
     assert_eq!(o.code, 0, "{}", o.err);
     let result: Value = serde_json::from_str(&o.out).unwrap();
     assert_eq!(result["name"], "result.zip");
     assert_eq!(result["sizeBytes"], 5_368_709_120_u64);
     assert_eq!(result["url"], link);
     assert!(!Path::new(result["path"].as_str().unwrap()).exists());
-    let limited = invoke(link, &["--max-bytes", "100"], url);
+
+    let limited = run_mock(url.clone(), &["--max-bytes", "100"], link, true);
     assert_eq!(limited.code, 1);
     assert!(limited.err.contains("exceeds limit of 100 bytes"), "{}", limited.err);
-    let bad = invoke(
-        link,
+
+    let bad = run_mock(
+        "https://unrelated.example/download?sig=private-value".to_string(),
         &["--dry-run"],
-        "https://unrelated.example/download?sig=private-value",
+        link,
+        true,
     );
     assert_eq!(bad.code, 1);
     assert!(bad.err.contains("unsupported"));
-    let unsupported = invoke("https://tenant.sharepoint.com.example/file", &["--dry-run"], url);
+
+    let unsupported = run_mock(url, &["--dry-run"], "https://tenant.sharepoint.com.example/file", false);
     assert_eq!(unsupported.code, 1);
     assert!(unsupported.err.contains("--graph requires"));
+
     let trace = std::fs::read_to_string(h.join("logs/trace.jsonl")).unwrap();
     assert!(trace.contains("download.graph_resolved"));
-    assert!(!trace.contains("private-value") && !trace.contains(link) && !trace.contains(&encoded));
+    assert!(
+        !trace.contains("private-value")
+            && !trace.contains("secret-bearer-token")
+            && !trace.contains(link)
+            && !trace.contains(&encoded)
+    );
 }
 
 #[test]

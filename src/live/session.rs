@@ -545,6 +545,7 @@ impl SessionCache {
                     .bearer
                     .as_ref()
                     .and_then(|t| timeutil::iso(Some((t.expires_at * 1000.0) as i64)));
+                let graph_ready = crate::live::graph_auth::is_authenticated();
                 json!({
                     "ok": s.skypetoken.is_some(),
                     "keychainOk": true,
@@ -555,9 +556,10 @@ impl SessionCache {
                     "region": s.skypetoken.as_ref().map(|t| t.region.as_str()),
                     "presenceReady": s.bearer.is_some(),
                     "presenceExpiresAt": bearer_exp,
-                    "sharepointReady": s.sharepoint.is_some(),
-                    "sharepointPersonalReady": s.sharepoint.as_ref().is_some_and(|sp| sp.personal_cookie_header.is_some()),
-                    "sharepointTeamReady": s.sharepoint.as_ref().is_some_and(|sp| sp.team_cookie_header.is_some()),
+                    "graphAuthReady": graph_ready,
+                    "sharepointReady": s.sharepoint.is_some() || graph_ready,
+                    "sharepointPersonalReady": s.sharepoint.as_ref().is_some_and(|sp| sp.personal_cookie_header.is_some()) || graph_ready,
+                    "sharepointTeamReady": s.sharepoint.as_ref().is_some_and(|sp| sp.team_cookie_header.is_some()) || graph_ready,
                     "sharepointHost": s.sharepoint.as_ref().map(|sp| sp.personal_host.as_str()),
                 })
             }

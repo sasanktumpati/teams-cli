@@ -153,5 +153,6 @@ if [ -z "$PREV_VERSION" ]; then
   printf "\n${BOLD}Next${RESET}\n"
   printf "  teams sync\n"
   printf "  teams daemon install\n"
+  printf "  teams auth login    (optional, for file uploads & downloads)\n"
   printf "  teams doctor\n"
 fi

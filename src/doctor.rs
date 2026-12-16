@@ -379,6 +379,41 @@ pub fn run_diagnostics() -> Value {
         )
     });
 
+    let graph_st = crate::live::graph_auth::status();
+    checks.push(if let Some(err) = graph_st["error"].as_str() {
+        CheckResult::fail(
+            "graph_auth",
+            format!("Microsoft Graph auth error: {err}"),
+            "Run `teams auth login` (or `teams auth logout`) to repair Graph credentials.",
+        )
+    } else if graph_st["authenticated"].as_bool().unwrap_or(false) {
+        let acct = graph_st["account"].as_str().unwrap_or("signed in");
+        CheckResult::pass(
+            "graph_auth",
+            format!("Microsoft Graph signed in as {acct} (auto-refresh enabled)"),
+        )
+    } else {
+        CheckResult::pass(
+            "graph_auth",
+            "not configured (optional; run `teams auth login` for Graph file uploads and downloads)",
+        )
+    });
+
+    let au = crate::update::auto_update_status();
+    checks.push(if let Some(err) = au["lastError"].as_str() {
+        CheckResult::pass(
+            "auto_update",
+            format!("enabled, last background update failed ({err}); run `teams update` to retry"),
+        )
+    } else if au["enabled"].as_bool().unwrap_or(false) {
+        CheckResult::pass(
+            "auto_update",
+            "enabled (checks every 6h; disable with `teams update --auto off`)",
+        )
+    } else {
+        CheckResult::pass("auto_update", "disabled (enable with `teams update --auto on`)")
+    });
+
     let ok = checks.iter().all(|c| c.ok);
     json!({
         "ok": ok,

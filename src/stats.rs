@@ -56,7 +56,7 @@ fn mode(db: &Connection) -> rusqlite::Result<String> {
 }
 
 fn arguments(command: &str) -> Option<String> {
-    if command.split_whitespace().next() == Some("token") {
+    if matches!(command.split_whitespace().next(), Some("token" | "auth")) {
         return None;
     }
     let mut args = vec!["teams".to_string()];

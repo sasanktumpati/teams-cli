@@ -257,6 +257,7 @@ fn update_cache_cooldown_and_version_bump() {
         tag: Some("v0.4.0".to_string()),
         last_notice_at: None,
         last_notice_version: None,
+        ..Default::default()
     };
     update::save_update_cache(&cache_path, &initial).unwrap();
 
@@ -391,4 +392,137 @@ fn update_notice_modes_respect_json_and_machine_commands() {
         mode(&["teams", "msg", "send", "48:notes", "hi", "--json"]),
         UpdateNoticeMode::None
     );
+    assert_eq!(mode(&["teams", "auth"]), UpdateNoticeMode::None);
+    assert_eq!(mode(&["teams", "update", "--auto", "status"]), UpdateNoticeMode::None);
+}
+
+#[test]
+fn background_auto_update_installs_newer_releases_and_respects_guardrails() {
+    assert!(update::auto_update_enabled_for(None) || update::update_check_disabled());
+    assert!(!update::is_managed_install_path(std::path::Path::new(
+        "/Users/me/repo/target/debug/teams"
+    )));
+    assert!(!update::is_managed_install_path(std::path::Path::new("/tmp/teams")));
+    assert!(update::is_managed_install_path(std::path::Path::new(
+        "/Users/me/.local/bin/teams"
+    )));
+
+    let target = "aarch64-apple-darwin";
+    let new_bin = fake_macho("auto-v1.0.0");
+    let asset = format!("teams-v1.0.0-{target}.tar.gz");
+    let tarball = build_tar_gz(&[("teams", &new_bin)]);
+    let digest = hex::encode(Sha256::digest(&tarball));
+    let sums = format!("{digest}  {asset}\n");
+
+    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let base = format!("http://{}", server.server_addr());
+    let base_bg = base.clone();
+    let srv = Arc::clone(&server);
+    let asset_bg = asset.clone();
+    let handle = thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok(req) = srv.recv() else { break };
+            let url = req.url().to_string();
+            let ct = Header::from_bytes("Content-Type", "application/json").unwrap();
+            if url == "/repos/owner/repo/releases/latest" || url == "/repos/owner/repo/releases/tags/v1.0.0" {
+                let body = json!({
+                    "tag_name": "v1.0.0",
+                    "assets": [
+                        {"name": asset_bg, "browser_download_url": format!("{base_bg}/dl/{asset_bg}")},
+                        {"name": "SHA256SUMS.txt", "browser_download_url": format!("{base_bg}/dl/SHA256SUMS.txt")}
+                    ]
+                })
+                .to_string();
+                let _ = req.respond(Response::from_string(body).with_header(ct));
+            } else if url == format!("/dl/{asset_bg}") {
+                let _ = req.respond(Response::from_data(tarball.clone()));
+            } else if url == "/dl/SHA256SUMS.txt" {
+                let _ = req.respond(Response::from_string(sums.clone()));
+            } else {
+                let _ = req.respond(Response::empty(404));
+            }
+        }
+    });
+
+    let td = tempfile::tempdir().unwrap();
+    let cache_path = td.path().join("update-check.json");
+    let lock_path = td.path().join("update.lock");
+    let bin_path = td.path().join("teams");
+    fs::write(&bin_path, fake_macho("old-v0.5.4")).unwrap();
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    update::save_update_cache(
+        &cache_path,
+        &update::UpdateCheckCache {
+            checked_at: 100,
+            auto_update: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let skipped = update::run_background_check_with(
+        &base,
+        "owner/repo",
+        &cache_path,
+        &lock_path,
+        "0.5.4",
+        target,
+        &bin_path,
+        10_000,
+        true,
+        true,
+        false,
+        None,
+    );
+    assert!(skipped.is_none());
+    assert_eq!(fs::read(&bin_path).unwrap(), fake_macho("old-v0.5.4"));
+
+    update::save_update_cache(
+        &cache_path,
+        &update::UpdateCheckCache {
+            checked_at: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let skipped_dev = update::run_background_check_with(
+        &base,
+        "owner/repo",
+        &cache_path,
+        &lock_path,
+        "0.5.4",
+        target,
+        &bin_path,
+        11_000,
+        true,
+        true,
+        true,
+        None,
+    );
+    assert!(skipped_dev.is_none());
+
+    let installed = update::run_background_check_with(
+        &base,
+        "owner/repo",
+        &cache_path,
+        &lock_path,
+        "0.5.4",
+        target,
+        &bin_path,
+        12_000,
+        true,
+        true,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(installed.updated);
+    assert_eq!(fs::read(&bin_path).unwrap(), new_bin);
+    let saved = update::load_update_cache(&cache_path).unwrap();
+    assert_eq!(saved.last_auto_updated_from.as_deref(), Some("0.5.4"));
+    assert_eq!(saved.last_auto_updated_to.as_deref(), Some("1.0.0"));
+    assert_eq!(saved.last_auto_update_error, None);
+
+    server.unblock();
+    handle.join().unwrap();
 }

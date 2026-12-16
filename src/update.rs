@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,9 +18,10 @@ pub const REPO: &str = "sasanktumpati/teams-cli";
 pub const API_BASE: &str = "https://api.github.com";
 pub const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
-pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 pub const UPDATE_NOTICE_COOLDOWN_SECS: u64 = 6 * 60 * 60;
 pub const NO_UPDATE_CHECK_ENV: &str = "TEAMS_CLI_NO_UPDATE_CHECK";
+pub const AUTO_UPDATE_ENV: &str = "TEAMS_CLI_AUTO_UPDATE";
 const BACKGROUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKGROUND_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
@@ -36,6 +38,16 @@ pub struct UpdateCheckCache {
     pub last_notice_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_notice_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_updated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_updated_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_updated_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_update_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +395,75 @@ pub fn update_check_disabled() -> bool {
     paths::env_is_truthy(NO_UPDATE_CHECK_ENV) || paths::env_is_truthy("CI")
 }
 
+fn auto_update_env_override() -> Option<bool> {
+    if update_check_disabled() {
+        return Some(false);
+    }
+    let val = env::var(AUTO_UPDATE_ENV).ok()?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(!matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
+}
+
+pub fn auto_update_enabled_for(cache: Option<&UpdateCheckCache>) -> bool {
+    auto_update_env_override().unwrap_or_else(|| cache.and_then(|c| c.auto_update).unwrap_or(true))
+}
+
+pub fn is_managed_install_path(exe: &Path) -> bool {
+    let s = exe.to_string_lossy();
+    !(s.contains("/target/debug/")
+        || s.contains("/target/release/")
+        || s.contains("/target/aarch64-")
+        || s.contains("/target/x86_64-")
+        || s.starts_with("/tmp/")
+        || s.starts_with("/private/tmp/")
+        || s.starts_with("/var/folders/"))
+}
+
+pub fn auto_update_status() -> Value {
+    let cache = load_update_cache(&paths::update_check_path());
+    let enabled = auto_update_enabled_for(cache.as_ref());
+    let managed = env::current_exe()
+        .ok()
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .is_some_and(|p| is_managed_install_path(&p));
+    let last_at = cache
+        .as_ref()
+        .and_then(|c| c.last_auto_updated_at)
+        .and_then(|s| crate::timeutil::iso(Some((s as i64) * 1000)));
+    json!({
+        "enabled": enabled,
+        "managedInstall": managed,
+        "checkIntervalSecs": UPDATE_CHECK_INTERVAL_SECS,
+        "lastAutoUpdatedAt": last_at,
+        "lastAutoUpdatedFrom": cache.as_ref().and_then(|c| c.last_auto_updated_from.clone()),
+        "lastAutoUpdatedTo": cache.as_ref().and_then(|c| c.last_auto_updated_to.clone()),
+        "lastError": cache.as_ref().and_then(|c| c.last_auto_update_error.clone()),
+    })
+}
+
+pub fn set_auto_update(mode: &str) -> Result<Value, String> {
+    let cache_path = paths::update_check_path();
+    match mode {
+        "on" | "off" => {
+            let mut cache = load_update_cache(&cache_path).unwrap_or_default();
+            cache.auto_update = Some(mode == "on");
+            if mode == "on" {
+                cache.last_auto_update_error = None;
+            }
+            save_update_cache(&cache_path, &cache)?;
+        }
+        "status" => {}
+        _ => return Err(format!("Invalid auto-update mode '{mode}'. Use on, off, or status.")),
+    }
+    Ok(auto_update_status())
+}
+
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -525,13 +606,115 @@ pub fn refresh_update_cache_with(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_background_check_with(
+    api_base: &str,
+    repo: &str,
+    cache_path: &Path,
+    lock_path: &Path,
+    current_version: &str,
+    target_triple: &str,
+    binary_path: &Path,
+    now_secs: u64,
+    allow_loopback_http: bool,
+    require_macho: bool,
+    check_managed_path: bool,
+    env_override: Option<bool>,
+) -> Option<UpdateOutcome> {
+    let Ok(mut cache) = refresh_update_cache_with(api_base, repo, cache_path, now_secs, allow_loopback_http) else {
+        return None;
+    };
+    if !env_override.unwrap_or_else(|| cache.auto_update.unwrap_or(true)) {
+        return None;
+    }
+    if check_managed_path && !is_managed_install_path(binary_path) {
+        return None;
+    }
+    let latest = cache.latest_version.as_deref()?;
+    if !is_newer(current_version, latest) {
+        return None;
+    }
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .ok()?;
+    if lock_file.try_lock().is_err() {
+        return None;
+    }
+    let opts = UpdateOptions {
+        check_only: false,
+        version: cache.tag.clone(),
+        force: false,
+    };
+    match run_update_with(
+        &opts,
+        api_base,
+        repo,
+        current_version,
+        target_triple,
+        binary_path,
+        allow_loopback_http,
+        require_macho,
+    ) {
+        Ok(outcome) if outcome.updated => {
+            cache.last_auto_updated_at = Some(now_secs);
+            cache.last_auto_updated_from = Some(outcome.current_version.clone());
+            cache.last_auto_updated_to = Some(outcome.target_version.clone());
+            cache.last_auto_update_error = None;
+            let _ = save_update_cache(cache_path, &cache);
+            crate::trace::note("update.auto_installed");
+            Some(outcome)
+        }
+        Ok(_) => None,
+        Err(err) => {
+            cache.last_auto_update_error = Some(err);
+            let _ = save_update_cache(cache_path, &cache);
+            crate::trace::note("update.auto_failed");
+            None
+        }
+    }
+}
+
 pub fn run_background_check() {
     if update_check_disabled() {
         return;
     }
     let cache_path = paths::update_check_path();
+    let lock_path = paths::update_lock_path();
     let now = now_unix_secs();
-    let _ = refresh_update_cache_with(API_BASE, REPO, &cache_path, now, false);
+    let Ok(target) = current_target() else {
+        let _ = refresh_update_cache_with(API_BASE, REPO, &cache_path, now, false);
+        return;
+    };
+    let Ok(exe) = env::current_exe().map(|p| fs::canonicalize(&p).unwrap_or(p)) else {
+        let _ = refresh_update_cache_with(API_BASE, REPO, &cache_path, now, false);
+        return;
+    };
+    let env_override = auto_update_env_override();
+    if let Some(outcome) = run_background_check_with(
+        API_BASE,
+        REPO,
+        &cache_path,
+        &lock_path,
+        crate::VERSION,
+        target,
+        &exe,
+        now,
+        false,
+        true,
+        true,
+        env_override,
+    ) && outcome.updated
+    {
+        let agent = launchd::status();
+        if agent["loaded"].as_bool().unwrap_or(false) && agent["executableMatches"].as_bool() != Some(false) {
+            let _ = launchd::restart();
+        }
+    }
 }
 
 pub fn spawn_background_check_if_due() -> bool {

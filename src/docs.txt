@@ -9,8 +9,7 @@ Conventions
   sync/--sync reads the desktop cache only. Empty search, file list or msg list results don't rule out older history.
   Try `teams chat backfill CHAT --since DATE` (live), raise --max-pages if truncated, then repeat the query.
   file fetch: --dry-run checks size; --max-bytes is optional (0 = unlimited). Timeout: 60s per network read.
-  Only file fetch --graph requires Azure CLI, even with --dry-run. For SharePoint/OneDrive for Business links,
-  run `brew install azure-cli` if needed, then `az login` with an authorized account. Omit --graph for standard downloads.
+  SharePoint/OneDrive files: run `teams auth login` once for native Microsoft Graph uploads (`msg send --file`) and downloads (`file fetch` / `--graph`).
   Search: prefix words, "exact phrase", OR, NOT, -exclude / -"phrase"; omit query (or pass "*") with filters; --relevance weights subject > body.
   Exit codes: 0 ok, 1 runtime/archive/auth/policy error, 2 bad input. Errors go to stderr.
 
@@ -98,10 +97,11 @@ Commands
   teams daemon install [--interval SEC=60] [--port PORT] [--allow-writes] | uninstall | restart | status | logs [--lines N=50] [--follow] | run [--port PORT] [--interval SEC=60] [--no-sync] [--allow-writes] [--log-stderr]
   teams archive backup [--out PATH] | restore BACKUP [--yes] [--no-safety-backup] [--json] | verify [FILE] [--no-backups] [--json] | reindex | repair-people [--json] | migrations [--json]
   teams token create NAME [--scope S,...] [--chats CHAT,...] [--expires T] [--json] | list [--include-expired] [--json] | revoke TARGET [--json] | prune [--json]
-  teams update [--check] [--version TAG] [--force] [--json]
+  teams auth [status [--json]] | login [--device-code] [--tenant ID] [--client-id ID] [--scope SCOPES] [--json] | logout [--json]
+  teams update [--check] [--version TAG] [--force] [--auto on|off|status] [--json]
   teams debug records [SOURCE] [--key KEY] [--since T] [--all-versions] [-n|--limit N=50] [--json] | stores | dump DB STORE
   teams debug trace [on|off|status] (local CLI/daemon diagnostics; TEAMS_CLI_TRACE=1 for one command)
   teams completions bash|zsh|fish|elvish|powershell
 
 Env
-  TEAMS_CLI_HOME, TEAMS_CLI_SOURCE, TEAMS_CLI_PORT, TEAMS_CLI_FULL_SYNC=1, TEAMS_CLI_NO_UPDATE_CHECK=1, TEAMS_CLI_ENABLE_WRITES=1, TEAMS_CLI_WRITE_ALLOWLIST
+  TEAMS_CLI_HOME, TEAMS_CLI_SOURCE, TEAMS_CLI_PORT, TEAMS_CLI_FULL_SYNC=1, TEAMS_CLI_NO_UPDATE_CHECK=1, TEAMS_CLI_AUTO_UPDATE=0|1, TEAMS_CLI_ENABLE_WRITES=1, TEAMS_CLI_WRITE_ALLOWLIST

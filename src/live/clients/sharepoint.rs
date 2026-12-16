@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_SIMPLE_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const CHUNK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+const GRAPH_CHUNK_SIZE_BYTES: usize = 25 * 320 * 1024;
 pub const MAX_FILE_BYTES: u64 = 250 * 1024 * 1024 * 1024;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
 const DIGEST_REFRESH_SECS: u64 = 15 * 60;
@@ -456,6 +457,444 @@ pub fn upload_file_reader<R: Read>(
         (None, None)
     } else {
         create_share_link(transport, &site_url, &server_rel, &digest, cookie_header)
+    };
+
+    Ok(UploadedFile {
+        item_id,
+        file_name: final_name,
+        file_type,
+        base_url: site_url.clone(),
+        object_url,
+        site_url,
+        server_relative_url: server_rel,
+        share_url,
+        share_id,
+        is_channel,
+        size_bytes: uploaded_bytes,
+    })
+}
+
+fn is_sharepoint_https_url(url: &url::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    url.scheme() == "https"
+        && (host.eq_ignore_ascii_case("sharepoint.com") || host.to_ascii_lowercase().ends_with(".sharepoint.com"))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn validate_graph_upload_url(upload_url: &str, graph_base: &str) -> Result<(), LiveError> {
+    let Ok(parsed) = url::Url::parse(upload_url) else {
+        return Err(LiveError::upstream(
+            "Microsoft Graph returned an invalid upload session destination.",
+        ));
+    };
+    if is_sharepoint_https_url(&parsed) {
+        return Ok(());
+    }
+    if graph_base.starts_with("http://")
+        && let Ok(base) = url::Url::parse(graph_base)
+        && parsed.scheme() == "http"
+        && parsed.host_str() == base.host_str()
+        && parsed.port_or_known_default() == base.port_or_known_default()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+    {
+        return Ok(());
+    }
+    Err(LiveError::upstream(
+        "Microsoft Graph returned an unexpected upload session destination.",
+    ))
+}
+
+fn map_graph_auth_err(err: LiveError) -> LiveError {
+    if err.kind == crate::live::error::LiveErrorKind::Unauthorized {
+        LiveError::auth(
+            "Microsoft Graph authentication failed (HTTP 401/403). Run `teams auth login` and verify file permissions, then try again.",
+        )
+    } else {
+        err
+    }
+}
+
+fn derive_site_url_from_web_url(web_url: &str) -> String {
+    let Ok(u) = url::Url::parse(web_url) else {
+        return String::new();
+    };
+    let origin = u.origin().ascii_serialization();
+    let segs: Vec<&str> = u.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2
+        && (segs[0].eq_ignore_ascii_case("personal")
+            || segs[0].eq_ignore_ascii_case("sites")
+            || segs[0].eq_ignore_ascii_case("teams"))
+    {
+        format!("{origin}/{}/{}", segs[0], segs[1])
+    } else {
+        origin
+    }
+}
+
+fn graph_create_share_link(
+    transport: &Transport,
+    drive_prefix: &str,
+    graph_item_id: &str,
+    auth_hdr: &str,
+    access_token: &str,
+) -> (Option<String>, Option<String>) {
+    let enc_id = crate::live::refs::percent_encode_segment(graph_item_id);
+    let url = format!("{drive_prefix}/items/{enc_id}/createLink");
+    for link_type in ["edit", "view"] {
+        let body = json!({
+            "type": link_type,
+            "scope": "organization",
+        });
+        let serialized = crate::json_codec::to_string(&body);
+        let Ok(resp) = transport.request_bytes(
+            "POST",
+            &url,
+            &[
+                ("Authorization", auth_hdr),
+                ("Accept", "application/json"),
+                ("Content-Type", "application/json"),
+            ],
+            Some(serialized.as_bytes()),
+            &[access_token],
+            WRITE_TIMEOUT,
+        ) else {
+            continue;
+        };
+        let Some(v) = resp.json() else {
+            continue;
+        };
+        let share_url = v
+            .get("link")
+            .and_then(|l| l.get("webUrl"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if share_url.is_some() {
+            let share_id = v
+                .get("shareId")
+                .or_else(|| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            return (share_url, share_id);
+        }
+    }
+    (None, None)
+}
+
+fn resolve_graph_channel_drive_and_path(
+    transport: &Transport,
+    graph_base: &str,
+    auth_hdr: &str,
+    access_token: &str,
+    folder_rel: &str,
+    filename: &str,
+) -> Result<(String, String), LiveError> {
+    let trimmed = folder_rel.trim();
+    if !trimmed.starts_with('/') || trimmed.chars().any(|c| c.is_control()) {
+        return Err(LiveError::bad(format!(
+            "Invalid channel SharePoint folder path '{trimmed}'."
+        )));
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3
+        || !(parts[0].eq_ignore_ascii_case("sites") || parts[0].eq_ignore_ascii_case("teams"))
+        || parts.iter().any(|p| matches!(*p, "." | ".."))
+    {
+        return Err(LiveError::bad(format!(
+            "Cannot derive SharePoint site from channel folder '{trimmed}'."
+        )));
+    }
+    let root_url = format!("{graph_base}/v1.0/sites/root?$select=webUrl");
+    let root_resp = transport
+        .request_bytes(
+            "GET",
+            &root_url,
+            &[("Authorization", auth_hdr), ("Accept", "application/json")],
+            None,
+            &[access_token],
+            WRITE_TIMEOUT,
+        )
+        .map_err(map_graph_auth_err)?;
+    let root_web = root_resp
+        .json()
+        .and_then(|v| v.get("webUrl").and_then(Value::as_str).map(String::from))
+        .ok_or_else(|| LiveError::upstream("Microsoft Graph did not return SharePoint root site URL."))?;
+    let root_parsed = url::Url::parse(&root_web)
+        .map_err(|_| LiveError::upstream("Invalid SharePoint root site URL from Microsoft Graph."))?;
+    let host_ok = is_sharepoint_https_url(&root_parsed)
+        || (graph_base.starts_with("http://")
+            && root_parsed.scheme() == "http"
+            && matches!(root_parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+    if !host_ok {
+        return Err(LiveError::upstream(
+            "Microsoft Graph returned an unexpected SharePoint root site host.",
+        ));
+    }
+    let host = root_parsed
+        .host_str()
+        .ok_or_else(|| LiveError::upstream("Invalid SharePoint root site URL from Microsoft Graph."))?
+        .to_string();
+    let site_seg = crate::live::refs::percent_encode_segment(parts[1]);
+    let site_url = format!("{graph_base}/v1.0/sites/{host}:/{}/{site_seg}?$select=id", parts[0]);
+    let site_resp = transport
+        .request_bytes(
+            "GET",
+            &site_url,
+            &[("Authorization", auth_hdr), ("Accept", "application/json")],
+            None,
+            &[access_token],
+            WRITE_TIMEOUT,
+        )
+        .map_err(map_graph_auth_err)?;
+    let site_id = site_resp
+        .json()
+        .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LiveError::upstream("Microsoft Graph did not return channel SharePoint site id."))?;
+    let drive_url = format!(
+        "{graph_base}/v1.0/sites/{}/drive?$select=id",
+        crate::live::refs::percent_encode_segment(&site_id)
+    );
+    let drive_resp = transport
+        .request_bytes(
+            "GET",
+            &drive_url,
+            &[("Authorization", auth_hdr), ("Accept", "application/json")],
+            None,
+            &[access_token],
+            WRITE_TIMEOUT,
+        )
+        .map_err(map_graph_auth_err)?;
+    let drive_id = drive_resp
+        .json()
+        .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LiveError::upstream("Microsoft Graph did not return channel SharePoint drive id."))?;
+    let mut segs: Vec<String> = parts[3..]
+        .iter()
+        .map(|s| crate::live::refs::percent_encode_segment(s))
+        .collect();
+    segs.push(crate::live::refs::percent_encode_segment(filename));
+    let drive_prefix = format!(
+        "{graph_base}/v1.0/drives/{}",
+        crate::live::refs::percent_encode_segment(&drive_id)
+    );
+    Ok((drive_prefix, segs.join("/")))
+}
+
+pub fn upload_file_graph(
+    transport: &Transport,
+    access_token: &str,
+    channel_folder: Option<&str>,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<UploadedFile, LiveError> {
+    let mut cursor = Cursor::new(bytes);
+    upload_file_graph_reader(
+        transport,
+        access_token,
+        channel_folder,
+        filename,
+        bytes.len() as u64,
+        &mut cursor,
+    )
+}
+
+pub fn upload_file_graph_reader<R: Read>(
+    transport: &Transport,
+    access_token: &str,
+    channel_folder: Option<&str>,
+    filename: &str,
+    total_bytes: u64,
+    reader: &mut R,
+) -> Result<UploadedFile, LiveError> {
+    if total_bytes == 0 {
+        return Err(LiveError::bad(format!("File '{filename}' is empty.")));
+    }
+    if total_bytes > MAX_FILE_BYTES {
+        return Err(LiveError::bad(format!(
+            "File '{filename}' is {total_bytes} bytes (max {MAX_FILE_BYTES} bytes for SharePoint/OneDrive upload)."
+        )));
+    }
+    let graph_base = crate::live::graph_auth::graph_api_base()?;
+    let auth_hdr = format!("Bearer {access_token}");
+    let is_channel = channel_folder.is_some();
+    let (drive_prefix, enc_path) = if let Some(ch_folder) = channel_folder {
+        resolve_graph_channel_drive_and_path(transport, &graph_base, &auth_hdr, access_token, ch_folder, filename)?
+    } else {
+        let enc_file = crate::live::refs::percent_encode_segment(filename);
+        (
+            format!("{graph_base}/v1.0/me/drive"),
+            format!("Microsoft%20Teams%20Chat%20Files/{enc_file}"),
+        )
+    };
+
+    let (item_json, uploaded_bytes) = if total_bytes <= MAX_SIMPLE_FILE_BYTES as u64 {
+        let mut buf = vec![0u8; total_bytes as usize];
+        let n = read_chunk_exact(reader, &mut buf)?;
+        buf.truncate(n);
+        if buf.is_empty() {
+            return Err(LiveError::bad(format!("File '{filename}' is empty.")));
+        }
+        let put_url = format!("{drive_prefix}/root:/{enc_path}:/content");
+        let resp = transport
+            .request_bytes(
+                "PUT",
+                &put_url,
+                &[
+                    ("Authorization", &auth_hdr),
+                    ("Accept", "application/json"),
+                    ("Content-Type", "application/octet-stream"),
+                ],
+                Some(&buf),
+                &[access_token],
+                WRITE_TIMEOUT,
+            )
+            .map_err(map_graph_auth_err)?;
+        (resp.json().unwrap_or(Value::Null), buf.len() as u64)
+    } else {
+        let session_url = format!("{drive_prefix}/root:/{enc_path}:/createUploadSession");
+        let session_body = crate::json_codec::to_string(&json!({
+            "item": {
+                "@microsoft.graph.conflictBehavior": "replace"
+            }
+        }));
+        let session_resp = transport
+            .request_bytes(
+                "POST",
+                &session_url,
+                &[
+                    ("Authorization", &auth_hdr),
+                    ("Accept", "application/json"),
+                    ("Content-Type", "application/json"),
+                ],
+                Some(session_body.as_bytes()),
+                &[access_token],
+                WRITE_TIMEOUT,
+            )
+            .map_err(map_graph_auth_err)?;
+        let upload_url = session_resp
+            .json()
+            .and_then(|v| v.get("uploadUrl").and_then(Value::as_str).map(String::from))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| LiveError::upstream("Microsoft Graph did not return an uploadUrl."))?;
+        validate_graph_upload_url(&upload_url, &graph_base)?;
+
+        let mut buf = vec![0u8; GRAPH_CHUNK_SIZE_BYTES];
+        let mut offset: u64 = 0;
+        let mut final_json: Option<Value> = None;
+        let mut limited = reader.take(total_bytes);
+        while offset < total_bytes {
+            let remaining = (total_bytes - offset) as usize;
+            let cap = GRAPH_CHUNK_SIZE_BYTES.min(remaining);
+            let n = match read_chunk_exact(&mut limited, &mut buf[..cap]) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = transport.request_bytes("DELETE", &upload_url, &[], None, &[&upload_url], WRITE_TIMEOUT);
+                    return Err(e);
+                }
+            };
+            if n == 0 {
+                let _ = transport.request_bytes("DELETE", &upload_url, &[], None, &[&upload_url], WRITE_TIMEOUT);
+                return Err(LiveError::bad(format!("Unexpected EOF while uploading '{filename}'.")));
+            }
+            let end = offset + (n as u64) - 1;
+            let range = format!("bytes {offset}-{end}/{total_bytes}");
+            let resp = match transport.request_bytes(
+                "PUT",
+                &upload_url,
+                &[
+                    ("Content-Range", &range),
+                    ("Content-Type", "application/octet-stream"),
+                    ("Accept", "application/json"),
+                ],
+                Some(&buf[..n]),
+                &[&upload_url],
+                CHUNK_TIMEOUT,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = transport.request_bytes("DELETE", &upload_url, &[], None, &[&upload_url], WRITE_TIMEOUT);
+                    return Err(map_graph_auth_err(e));
+                }
+            };
+            offset += n as u64;
+            if offset >= total_bytes {
+                final_json = resp.json();
+            }
+        }
+        (final_json.unwrap_or(Value::Null), offset)
+    };
+
+    let graph_item_id = item_json
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LiveError::upstream("Microsoft Graph upload did not return a driveItem id."))?;
+    let item_id = item_json
+        .get("sharepointIds")
+        .and_then(|s| s.get("listItemUniqueId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(graph_item_id)
+        .to_string();
+    let final_name = item_json
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(filename)
+        .to_string();
+    let file_type = final_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let raw_web_url = item_json
+        .get("webUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LiveError::upstream("Microsoft Graph upload did not return webUrl."))?
+        .to_string();
+    let site_url = item_json
+        .get("sharepointIds")
+        .and_then(|s| s.get("siteUrl"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| derive_site_url_from_web_url(&raw_web_url));
+    let is_layouts_viewer = url::Url::parse(&raw_web_url)
+        .ok()
+        .is_some_and(|u| u.path().to_ascii_lowercase().contains("/_layouts/"));
+    let server_rel = if let Some(ch_folder) = channel_folder {
+        format!("{}/{final_name}", ch_folder.trim_end_matches('/'))
+    } else if is_layouts_viewer {
+        let site_path = url::Url::parse(&site_url)
+            .ok()
+            .map(|u| crate::live::cookies::urlencoding_decode(u.path().trim_end_matches('/')))
+            .unwrap_or_default();
+        format!("{site_path}/Documents/Microsoft Teams Chat Files/{final_name}")
+    } else {
+        url::Url::parse(&raw_web_url)
+            .ok()
+            .map(|u| crate::live::cookies::urlencoding_decode(u.path()))
+            .unwrap_or_default()
+    };
+    let object_url = if is_layouts_viewer && let Ok(u) = url::Url::parse(&site_url) {
+        let enc_rel: String = server_rel
+            .split('/')
+            .map(crate::live::refs::percent_encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("{}{enc_rel}", u.origin().ascii_serialization())
+    } else {
+        raw_web_url
+    };
+    let (share_url, share_id) = if is_channel {
+        (None, None)
+    } else {
+        graph_create_share_link(transport, &drive_prefix, graph_item_id, &auth_hdr, access_token)
     };
 
     Ok(UploadedFile {

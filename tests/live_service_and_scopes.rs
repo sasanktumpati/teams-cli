@@ -2163,3 +2163,233 @@ fn drafts_reminders_scheduled_send_and_work_location_work() {
         std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
     }
 }
+
+#[test]
+fn send_message_with_file_falls_back_to_graph_when_spoidcrl_cookie_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+    let auth_rec = json!({
+        "client_id": "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+        "tenant": "organizations",
+        "scope": "offline_access Files.ReadWrite.All",
+        "account": "me@corp.test",
+        "access_token": "graph-upload-tok",
+        "refresh_token": "graph-refresh-tok",
+        "expires_at": 4_102_444_800.0
+    });
+    let auth_path = home.join("graph-auth.json");
+    std::fs::write(&auth_path, auth_rec.to_string()).unwrap();
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (base, seen, h) = mock_upstream(3, |req| {
+        if req.method == "PUT"
+            && req
+                .url
+                .ends_with("/v1.0/me/drive/root:/Microsoft%20Teams%20Chat%20Files/spec.txt:/content")
+        {
+            return (
+                201,
+                vec![],
+                json!({
+                    "id": "drive-item-99",
+                    "name": "spec.txt",
+                    "size": 11,
+                    "webUrl": "https://contoso-my.sharepoint.com/personal/me_corp_test/Documents/Microsoft%20Teams%20Chat%20Files/spec.txt",
+                    "sharepointIds": {
+                        "listItemUniqueId": "11111111-2222-3333-4444-555555555555",
+                        "siteUrl": "https://contoso-my.sharepoint.com/personal/me_corp_test"
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "POST" && req.url.ends_with("/v1.0/me/drive/items/drive-item-99/createLink") {
+            return (
+                201,
+                vec![],
+                json!({
+                    "shareId": "u!share-99",
+                    "link": { "webUrl": "https://contoso-my.sharepoint.com/:t:/p/me/share99" }
+                })
+                .to_string(),
+            );
+        }
+        (201, vec![], r#"{"OriginalArrivalTime":1799999999999}"#.to_string())
+    });
+
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+        std::env::set_var("TEAMS_CLI_GRAPH_API_BASE", &base);
+        std::env::remove_var("TEAMS_CLI_WRITE_ALLOWLIST");
+    }
+
+    let sess = Arc::new(SessionCache::with_static_session(TeamsSession {
+        skypetoken: Some(SkypeToken {
+            token: "mock-skype".to_string(),
+            region: "amer".to_string(),
+            expires_at: 4_102_444_800.0,
+            skype_id: "orgid:me".to_string(),
+            display_name: "Me".to_string(),
+        }),
+        bearer: None,
+        sharepoint: None,
+        loaded_at: Instant::now(),
+        expired_skypetoken_seen: false,
+    }));
+    let live = LiveService::with_session(
+        sess,
+        ServiceEndpoints {
+            chatsvc_base: base.clone(),
+            ams_base: base.clone(),
+            presence_base: base,
+            sharepoint_base_override: None,
+        },
+        true,
+    );
+    let conn = teams_cli::storage::archive::connect_readonly(Some(&home.join("archive.sqlite3"))).unwrap();
+    let res = live
+        .send_message(
+            ArchiveSource::Conn(&conn),
+            &Principal::cli(),
+            SendMessageRequest {
+                target: "48:notes".to_string(),
+                text: "Here is the spec".to_string(),
+                format: BodyFormat::Plain,
+                subject: None,
+                importance: Importance::Normal,
+                reply_to: None,
+                quote: None,
+                mentions: vec![],
+                images: vec![],
+                files: vec![FileUpload::from_bytes(
+                    "spec.txt".to_string(),
+                    "text/plain".to_string(),
+                    b"hello world".to_vec(),
+                )],
+                client_message_id: None,
+                idempotency_key: None,
+                send_at: None,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+
+    h.join().unwrap();
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+        std::env::remove_var("TEAMS_CLI_GRAPH_API_BASE");
+    }
+
+    assert_eq!(res["sent"], true);
+    assert_eq!(
+        res["filesUploaded"][0]["itemId"],
+        "11111111-2222-3333-4444-555555555555"
+    );
+    assert_eq!(
+        res["filesUploaded"][0]["url"],
+        "https://contoso-my.sharepoint.com/:t:/p/me/share99"
+    );
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer graph-upload-tok")
+    );
+    assert!(reqs[2].body.contains("11111111-2222-3333-4444-555555555555"));
+}
+
+#[test]
+fn graph_upload_handles_doc_aspx_web_url_and_rejects_untrusted_upload_session_url() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+    let auth_path = home.join("graph-auth.json");
+    std::fs::write(
+        &auth_path,
+        json!({
+            "client_id": "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+            "tenant": "organizations",
+            "scope": "offline_access Files.ReadWrite.All",
+            "account": "me@corp.test",
+            "access_token": "graph-doc-tok",
+            "refresh_token": "graph-refresh-tok",
+            "expires_at": 4_102_444_800.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (base, _seen, h) = mock_upstream(3, |req| {
+        if req.method == "PUT" && req.url.contains("/plan.docx:/content") {
+            return (
+                201,
+                vec![],
+                json!({
+                    "id": "doc-1",
+                    "name": "plan.docx",
+                    "size": 4,
+                    "webUrl": "https://contoso-my.sharepoint.com/personal/me_corp_test/_layouts/15/Doc.aspx?sourcedoc=%7BABC%7D",
+                    "sharepointIds": {
+                        "listItemUniqueId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                        "siteUrl": "https://contoso-my.sharepoint.com/personal/me_corp_test"
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "POST" && req.url.ends_with("/createLink") {
+            return (
+                201,
+                vec![],
+                json!({"link": {"webUrl": "https://contoso-my.sharepoint.com/:w:/p/me/doc1"}}).to_string(),
+            );
+        }
+        (
+            200,
+            vec![],
+            json!({"uploadUrl": "https://evil.example/upload?tempauth=secret-temp-token"}).to_string(),
+        )
+    });
+
+    let prev_home = std::env::var_os("TEAMS_CLI_HOME");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::set_var("TEAMS_CLI_GRAPH_API_BASE", &base);
+    }
+
+    let transport = teams_cli::live::transport::Transport::default();
+    let uploaded = teams_cli::live::clients::sharepoint::upload_file_graph(
+        &transport,
+        "graph-doc-tok",
+        None,
+        "plan.docx",
+        b"docx",
+    )
+    .unwrap();
+    assert_eq!(
+        uploaded.server_relative_url,
+        "/personal/me_corp_test/Documents/Microsoft Teams Chat Files/plan.docx"
+    );
+    assert!(!uploaded.object_url.contains("_layouts"));
+
+    let big = vec![b'x'; teams_cli::live::clients::sharepoint::MAX_SIMPLE_FILE_BYTES + 1];
+    let err =
+        teams_cli::live::clients::sharepoint::upload_file_graph(&transport, "graph-doc-tok", None, "huge.bin", &big)
+            .unwrap_err();
+    assert!(err.message.contains("unexpected upload session destination"), "{err}");
+    assert!(!err.message.contains("secret-temp-token"), "{err}");
+
+    h.join().unwrap();
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_GRAPH_API_BASE");
+        match prev_home {
+            Some(v) => std::env::set_var("TEAMS_CLI_HOME", v),
+            None => std::env::remove_var("TEAMS_CLI_HOME"),
+        }
+    }
+}
