@@ -14,6 +14,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: macos-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:
@@ -24,8 +25,10 @@ jobs:
           - x86_64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -77,6 +80,7 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write

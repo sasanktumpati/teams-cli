@@ -19,6 +19,7 @@ pub const API_BASE: &str = "https://api.github.com";
 pub const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+pub const AUTO_UPDATE_MIN_RELEASE_AGE_SECS: u64 = 6 * 60 * 60;
 pub const UPDATE_NOTICE_COOLDOWN_SECS: u64 = 6 * 60 * 60;
 pub const NO_UPDATE_CHECK_ENV: &str = "TEAMS_CLI_NO_UPDATE_CHECK";
 pub const AUTO_UPDATE_ENV: &str = "TEAMS_CLI_AUTO_UPDATE";
@@ -34,6 +35,8 @@ pub struct UpdateCheckCache {
     pub latest_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_notice_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,6 +428,10 @@ pub fn is_managed_install_path(exe: &Path) -> bool {
         || s.starts_with("/var/folders/"))
 }
 
+pub fn is_release_mature(published_at_secs: Option<u64>, now_secs: u64) -> bool {
+    published_at_secs.is_some_and(|pub_at| now_secs >= pub_at.saturating_add(AUTO_UPDATE_MIN_RELEASE_AGE_SECS))
+}
+
 pub fn auto_update_status() -> Value {
     let cache = load_update_cache(&paths::update_check_path());
     let enabled = auto_update_enabled_for(cache.as_ref());
@@ -440,6 +447,7 @@ pub fn auto_update_status() -> Value {
         "enabled": enabled,
         "managedInstall": managed,
         "checkIntervalSecs": UPDATE_CHECK_INTERVAL_SECS,
+        "minReleaseAgeSecs": AUTO_UPDATE_MIN_RELEASE_AGE_SECS,
         "lastAutoUpdatedAt": last_at,
         "lastAutoUpdatedFrom": cache.as_ref().and_then(|c| c.last_auto_updated_from.clone()),
         "lastAutoUpdatedTo": cache.as_ref().and_then(|c| c.last_auto_updated_to.clone()),
@@ -564,6 +572,15 @@ pub fn fetch_latest_release_tag(
     repo: &str,
     allow_loopback_http: bool,
 ) -> Result<(String, String), String> {
+    let (tag, version, _) = fetch_latest_release_info(api_base, repo, allow_loopback_http)?;
+    Ok((tag, version))
+}
+
+fn fetch_latest_release_info(
+    api_base: &str,
+    repo: &str,
+    allow_loopback_http: bool,
+) -> Result<(String, String, Option<u64>), String> {
     let url = format!("{}/repos/{repo}/releases/latest", api_base.trim_end_matches('/'));
     let bytes = fetch_bytes_with_timeouts(
         &url,
@@ -580,7 +597,11 @@ pub fn fetch_latest_release_tag(
         .ok_or_else(|| "GitHub release response is missing tag_name.".to_string())?
         .to_string();
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
-    Ok((tag, version))
+    let published_at = release["published_at"]
+        .as_str()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .and_then(|ts| u64::try_from(ts.as_second()).ok());
+    Ok((tag, version, published_at))
 }
 
 pub fn refresh_update_cache_with(
@@ -592,10 +613,11 @@ pub fn refresh_update_cache_with(
 ) -> Result<UpdateCheckCache, String> {
     let mut cache = load_update_cache(cache_path).unwrap_or_default();
     cache.checked_at = now_secs;
-    match fetch_latest_release_tag(api_base, repo, allow_loopback_http) {
-        Ok((tag, version)) => {
+    match fetch_latest_release_info(api_base, repo, allow_loopback_http) {
+        Ok((tag, version, published_at)) => {
             cache.tag = Some(tag);
             cache.latest_version = Some(version);
+            cache.published_at = published_at;
             save_update_cache(cache_path, &cache)?;
             Ok(cache)
         }
@@ -631,7 +653,7 @@ pub fn run_background_check_with(
         return None;
     }
     let latest = cache.latest_version.as_deref()?;
-    if !is_newer(current_version, latest) {
+    if !is_newer(current_version, latest) || !is_release_mature(cache.published_at, now_secs) {
         return None;
     }
     let lock_file = OpenOptions::new()

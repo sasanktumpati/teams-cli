@@ -420,13 +420,14 @@ fn background_auto_update_installs_newer_releases_and_respects_guardrails() {
     let srv = Arc::clone(&server);
     let asset_bg = asset.clone();
     let handle = thread::spawn(move || {
-        for _ in 0..8 {
+        for _ in 0..12 {
             let Ok(req) = srv.recv() else { break };
             let url = req.url().to_string();
             let ct = Header::from_bytes("Content-Type", "application/json").unwrap();
             if url == "/repos/owner/repo/releases/latest" || url == "/repos/owner/repo/releases/tags/v1.0.0" {
                 let body = json!({
                     "tag_name": "v1.0.0",
+                    "published_at": "1970-01-01T01:00:00Z",
                     "assets": [
                         {"name": asset_bg, "browser_download_url": format!("{base_bg}/dl/{asset_bg}")},
                         {"name": "SHA256SUMS.txt", "browser_download_url": format!("{base_bg}/dl/SHA256SUMS.txt")}
@@ -501,6 +502,23 @@ fn background_auto_update_installs_newer_releases_and_respects_guardrails() {
     );
     assert!(skipped_dev.is_none());
 
+    let skipped_young = update::run_background_check_with(
+        &base,
+        "owner/repo",
+        &cache_path,
+        &lock_path,
+        "0.5.4",
+        target,
+        &bin_path,
+        3_600 + update::AUTO_UPDATE_MIN_RELEASE_AGE_SECS - 1,
+        true,
+        true,
+        false,
+        None,
+    );
+    assert!(skipped_young.is_none());
+    assert_eq!(fs::read(&bin_path).unwrap(), fake_macho("old-v0.5.4"));
+
     let installed = update::run_background_check_with(
         &base,
         "owner/repo",
@@ -509,7 +527,7 @@ fn background_auto_update_installs_newer_releases_and_respects_guardrails() {
         "0.5.4",
         target,
         &bin_path,
-        12_000,
+        3_600 + update::AUTO_UPDATE_MIN_RELEASE_AGE_SECS,
         true,
         true,
         false,

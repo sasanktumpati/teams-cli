@@ -408,7 +408,7 @@ pub fn run_diagnostics() -> Value {
     } else if au["enabled"].as_bool().unwrap_or(false) {
         CheckResult::pass(
             "auto_update",
-            "enabled (checks every 6h; disable with `teams update --auto off`)",
+            "enabled (checks every 6h; installs releases >= 6h old; disable with `teams update --auto off`)",
         )
     } else {
         CheckResult::pass("auto_update", "disabled (enable with `teams update --auto on`)")
