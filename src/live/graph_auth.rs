@@ -636,7 +636,9 @@ fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &st
 }
 
 fn handle_callback_connection(mut stream: std::net::TcpStream, expected_state: &str) -> Option<Result<String, String>> {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut req_line = String::new();
     let n = {
         let mut reader = BufReader::new(Read::by_ref(&mut stream).take(MAX_CALLBACK_LINE_BYTES));
@@ -1019,9 +1021,12 @@ mod tests {
         let (listeners, port) = bind_loopback_listeners().unwrap();
         let handle = thread::spawn(move || receive_oauth_callback(listeners, "good-state", Duration::from_secs(5)));
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        thread::sleep(Duration::from_millis(100));
         s.write_all(b"GET /?error=access_denied&error_description=denied%0A%1B%5B31m&state=good-state HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
-        drop(s);
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.contains("200 OK"));
         let err = handle.join().unwrap().unwrap_err();
         assert!(
             err.contains("denied") && !err.contains('\x1b') && !err.contains('\n'),
