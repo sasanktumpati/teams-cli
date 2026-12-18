@@ -19,8 +19,8 @@ HTTP API (127.0.0.1:{port}, loopback Host only, no Origin)
   Scopes (default: read):
     read           GET /v1/* archive reads + GET /v1/events (SSE) + GET /v1/live/status
     sync           POST /v1/sync + POST /v1/live/{backfill,hydrate}
-    presence:read  GET /v1/live/presence
-    presence:write POST /v1/live/presence/{set,message,location}
+    presence:read  GET /v1/live/presence, GET /v1/live/presence/ooo
+    presence:write POST /v1/live/presence/{set,message,location,ooo}
     react          POST /v1/live/messages/{react,unreact,pin,unpin,save,unsave,remind,unremind} + /v1/live/chats/{mute,unmute}
     mark-read      POST /v1/live/chats/{read,unread}
     send           POST /v1/live/messages/{send,forward} + /v1/live/drafts/create
@@ -38,18 +38,19 @@ HTTP API (127.0.0.1:{port}, loopback Host only, no Origin)
   Live routes (Content-Type: application/json; strict schema; optional Idempotency-Key header):
     GET  /v1/live/status
     GET  /v1/live/presence?person=...
+    GET  /v1/live/presence/ooo
     POST /v1/live/{backfill,hydrate}
     POST /v1/live/messages/{send,edit,delete,react,unreact,pin,unpin,save,unsave,remind,unremind,forward}
     POST /v1/live/drafts/{create,update,delete}
     POST /v1/live/chats/{create,rename,add-member,remove-member,read,unread,mute,unmute}
-    POST /v1/live/presence/{set,message,location}
+    POST /v1/live/presence/{set,message,location,ooo}
   Errors: {error: {code, message, details?}} (401 unauthorized, 403 scope_required/chat_not_allowed/writes_disabled,
     409 sync_busy/empty_archive/ambiguous_target, 429 rate_limited, 503 migrating/live_auth_unavailable/teams_session_expired).
 
 Write Guardrails
   High-impact CLI actions (msg send/edit/delete/forward, chat new/rename/add-member/remove-member):
     dry-run by default unless --yes AND TEAMS_CLI_ENABLE_WRITES=1 (optional TEAMS_CLI_WRITE_ALLOWLIST).
-  Low-impact CLI actions (msg react/unreact/pin/unpin/save/unsave, chat read/unread/mute/unmute, presence set/message):
+  Low-impact CLI actions (msg react/unreact/pin/unpin/save/unsave, chat read/unread/mute/unmute, presence set/message/location/ooo):
     run directly (pass --dry-run to preview).
   All live writes append a metadata-only JSONL audit entry (no message bodies) to write-audit.jsonl and return archiveVisible: false.
 
@@ -87,7 +88,7 @@ Commands
   teams file list [QUERY...] [--grep Q] [--chat CHAT] [--kind file|image|link] [--type EXT] [--since T] [--until T] [--from PERSON] [-n|--limit N=50] [--sync] [--json]
   teams file fetch [TARGET...] [--chat CHAT] [--message MSG_ID] [--index N] [--all] [--out PATH] [--force-download] [--graph] [--dry-run] [--max-bytes BYTES] [--json]
   teams people [PERSON...] [--grep Q] [--bots] [--live] [-n|--limit N] [--json]
-  teams presence [get|me [PERSON...]] | set available|busy|dnd|brb|away|offline|reset [--for T] | message set TEXT... [--for T] | message clear | location office|remote|time-off|clear [--for T] [--dry-run] [--json]
+  teams presence [get|me [PERSON...]] | set available|busy|dnd|brb|away|offline|reset [--for T] | message set TEXT... [--for T] | message clear | location office|remote|time-off|clear [--for T] | ooo [get] | ooo set TEXT... [--external TEXT] [--audience all|contacts-only|none] [--start T] [--end T|--for T] | ooo off [--dry-run] [--json]
   teams calls [--since T] [--until T] [--with PERSON] [--missed] [-n|--limit N=50] [--json]
   teams meetings [--since T] [--until T] [--grep Q] [--recaps|--live] [-n|--limit N=50] [--json]
   teams sync [--source DIR] [--force] [--json]

@@ -211,6 +211,26 @@ fn intuitive_subcommand_aliases_work() {
     assert_eq!(read["chat"]["name"], "Launch crew");
     assert_eq!(teams(&h, &["file", "download", "--help"]).code, 0);
     assert_eq!(teams(&h, &["presence", "check", "--help"]).code, 0);
+    assert_eq!(teams(&h, &["presence", "ooo", "--help"]).code, 0);
+    assert_eq!(teams(&h, &["presence", "out-of-office", "--help"]).code, 0);
+}
+
+#[test]
+fn doctor_check_failure_is_recorded_as_check_failed_not_runtime_error() {
+    let td = tempfile::tempdir().unwrap();
+    let h = td.path();
+    assert_eq!(teams(h, &["stats", "on"]).code, 0);
+    let doc = teams(h, &["doctor", "--json"]);
+    assert_eq!(doc.code, 1);
+    let stats = teams_json(h, &["stats"]);
+    let row = stats["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["command"] == "doctor")
+        .expect("doctor row in stats");
+    assert_eq!(row["outcomes"]["check_failed"], 1);
+    assert!(row["outcomes"].get("runtime_error").is_none());
 }
 
 #[test]

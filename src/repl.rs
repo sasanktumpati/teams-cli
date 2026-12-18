@@ -179,6 +179,9 @@ fn is_reserved_binding_name(name: &str) -> bool {
             | "setStatusMessage"
             | "clearStatusMessage"
             | "setWorkLocation"
+            | "ooo"
+            | "setOoo"
+            | "clearOoo"
             | "discover"
             | "types"
             | "shape"
@@ -2018,6 +2021,55 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .set_work_location(&principal, location, expires, dry_run)
                 .map_err(|e| e.to_string())
         }
+        "ooo" => {
+            validate_opts("ooo", obj, &[])?;
+            let principal = host.principal.clone();
+            host.live().get_out_of_office(&principal).map_err(|e| e.to_string())
+        }
+        "setOoo" | "clearOoo" => {
+            validate_opts(
+                op,
+                obj,
+                &[
+                    "message",
+                    "text",
+                    "externalMessage",
+                    "external",
+                    "externalAudience",
+                    "audience",
+                    "start",
+                    "end",
+                    "for",
+                    "expires",
+                    "clear",
+                    "dryRun",
+                ],
+            )?;
+            let clear = op == "clearOoo" || opt_bool_strict(obj, &["clear"], false)?;
+            let message = opt_str(obj, &["message", "text"]).map(String::from);
+            let external_message = opt_str(obj, &["externalMessage", "external"]).map(String::from);
+            let external_audience = opt_str(obj, &["externalAudience", "audience"]).map(String::from);
+            let start = opt_str(obj, &["start"]).map(String::from);
+            let end = opt_str(obj, &["end"]).map(String::from);
+            let expires = opt_str(obj, &["for", "expires"]).map(String::from);
+            let dry_run = host.low_impact_dry_run(obj)?;
+            let principal = host.principal.clone();
+            host.live()
+                .set_out_of_office(
+                    &principal,
+                    crate::live::service::presence::OutOfOfficeRequest {
+                        message,
+                        external_message,
+                        external_audience,
+                        start,
+                        end,
+                        expires,
+                        clear,
+                        dry_run,
+                    },
+                )
+                .map_err(|e| e.to_string())
+        }
         "types" => {
             let query = opt_str(obj, &["name", "query"]).unwrap_or("");
             Ok(Value::String(lookup_types(query)))
@@ -2926,6 +2978,15 @@ const REPL_PRELUDE_JS: &str = r#"
   globalThis.setWorkLocation = function (location, opts) {
     return __call("setWorkLocation", Object.assign({}, opts || {}, { location: __reqStr(location, "location") }));
   };
+  globalThis.ooo = function () {
+    return __call("ooo", {});
+  };
+  globalThis.setOoo = function (text, opts) {
+    return __call("setOoo", Object.assign({}, opts || {}, { message: __reqStr(text, "text"), clear: false }));
+  };
+  globalThis.clearOoo = function (opts) {
+    return __call("clearOoo", Object.assign({}, opts || {}, { clear: true }));
+  };
 
   globalThis.discover = function (query) {
     return __call("discover", query ? { query: String(query) } : {});
@@ -2978,6 +3039,7 @@ const REPL_PRELUDE_JS: &str = r#"
         "  markRead/markUnread/mute/unmute(chat, opts)",
         "  setPresence(available|busy|dnd|brb|away|offline|reset, {for,dryRun})",
         "  setStatusMessage(text, {for,dryRun})  |  clearStatusMessage(opts)  |  setWorkLocation(office|remote|time-off|clear, {for,dryRun})",
+        "  ooo()  |  setOoo(text, {externalMessage,externalAudience,start,end,for,dryRun})  |  clearOoo(opts)",
       ].join("\n");
     }
     if (t) {
@@ -3004,7 +3066,7 @@ const REPL_PRELUDE_JS: &str = r#"
       "  fetchFile(target?, {chat,message,index,all,out,forceDownload,graph,dryRun,maxBytes}) (alias: download)",
       "Writes: send, edit, deleteMessage, forward, createDraft, updateDraft, deleteDraft, react, unreact, pin, unpin, save, unsave,",
       "  remind, unremind, createChat, renameChat, addMember, removeMember, markRead, markUnread, mute, unmute,",
-      "  setPresence, setStatusMessage, clearStatusMessage, setWorkLocation. Call help('writes') or types('send') for exact options.",
+      "  setPresence, setStatusMessage, clearStatusMessage, setWorkLocation, ooo, setOoo, clearOoo. Call help('writes') or types('send') for exact options.",
       "Persistence: top-level const/let/var/function and `state` persist per session; outputs >12KB spill to $out1, $out2, ...",
     ].join("\n");
   };
@@ -3073,6 +3135,9 @@ const REPL_PRELUDE_JS: &str = r#"
     setStatusMessage: globalThis.setStatusMessage,
     clearStatusMessage: globalThis.clearStatusMessage,
     setWorkLocation: globalThis.setWorkLocation,
+    ooo: globalThis.ooo,
+    setOoo: globalThis.setOoo,
+    clearOoo: globalThis.clearOoo,
     discover: globalThis.discover,
     types: globalThis.types,
     shape: globalThis.shape,

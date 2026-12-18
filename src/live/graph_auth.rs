@@ -1113,6 +1113,30 @@ pub fn has_shared_files_scope() -> bool {
     }
 }
 
+pub fn scope_allows_mailbox_settings(scope: &str) -> bool {
+    scope.split_whitespace().any(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "https://graph.microsoft.com/.default" | "https://graph.microsoft.us/.default"
+        ) {
+            return true;
+        }
+        let perm = lower
+            .strip_prefix("https://graph.microsoft.com/")
+            .or_else(|| lower.strip_prefix("https://graph.microsoft.us/"))
+            .unwrap_or(lower.as_str());
+        matches!(perm, "mailboxsettings.readwrite" | "mailboxsettings.read")
+    })
+}
+
+pub fn has_mailbox_settings_scope() -> bool {
+    match load_stored_record(false) {
+        Ok(Some(rec)) => scope_allows_mailbox_settings(&rec.scope),
+        _ => false,
+    }
+}
+
 pub fn require_access_token() -> Result<String, LiveError> {
     get_access_token()?.ok_or_else(|| {
         LiveError::auth(

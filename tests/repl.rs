@@ -311,6 +311,8 @@ const presPreview = setPresence("busy", {{ for: "1h" }});
 const statusMsgPreview = setStatusMessage("OOO", {{ for: "1h" }});
 const clearStatusPreview = clearStatusMessage();
 const locPreview = setWorkLocation("time-off", {{ for: "1h" }});
+const oooSetPreview = setOoo("Away for travel", {{ for: "4h", externalAudience: "contacts-only" }});
+const oooClearPreview = clearOoo();
 
 return {{
   hasMd: md.includes("Launch crew"),
@@ -325,8 +327,10 @@ return {{
     newChatPreview, renamePreview, addMemPreview, rmMemPreview,
     reactPreview, unreactPreview, pinPreview, unpinPreview, savePreview, unsavePreview,
     remindPreview, unremindPreview, readPreview, unreadPreview, mutePreview, unmutePreview,
-    presPreview, statusMsgPreview, clearStatusPreview, locPreview,
+    presPreview, statusMsgPreview, clearStatusPreview, locPreview, oooSetPreview, oooClearPreview,
   ].every(x => x && x.dryRun === true),
+  oooStatus: oooSetPreview.status,
+  oooAudience: oooSetPreview.externalAudience,
   sendFiles: sendPreview.files,
 }};
 "#,
@@ -682,7 +686,7 @@ fn openapi_cli_and_daemon_endpoint_cover_routes_and_schemas() {
     );
 
     let paths = spec["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 56);
+    assert_eq!(paths.len(), 57);
     for expected in [
         "/health",
         "/v1/status",
@@ -706,6 +710,7 @@ fn openapi_cli_and_daemon_endpoint_cover_routes_and_schemas() {
         "/v1/recaps",
         "/v1/live/status",
         "/v1/live/presence",
+        "/v1/live/presence/ooo",
         "/v1/live/messages/send",
         "/v1/live/presence/message",
         "/v1/live/backfill",
@@ -725,7 +730,7 @@ fn openapi_cli_and_daemon_endpoint_cover_routes_and_schemas() {
         live_spec["servers"][0]["url"],
         format!("http://127.0.0.1:{}", addr.port())
     );
-    assert_eq!(live_spec["paths"].as_object().unwrap().len(), 56);
+    assert_eq!(live_spec["paths"].as_object().unwrap().len(), 57);
     handle.shutdown();
 }
 

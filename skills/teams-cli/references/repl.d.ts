@@ -404,6 +404,10 @@ interface PresenceResponse {
   self: boolean;
   availability?: string;
   activity?: string;
+  isOutOfOffice?: boolean;
+  statusMessage?: { message: string; expiry?: string | null } | null;
+  workLocation?: { location: string; expiry?: string | null } | null;
+  forcedAvailability?: { availability: string; activity?: string | null; expiry?: string | null } | null;
   lastActiveTime?: string | null;
   deviceType?: string | null;
   presence?: Array<{
@@ -413,6 +417,30 @@ interface PresenceResponse {
     activity: string;
     statusMessage?: unknown;
   }>;
+}
+
+interface OutOfOfficeResponse {
+  ok: boolean;
+  status: "disabled" | "alwaysEnabled" | "scheduled" | string;
+  enabled: boolean;
+  externalAudience: "none" | "contactsOnly" | "all" | string;
+  internalMessage: string;
+  externalMessage: string;
+  internalReplyMessage: string;
+  externalReplyMessage: string;
+  scheduledStartDateTime?: { dateTime: string; timeZone: string } | null;
+  scheduledEndDateTime?: { dateTime: string; timeZone: string } | null;
+  raw?: Record<string, unknown>;
+}
+
+interface SetOooOpts {
+  externalMessage?: string;
+  externalAudience?: "all" | "contacts-only" | "none";
+  start?: TimeSpec;
+  end?: TimeSpec;
+  for?: TimeSpec;
+  expires?: TimeSpec;
+  dryRun?: boolean;
 }
 
 interface FetchFileResponse {
@@ -697,6 +725,9 @@ declare function setPresence(availability: "available" | "busy" | "dnd" | "brb" 
 declare function setStatusMessage(text: string, opts?: { for?: TimeSpec; dryRun?: boolean }): WriteResponse;
 declare function clearStatusMessage(opts?: { dryRun?: boolean }): WriteResponse;
 declare function setWorkLocation(location: "office" | "remote" | "time-off" | "clear", opts?: { for?: TimeSpec; dryRun?: boolean }): WriteResponse;
+declare function ooo(): OutOfOfficeResponse;
+declare function setOoo(text: string, opts?: SetOooOpts): WriteResponse;
+declare function clearOoo(opts?: { dryRun?: boolean }): WriteResponse;
 
 declare function discover(query?: string): { items: Array<{ name: string; kind: string; signature: string }> };
 declare function types(name?: string): string;

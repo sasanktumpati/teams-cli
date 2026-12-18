@@ -2393,3 +2393,222 @@ fn graph_upload_handles_doc_aspx_web_url_and_rejects_untrusted_upload_session_ur
         }
     }
 }
+
+#[test]
+fn out_of_office_graph_routes_validation_and_presence_fields_work() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+    let auth_rec = json!({
+        "client_id": "1fec8e78-bce4-4aaf-ab1b-5451cc387264",
+        "tenant": "organizations",
+        "scope": "offline_access https://graph.microsoft.com/MailboxSettings.ReadWrite",
+        "account": "me@corp.test",
+        "access_token": "graph-ooo-tok",
+        "refresh_token": "graph-ooo-refresh",
+        "expires_at": 4_102_444_800.0
+    });
+    let auth_path = home.join("graph-auth.json");
+    std::fs::write(&auth_path, serde_json::to_vec(&auth_rec).unwrap()).unwrap();
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (graph_base, graph_seen, graph_h) = mock_upstream(4, |req| {
+        if req.method == "GET" && req.url == "/v1.0/me/mailboxSettings/automaticRepliesSetting" {
+            return (
+                200,
+                vec![],
+                json!({
+                    "status": "scheduled",
+                    "externalAudience": "contactsOnly",
+                    "internalReplyMessage": "<html><body><p>Out until Monday</p></body></html>",
+                    "externalReplyMessage": "Away from desk",
+                    "scheduledStartDateTime": {"dateTime": "2026-12-18T10:00:00", "timeZone": "UTC"},
+                    "scheduledEndDateTime": {"dateTime": "2026-12-21T10:00:00", "timeZone": "UTC"}
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "PATCH" && req.url == "/v1.0/me/mailboxSettings" {
+            let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            return (200, vec![], body.to_string());
+        }
+        (404, vec![], "not found".into())
+    });
+
+    let (pres_base, _pres_seen, pres_h) = mock_upstream(1, |req| {
+        if req.method == "GET" && req.url == "/v1/me/presence" {
+            return (
+                200,
+                vec![],
+                json!({
+                    "availability": "Offline",
+                    "activity": "OffWork",
+                    "calendarData": {"isOutOfOffice": true},
+                    "statusMessage": {"message": "Traveling", "expiry": "2026-12-20T04:30:00Z"},
+                    "workLocation": {"location": "TimeOff", "expiry": "2026-12-18T11:30:00Z"},
+                    "forcedAvailability": {
+                        "availability": "Offline",
+                        "activity": "OffWork",
+                        "expiry": "9999-12-31T23:59:59.9999999Z"
+                    }
+                })
+                .to_string(),
+            );
+        }
+        (404, vec![], "not found".into())
+    });
+
+    let prev_home = std::env::var_os("TEAMS_CLI_HOME");
+    let prev_graph = std::env::var_os("TEAMS_CLI_GRAPH_API_BASE");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", &home);
+        std::env::set_var("TEAMS_CLI_GRAPH_API_BASE", &graph_base);
+        std::env::set_var("TEAMS_CLI_ENABLE_WRITES", "1");
+    }
+
+    let endpoints = ServiceEndpoints {
+        chatsvc_base: pres_base.clone(),
+        ams_base: pres_base.clone(),
+        presence_base: pres_base,
+        sharepoint_base_override: None,
+    };
+    let live = Arc::new(LiveService::with_session(fake_session(), endpoints, true));
+    let principal = Principal::cli();
+
+    let pres = live.get_presence(ArchiveSource::None, &principal, &[]).unwrap();
+    assert_eq!(pres["isOutOfOffice"], true);
+    assert_eq!(pres["statusMessage"]["message"], "Traveling");
+    assert_eq!(pres["statusMessage"]["expiry"], "2026-12-20T04:30:00Z");
+    assert_eq!(pres["workLocation"]["location"], "TimeOff");
+    assert_eq!(pres["forcedAvailability"]["availability"], "Offline");
+    assert!(pres["forcedAvailability"]["expiry"].is_null());
+
+    let got = live.get_out_of_office(&principal).unwrap();
+    assert_eq!(got["status"], "scheduled");
+    assert_eq!(got["enabled"], true);
+    assert_eq!(got["internalMessage"], "Out until Monday");
+    assert_eq!(got["externalMessage"], "Away from desk");
+    assert_eq!(got["externalAudience"], "contactsOnly");
+
+    let dry = live
+        .set_out_of_office(
+            &principal,
+            teams_cli::live::service::presence::OutOfOfficeRequest {
+                message: Some("On PTO".into()),
+                external_audience: Some("contacts-only".into()),
+                expires: Some("2d".into()),
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dry["dryRun"], true);
+    assert_eq!(dry["status"], "scheduled");
+    assert_eq!(dry["externalAudience"], "contactsOnly");
+    assert!(dry["scheduledStart"].as_str().is_some());
+    assert!(dry["scheduledEnd"].as_str().is_some());
+
+    let bad_start = live
+        .set_out_of_office(
+            &principal,
+            teams_cli::live::service::presence::OutOfOfficeRequest {
+                message: Some("On PTO".into()),
+                start: Some("now".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(bad_start.message.contains("requires --end or --for"), "{bad_start}");
+
+    let bad_ext = live
+        .set_out_of_office(
+            &principal,
+            teams_cli::live::service::presence::OutOfOfficeRequest {
+                message: Some("On PTO".into()),
+                external_message: Some("Ext".into()),
+                external_audience: Some("none".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(bad_ext.message.contains("externalAudience is 'none'"), "{bad_ext}");
+
+    let set_sched = live
+        .set_out_of_office(
+            &principal,
+            teams_cli::live::service::presence::OutOfOfficeRequest {
+                message: Some("Secret PTO message".into()),
+                external_audience: Some("contacts-only".into()),
+                expires: Some("8h".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(set_sched["applied"], true);
+    assert_eq!(set_sched["status"], "scheduled");
+
+    let set_always = live
+        .set_out_of_office(
+            &principal,
+            teams_cli::live::service::presence::OutOfOfficeRequest {
+                message: Some("Always away".into()),
+                external_audience: Some("none".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(set_always["applied"], true);
+    assert_eq!(set_always["status"], "alwaysEnabled");
+
+    let off = live
+        .set_out_of_office(
+            &principal,
+            teams_cli::live::service::presence::OutOfOfficeRequest {
+                clear: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(off["applied"], true);
+    assert_eq!(off["cleared"], true);
+    assert_eq!(off["status"], "disabled");
+
+    pres_h.join().unwrap();
+    graph_h.join().unwrap();
+
+    let recorded = graph_seen.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    let sched_req: Value = serde_json::from_str(&recorded[1].body).unwrap();
+    assert_eq!(sched_req["automaticRepliesSetting"]["status"], "scheduled");
+    assert_eq!(sched_req["automaticRepliesSetting"]["externalAudience"], "contactsOnly");
+    assert_eq!(
+        sched_req["automaticRepliesSetting"]["scheduledStartDateTime"]["timeZone"],
+        "UTC"
+    );
+    let always_req: Value = serde_json::from_str(&recorded[2].body).unwrap();
+    assert_eq!(always_req["automaticRepliesSetting"]["status"], "alwaysEnabled");
+    assert!(
+        always_req["automaticRepliesSetting"]
+            .get("externalReplyMessage")
+            .is_none()
+    );
+    let off_req: Value = serde_json::from_str(&recorded[3].body).unwrap();
+    assert_eq!(off_req["automaticRepliesSetting"]["status"], "disabled");
+
+    let audit = std::fs::read_to_string(home.join("write-audit.jsonl")).unwrap();
+    assert!(audit.contains("presence.ooo.set"));
+    assert!(audit.contains("presence.ooo.clear"));
+    assert!(!audit.contains("Secret PTO message"));
+
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_ENABLE_WRITES");
+        match prev_graph {
+            Some(v) => std::env::set_var("TEAMS_CLI_GRAPH_API_BASE", v),
+            None => std::env::remove_var("TEAMS_CLI_GRAPH_API_BASE"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("TEAMS_CLI_HOME", v),
+            None => std::env::remove_var("TEAMS_CLI_HOME"),
+        }
+    }
+}

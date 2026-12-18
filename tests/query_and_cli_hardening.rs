@@ -559,6 +559,44 @@ fn inbox_counts_every_mri_variant_of_me_as_me() {
 }
 
 #[test]
+fn inbox_unread_activity_resolves_missing_sender_from_archived_message() {
+    let (_g, _td, conn) = fixture();
+    let mid = "1795000000777";
+    let feed_rec = feed_item(
+        "act-missing-sender-1",
+        "mentionInChat",
+        VARIANT_CHAT,
+        mid,
+        t(1.5),
+        false,
+    );
+    archive::apply_snapshot(
+        &conn,
+        &snapshot(
+            vec![msg(
+                VARIANT_CHAT,
+                mid,
+                ADA,
+                "<p>pinging you here</p>",
+                t(1.5),
+                "Ada Lovelace",
+            )],
+            vec![conv(VARIANT_CHAT, "chat", "Variant chat")],
+            vec![feed_rec],
+        ),
+        None,
+    )
+    .unwrap();
+    let r = views::inbox(&conn, Some("all"), 0).unwrap();
+    let acts = r["unreadActivities"].as_array().unwrap();
+    let act = acts
+        .iter()
+        .find(|a| a["id"].as_str() == Some("act-missing-sender-1"))
+        .expect("unread activity present");
+    assert_eq!(act["sender"], "Ada Lovelace");
+}
+
+#[test]
 fn calls_clamp_negative_durations_to_zero() {
     let (_g, _td, conn) = fixture();
     archive::apply_snapshot(

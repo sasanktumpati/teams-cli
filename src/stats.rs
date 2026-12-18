@@ -195,6 +195,8 @@ impl Invocation {
     pub fn finish(self, result: &Result<i32, CliError>) {
         let outcome = match result {
             Ok(0) => "ok",
+            Ok(_) if self.command == "doctor" => "check_failed",
+            Ok(_) => "nonzero",
             Err(CliError::Live(e)) if e.kind == LiveErrorKind::BadInput => "bad_input",
             Err(CliError::Api(e)) if e.status == 400 => "bad_input",
             Err(CliError::Api(_)) => "api_error",

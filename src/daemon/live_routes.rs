@@ -9,6 +9,7 @@ use crate::live::service::messages::{
     MAX_IMAGES_PER_MESSAGE, MediaUpload, MessageActionRequest, ReactMessageRequest, ReminderRequest,
     SendMessageRequest,
 };
+use crate::live::service::presence::OutOfOfficeRequest;
 use crate::live::service::{ArchiveSource, LiveService};
 use base64::Engine;
 use serde::Deserialize;
@@ -126,6 +127,27 @@ struct SetWorkLocationBody {
     location: String,
     #[serde(default)]
     expires: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SetOutOfOfficeBody {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    external_message: Option<String>,
+    #[serde(default)]
+    external_audience: Option<String>,
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+    #[serde(default)]
+    expires: Option<String>,
+    #[serde(default)]
+    clear: bool,
     #[serde(default)]
     dry_run: bool,
 }
@@ -276,6 +298,7 @@ pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
     match (method, path) {
         ("GET", "/v1/live/status") => Some((Scope::Read, false, 0)),
         ("GET", "/v1/live/presence") => Some((Scope::PresenceRead, false, 0)),
+        ("GET", "/v1/live/presence/ooo") => Some((Scope::PresenceRead, false, 0)),
         ("POST", "/v1/live/messages/send") => Some((Action::SendMessage.required_scope(), true, SEND_JSON_BODY_CAP)),
         ("POST", "/v1/live/messages/edit") => Some((Action::EditMessage.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/messages/delete") => {
@@ -314,6 +337,7 @@ pub fn route_spec(method: &str, path: &str) -> Option<(Scope, bool, usize)> {
         ("POST", "/v1/live/presence/location") => {
             Some((Action::SetWorkLocation.required_scope(), true, SMALL_JSON_BODY_CAP))
         }
+        ("POST", "/v1/live/presence/ooo") => Some((Action::SetOutOfOffice.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/backfill") => Some((Action::Backfill.required_scope(), true, SMALL_JSON_BODY_CAP)),
         ("POST", "/v1/live/hydrate") => Some((Action::Backfill.required_scope(), true, SMALL_JSON_BODY_CAP)),
         _ => None,
@@ -419,6 +443,7 @@ pub fn dispatch(
                 .unwrap_or_default();
             live.get_presence(archive, principal, &people)
         }
+        ("GET", "/v1/live/presence/ooo") => live.get_out_of_office(principal),
         ("POST", "/v1/live/messages/send") => {
             let b: SendBody = parse_json_body(body)?;
             let format = parse_format(b.format.as_deref())?;
@@ -782,6 +807,22 @@ pub fn dispatch(
         ("POST", "/v1/live/presence/location") => {
             let b: SetWorkLocationBody = parse_json_body(body)?;
             live.set_work_location(principal, &b.location, b.expires.as_deref(), b.dry_run)
+        }
+        ("POST", "/v1/live/presence/ooo") => {
+            let b: SetOutOfOfficeBody = parse_json_body(body)?;
+            live.set_out_of_office(
+                principal,
+                OutOfOfficeRequest {
+                    message: b.message,
+                    external_message: b.external_message,
+                    external_audience: b.external_audience,
+                    start: b.start,
+                    end: b.end,
+                    expires: b.expires,
+                    clear: b.clear,
+                    dry_run: b.dry_run,
+                },
+            )
         }
         ("POST", "/v1/live/backfill") => {
             let b: BackfillBody = parse_json_body(body)?;

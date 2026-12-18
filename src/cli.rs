@@ -1247,7 +1247,10 @@ pub enum PresenceAction {
             help = "Target availability"
         )]
         availability: String,
-        #[arg(long = "for", help = "Optional duration or expiry (e.g. 30m, 2h, 1d)")]
+        #[arg(
+            long = "for",
+            help = "Optional duration or ISO expiry (e.g. 30m, 2h, 1d, 2026-12-18T10:00:00+05:30)"
+        )]
         expires: Option<String>,
         #[command(flatten)]
         flags: LightWriteArgs,
@@ -1264,10 +1267,23 @@ pub enum PresenceAction {
             help = "Work location"
         )]
         location: String,
-        #[arg(long = "for", help = "Optional duration or expiry (e.g. 4h, 1d)")]
+        #[arg(
+            long = "for",
+            help = "Optional duration or ISO expiry (e.g. 4h, 1d, 2026-12-18T10:00:00+05:30)"
+        )]
         expires: Option<String>,
         #[command(flatten)]
         flags: LightWriteArgs,
+    },
+    #[command(
+        aliases = ["out-of-office", "auto-reply"],
+        about = "[LIVE] Get, schedule, enable, or disable real Microsoft 365 Out-of-Office automatic replies (Graph)"
+    )]
+    Ooo {
+        #[command(subcommand)]
+        action: Option<PresenceOooAction>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
 }
 
@@ -1370,13 +1386,66 @@ pub enum PresenceMessageAction {
     Set {
         #[arg(required = true, help = "Status message text")]
         message: Vec<String>,
-        #[arg(long = "for", help = "Optional expiry (e.g. 1h, 4h, 1d)")]
+        #[arg(
+            long = "for",
+            help = "Optional duration or ISO expiry (e.g. 1h, 4h, 1d, 2026-12-18T10:00:00+05:30)"
+        )]
         expires: Option<String>,
         #[command(flatten)]
         flags: LightWriteArgs,
     },
     #[command(about = "[LIVE] Clear your status message")]
     Clear {
+        #[command(flatten)]
+        flags: LightWriteArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PresenceOooAction {
+    #[command(aliases = ["status", "show"], about = "[LIVE] Show current Microsoft 365 Out-of-Office settings")]
+    Get {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "[LIVE] Turn on or schedule Microsoft 365 Out-of-Office automatic replies")]
+    Set {
+        #[arg(required = true, help = "Internal Out-of-Office reply message")]
+        message: Vec<String>,
+        #[arg(
+            long,
+            help = "Optional separate reply message for external senders (defaults to internal message)"
+        )]
+        external: Option<String>,
+        #[arg(
+            long,
+            value_parser = ["all", "contacts-only", "none"],
+            help = "Who outside your organization receives automatic replies [default: all]"
+        )]
+        audience: Option<String>,
+        #[arg(
+            long,
+            help = "Optional schedule start time (e.g. now, 2026-12-18T09:00:00+05:30); defaults to now when --end/--for is set"
+        )]
+        start: Option<String>,
+        #[arg(
+            long,
+            help = "Optional schedule end time (e.g. 2026-12-19T10:00:00+05:30); turns OOO into scheduled mode"
+        )]
+        end: Option<String>,
+        #[arg(
+            long = "for",
+            help = "Optional duration or ISO end time (e.g. 8h, 2d, 2026-12-19T10:00:00+05:30); alias for --end"
+        )]
+        expires: Option<String>,
+        #[command(flatten)]
+        flags: LightWriteArgs,
+    },
+    #[command(
+        aliases = ["clear", "disable"],
+        about = "[LIVE] Turn off Microsoft 365 Out-of-Office automatic replies"
+    )]
+    Off {
         #[command(flatten)]
         flags: LightWriteArgs,
     },
@@ -1695,6 +1764,13 @@ impl Commands {
                 Some(PresenceAction::Message { action: ma }) => match ma {
                     PresenceMessageAction::Set { flags, .. } | PresenceMessageAction::Clear { flags } => {
                         flags.json || *json
+                    }
+                },
+                Some(PresenceAction::Ooo { action: oa, json: oj }) => match oa {
+                    None => *oj || *json,
+                    Some(PresenceOooAction::Get { json: gj }) => *gj || *oj || *json,
+                    Some(PresenceOooAction::Set { flags, .. } | PresenceOooAction::Off { flags }) => {
+                        flags.json || *oj || *json
                     }
                 },
             },
@@ -4663,6 +4739,70 @@ fn run_file(action: FileAction) -> Result<i32, CliError> {
     }
 }
 
+fn print_self_presence(res: &Value) {
+    let avail = res["availability"].as_str().unwrap_or("Unknown");
+    let act = res["activity"].as_str().unwrap_or("Unknown");
+    let forced_suffix = match res.get("forcedAvailability").and_then(Value::as_object) {
+        Some(fa) => match fa.get("expiry").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(exp) => format!(" [forced until {exp}]"),
+            None => " [forced]".to_string(),
+        },
+        None => String::new(),
+    };
+    println!("{avail} ({act}){forced_suffix}");
+    if res["isOutOfOffice"].as_bool().unwrap_or(false) {
+        println!("Out of office: active");
+    }
+    if let Some(sm) = res.get("statusMessage").and_then(Value::as_object)
+        && let Some(msg) = sm.get("message").and_then(Value::as_str).filter(|s| !s.is_empty())
+    {
+        match sm.get("expiry").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(exp) => println!("Status message: {} (expires {exp})", Quoted(msg)),
+            None => println!("Status message: {}", Quoted(msg)),
+        }
+    }
+    if let Some(wl) = res.get("workLocation").and_then(Value::as_object)
+        && let Some(loc) = wl.get("location").and_then(Value::as_str).filter(|s| !s.is_empty())
+    {
+        match wl.get("expiry").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(exp) => println!("Work location: {loc} (expires {exp})"),
+            None => println!("Work location: {loc}"),
+        }
+    }
+}
+
+fn expiry_suffix(res: &Value) -> String {
+    match res["expiresAt"].as_str().filter(|s| !s.is_empty()) {
+        Some(exp) => format!(" (expires {exp})"),
+        None => String::new(),
+    }
+}
+
+fn print_ooo_status(res: &Value) {
+    let status = res["status"].as_str().unwrap_or("disabled");
+    println!("Out of office: {status}");
+    if status == "scheduled" {
+        let start = res["scheduledStartDateTime"]["dateTime"].as_str().unwrap_or("?");
+        let start_tz = res["scheduledStartDateTime"]["timeZone"].as_str().unwrap_or("UTC");
+        let end = res["scheduledEndDateTime"]["dateTime"].as_str().unwrap_or("?");
+        let end_tz = res["scheduledEndDateTime"]["timeZone"].as_str().unwrap_or("UTC");
+        println!("Schedule: {start} ({start_tz}) -> {end} ({end_tz})");
+    }
+    if status != "disabled" {
+        let audience = res["externalAudience"].as_str().unwrap_or("none");
+        println!("External audience: {audience}");
+        if let Some(msg) = res["internalMessage"].as_str().filter(|s| !s.is_empty()) {
+            println!("Internal reply: {}", Quoted(msg));
+        }
+        if audience != "none"
+            && let Some(ext) = res["externalMessage"].as_str().filter(|s| !s.is_empty())
+            && res["internalMessage"].as_str() != Some(ext)
+        {
+            println!("External reply: {}", Quoted(ext));
+        }
+    }
+}
+
 fn run_presence(action: Option<PresenceAction>, top_json: bool) -> Result<i32, CliError> {
     let live = LiveService::default();
     let principal = Principal::cli();
@@ -4672,11 +4812,7 @@ fn run_presence(action: Option<PresenceAction>, top_json: bool) -> Result<i32, C
             if top_json {
                 fmt::print_json(&res);
             } else {
-                println!(
-                    "{} ({})",
-                    res["availability"].as_str().unwrap_or("Unknown"),
-                    res["activity"].as_str().unwrap_or("Unknown")
-                );
+                print_self_presence(&res);
             }
             Ok(0)
         }
@@ -4689,11 +4825,7 @@ fn run_presence(action: Option<PresenceAction>, top_json: bool) -> Result<i32, C
                 return Ok(0);
             }
             if res["self"].as_bool().unwrap_or(false) {
-                println!(
-                    "{} ({})",
-                    res["availability"].as_str().unwrap_or("Unknown"),
-                    res["activity"].as_str().unwrap_or("Unknown")
-                );
+                print_self_presence(&res);
             } else {
                 for p in res["presence"].as_array().into_iter().flatten() {
                     println!(
@@ -4716,13 +4848,14 @@ fn run_presence(action: Option<PresenceAction>, top_json: bool) -> Result<i32, C
                 fmt::print_json(&res);
                 return Ok(0);
             }
+            let exp = expiry_suffix(&res);
             if res["dryRun"].as_bool().unwrap_or(false) {
                 println!(
-                    "[dry run] Would set presence to {}.",
+                    "[dry run] Would set presence to {}{exp}.",
                     res["availability"].as_str().unwrap_or("")
                 );
             } else {
-                println!("Presence set to {}.", res["availability"].as_str().unwrap_or(""));
+                println!("Presence set to {}{exp}.", res["availability"].as_str().unwrap_or(""));
             }
             Ok(0)
         }
@@ -4738,10 +4871,11 @@ fn run_presence(action: Option<PresenceAction>, top_json: bool) -> Result<i32, C
                     fmt::print_json(&res);
                     return Ok(0);
                 }
+                let exp = expiry_suffix(&res);
                 if res["dryRun"].as_bool().unwrap_or(false) {
-                    println!("[dry run] Would set status message to {}.", Quoted(&text));
+                    println!("[dry run] Would set status message to {}{exp}.", Quoted(&text));
                 } else {
-                    println!("Status message set to {}.", Quoted(&text));
+                    println!("Status message set to {}{exp}.", Quoted(&text));
                 }
                 Ok(0)
             }
@@ -4769,16 +4903,103 @@ fn run_presence(action: Option<PresenceAction>, top_json: bool) -> Result<i32, C
                 fmt::print_json(&res);
                 return Ok(0);
             }
+            let exp = expiry_suffix(&res);
             if res["dryRun"].as_bool().unwrap_or(false) {
                 println!(
-                    "[dry run] Would set work location to {}.",
+                    "[dry run] Would set work location to {}{exp}.",
                     res["location"].as_str().unwrap_or("")
                 );
             } else {
-                println!("Work location set to {}.", res["location"].as_str().unwrap_or(""));
+                println!("Work location set to {}{exp}.", res["location"].as_str().unwrap_or(""));
             }
             Ok(0)
         }
+        Some(PresenceAction::Ooo { action: oa, json }) => match oa {
+            None => {
+                let res = live.get_out_of_office(&principal)?;
+                if json || top_json {
+                    fmt::print_json(&res);
+                } else {
+                    print_ooo_status(&res);
+                }
+                Ok(0)
+            }
+            Some(PresenceOooAction::Get { json: sub_json }) => {
+                let res = live.get_out_of_office(&principal)?;
+                if sub_json || json || top_json {
+                    fmt::print_json(&res);
+                } else {
+                    print_ooo_status(&res);
+                }
+                Ok(0)
+            }
+            Some(PresenceOooAction::Set {
+                message,
+                external,
+                audience,
+                start,
+                end,
+                expires,
+                flags,
+            }) => {
+                let text = message.join(" ");
+                let res = live.set_out_of_office(
+                    &principal,
+                    crate::live::service::presence::OutOfOfficeRequest {
+                        message: Some(text.clone()),
+                        external_message: external,
+                        external_audience: audience,
+                        start,
+                        end,
+                        expires,
+                        clear: false,
+                        dry_run: flags.dry_run,
+                    },
+                )?;
+                if flags.json || json || top_json {
+                    fmt::print_json(&res);
+                    return Ok(0);
+                }
+                let mode = res["status"].as_str().unwrap_or("alwaysEnabled");
+                let sched = match (res["scheduledStart"].as_str(), res["scheduledEnd"].as_str()) {
+                    (Some(s), Some(e)) => format!(" {s} -> {e}"),
+                    _ => String::new(),
+                };
+                let aud = res["externalAudience"].as_str().unwrap_or("all");
+                if res["dryRun"].as_bool().unwrap_or(false) {
+                    println!(
+                        "[dry run] Would enable out-of-office ({mode}{sched}, externalAudience={aud}): {}.",
+                        Quoted(&text)
+                    );
+                } else {
+                    println!(
+                        "Out-of-office enabled ({mode}{sched}, externalAudience={aud}): {}.",
+                        Quoted(&text)
+                    );
+                }
+                Ok(0)
+            }
+            Some(PresenceOooAction::Off { flags }) => {
+                let res = live.set_out_of_office(
+                    &principal,
+                    crate::live::service::presence::OutOfOfficeRequest {
+                        clear: true,
+                        dry_run: flags.dry_run,
+                        ..Default::default()
+                    },
+                )?;
+                if flags.json || json || top_json {
+                    fmt::print_json(&res);
+                    return Ok(0);
+                }
+                if res["dryRun"].as_bool().unwrap_or(false) {
+                    println!("[dry run] Would disable out-of-office automatic replies.");
+                } else {
+                    println!("Out-of-office automatic replies disabled.");
+                }
+                Ok(0)
+            }
+        },
     }
 }
 

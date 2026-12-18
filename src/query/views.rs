@@ -605,8 +605,48 @@ fn collect_mentions_and_feed(
         }
     }
 
-    let keys: Vec<(String, String)> = items.keys().cloned().collect();
+    let mut keys: Vec<(String, String)> = items.keys().cloned().collect();
+    for act in &scan.unread_acts {
+        let missing_sender = act
+            .get("sender")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if missing_sender
+            && let (Some(c), Some(m)) = (
+                act.get("chatId").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                act.get("messageId").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            )
+        {
+            let k = (c.to_string(), m.to_string());
+            if !items.contains_key(&k) {
+                keys.push(k);
+            }
+        }
+    }
     let archived = fetch_archived_msgs(conn, &keys)?;
+    for act in &mut scan.unread_acts {
+        let missing_sender = act
+            .get("sender")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if missing_sender
+            && let (Some(c), Some(m)) = (
+                act.get("chatId").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                act.get("messageId").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            )
+            && let Some(row) = archived.get(&(c.to_string(), m.to_string()))
+            && let Some(resolved) = row
+                .sender
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| look.name(row.sender_mri.as_deref(), None))
+            && let Some(obj) = act.as_object_mut()
+        {
+            obj.insert("sender".into(), Value::String(resolved));
+        }
+    }
     let mut out = Vec::with_capacity(items.len());
     for (key, mut it) in items {
         let row = archived.get(&key);

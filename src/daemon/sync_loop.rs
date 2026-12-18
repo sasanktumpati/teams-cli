@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const SYNC_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(600);
 const MIGRATE_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(120);
@@ -165,8 +165,25 @@ impl SyncCoordinator {
 
 enum TrackedChildError {
     Cancelled,
-    TimedOut,
+    TimedOut {
+        awake_secs: u64,
+        wall_secs: u64,
+        stderr_tail: String,
+    },
     Io(std::io::Error),
+}
+
+fn sanitize_diagnostic_tail(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
 }
 
 pub fn run_sync_subprocess(notify: bool) -> Result<Value, SyncFailure> {
@@ -185,12 +202,22 @@ pub fn run_sync_subprocess(notify: bool) -> Result<Value, SyncFailure> {
                 "sync cancelled: daemon is shutting down".into(),
             ));
         }
-        Err(TrackedChildError::TimedOut) => {
-            return Err((
-                500,
-                "internal".into(),
-                format!("sync worker timed out after {}s", SYNC_SUBPROCESS_TIMEOUT.as_secs()),
-            ));
+        Err(TrackedChildError::TimedOut {
+            awake_secs,
+            wall_secs,
+            stderr_tail,
+        }) => {
+            let timing = if wall_secs.abs_diff(awake_secs) >= 5 {
+                format!("{awake_secs}s (wall {wall_secs}s)")
+            } else {
+                format!("{awake_secs}s")
+            };
+            let detail = if stderr_tail.is_empty() {
+                format!("sync worker timed out after {timing}")
+            } else {
+                format!("sync worker timed out after {timing}: {stderr_tail}")
+            };
+            return Err((500, "internal".into(), detail));
         }
         Err(TrackedChildError::Io(e)) => {
             return Err((500, "internal".into(), format!("failed spawning sync worker: {e}")));
@@ -244,7 +271,9 @@ fn run_tracked_child(cmd: &mut Command, timeout: Duration) -> Result<std::proces
     };
     let out_reader = read_all(stdout_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err_reader = read_all(stderr_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let deadline = Instant::now() + timeout;
+    let started_mono = Instant::now();
+    let started_wall = SystemTime::now();
+    let deadline = started_mono + timeout;
     let status = loop {
         let mut slot = ACTIVE_SYNC_CHILD.lock().unwrap_or_else(|p| p.into_inner());
         let Some(child) = slot.as_mut() else {
@@ -264,8 +293,14 @@ fn run_tracked_child(cmd: &mut Command, timeout: Duration) -> Result<std::proces
                 *slot = None;
                 drop(slot);
                 let _ = out_reader.join();
-                let _ = err_reader.join();
-                return Err(E::TimedOut);
+                let err_bytes = err_reader.join().unwrap_or_default();
+                let awake_secs = started_mono.elapsed().as_secs();
+                let wall_secs = started_wall.elapsed().map(|d| d.as_secs()).unwrap_or(awake_secs);
+                return Err(E::TimedOut {
+                    awake_secs,
+                    wall_secs,
+                    stderr_tail: sanitize_diagnostic_tail(&err_bytes),
+                });
             }
             Ok(None) => {}
             Err(e) => {
@@ -408,5 +443,30 @@ mod tests {
         let st = coord.state.lock().unwrap();
         assert_eq!(st.consecutive_errors, 0);
         assert!(st.last_error_msg.is_none());
+    }
+
+    #[test]
+    fn sanitize_diagnostic_tail_strips_controls_and_bounds_length() {
+        let noisy = format!("line1\n\tline2\r\x07 {}", "x".repeat(300));
+        let cleaned = sanitize_diagnostic_tail(noisy.as_bytes());
+        assert!(cleaned.starts_with("line1 line2 "));
+        assert!(cleaned.ends_with("..."));
+        assert!(!cleaned.chars().any(char::is_control));
+        assert_eq!(cleaned.chars().count(), 243);
+    }
+
+    #[test]
+    fn run_tracked_child_timeout_captures_stderr_tail() {
+        SYNC_CANCELLED.store(false, Ordering::SeqCst);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo 'stalled on step 3' >&2; exec sleep 5"]);
+        let err = run_tracked_child(&mut cmd, Duration::from_millis(250)).unwrap_err();
+        match err {
+            TrackedChildError::TimedOut { stderr_tail, .. } => {
+                assert!(stderr_tail.contains("stalled on step 3"), "{stderr_tail}");
+            }
+            TrackedChildError::Cancelled => panic!("unexpected cancel"),
+            TrackedChildError::Io(e) => panic!("unexpected io: {e}"),
+        }
     }
 }

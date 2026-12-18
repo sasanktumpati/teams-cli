@@ -136,6 +136,9 @@ pub enum Action {
     SetStatusMessage,
     ClearStatusMessage,
     SetWorkLocation,
+    GetOutOfOffice,
+    SetOutOfOffice,
+    ClearOutOfOffice,
     Backfill,
 }
 
@@ -156,10 +159,13 @@ impl Action {
             | Action::UnmuteChat => Scope::React,
             Action::MarkRead | Action::MarkUnread => Scope::MarkRead,
             Action::CreateChat | Action::RenameChat | Action::AddMember | Action::RemoveMember => Scope::ChatManage,
-            Action::GetPresence => Scope::PresenceRead,
-            Action::SetPresence | Action::SetStatusMessage | Action::ClearStatusMessage | Action::SetWorkLocation => {
-                Scope::PresenceWrite
-            }
+            Action::GetPresence | Action::GetOutOfOffice => Scope::PresenceRead,
+            Action::SetPresence
+            | Action::SetStatusMessage
+            | Action::ClearStatusMessage
+            | Action::SetWorkLocation
+            | Action::SetOutOfOffice
+            | Action::ClearOutOfOffice => Scope::PresenceWrite,
             Action::Backfill => Scope::Sync,
         }
     }
@@ -214,6 +220,9 @@ impl Action {
             Action::SetStatusMessage => "presence.message.set",
             Action::ClearStatusMessage => "presence.message.clear",
             Action::SetWorkLocation => "presence.location.set",
+            Action::GetOutOfOffice => "presence.ooo.get",
+            Action::SetOutOfOffice => "presence.ooo.set",
+            Action::ClearOutOfOffice => "presence.ooo.clear",
             Action::Backfill => "archive.backfill",
         }
     }

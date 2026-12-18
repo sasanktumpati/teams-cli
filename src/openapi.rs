@@ -910,6 +910,22 @@ fn components_schemas() -> Value {
         }),
     );
     add(
+        "SetOutOfOfficeBody",
+        json!({
+            "type": "object",
+            "properties": {
+                "message": { "type": "string" },
+                "externalMessage": { "type": "string" },
+                "externalAudience": { "type": "string", "enum": ["all", "contacts-only", "none"] },
+                "start": { "type": "string" },
+                "end": { "type": "string" },
+                "expires": { "type": "string" },
+                "clear": { "type": "boolean" },
+                "dryRun": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "BackfillBody",
         json!({
             "type": "object",
@@ -1564,6 +1580,25 @@ pub fn spec(port: Option<u16>) -> Value {
         "/v1/live/presence/location".into(),
         json!({
             "post": post_op("presence.setLocation", "presence", "Set your Teams work location", Some(ref_schema("SetWorkLocationBody")), ref_schema("WriteResponse"))
+        }),
+    );
+    paths_obj.insert(
+        "/v1/live/presence/ooo".into(),
+        json!({
+            "get": get_op(
+                "presence.getOoo",
+                "presence",
+                "Get Microsoft 365 Out-of-Office (automatic replies) settings via Microsoft Graph",
+                vec![],
+                json!({ "type": "object" }),
+            ),
+            "post": post_op(
+                "presence.setOoo",
+                "presence",
+                "Enable, schedule, or disable Microsoft 365 Out-of-Office (automatic replies) via Microsoft Graph",
+                Some(ref_schema("SetOutOfOfficeBody")),
+                ref_schema("WriteResponse"),
+            )
         }),
     );
 
