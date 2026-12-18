@@ -1,4 +1,5 @@
-teams {version}: local-first SQLite archive, CLI, and scoped HTTP API for macOS Microsoft Teams.
+teams {version}: local-first SQLite archive, QuickJS code mode (`teams repl`), CLI, and OpenAPI HTTP API for macOS Microsoft Teams.
+Agents: run `teams --skill` (if not already in context) and prefer `teams repl` for multi-step queries (`teams repl --types` for exact TS shapes).
 
 Conventions
   --json on commands matches the HTTP API shape.

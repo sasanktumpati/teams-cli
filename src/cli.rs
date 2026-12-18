@@ -182,8 +182,8 @@ pub struct LightWriteArgs {
     name = "teams",
     display_name = "teams-cli",
     version = VERSION,
-    about = "Durable local archive, CLI, and scoped HTTP API for Microsoft Teams.",
-    after_help = "Tip for agents/scripts: run `teams --skill` (or `teams docs`) for the agent skill and command reference."
+    about = "Durable local archive, QuickJS code mode (`teams repl`), OpenAPI HTTP API, and CLI for Microsoft Teams.",
+    after_help = "Agents: skip if the teams-cli skill is already in your context; otherwise run `teams --skill` (or `teams skill install --auto`). Prefer `teams repl` for multi-step queries; run `teams docs` for every command and flag on one page."
 )]
 pub struct Cli {
     #[arg(long, exclusive = true, help = "Print the bundled agent skill (SKILL.md) and exit")]

@@ -1,6 +1,6 @@
 # teams-cli
 
-Local-first archive, CLI, and scoped loopback HTTP API for Microsoft Teams (v2) on macOS.
+Local-first archive, sandboxed QuickJS code mode (`teams repl`), CLI, and OpenAPI 3.1 loopback HTTP API for Microsoft Teams (v2) on macOS.
 
 Reads the Teams desktop IndexedDB/LevelDB cache into an append-only SQLite archive (`~/Library/Application Support/teams-cli/archive.sqlite3`) so messages, edits, deletions, attachments, calls, and meetings are kept permanently even after Teams evicts them — and supports live Teams actions (sending and scheduling messages with Markdown, `@mentions`, quotes, inline images, and streaming chunked OneDrive/SharePoint file uploads; drafts, reminders, reactions, edits, deletes, pins, saves, forwards, chat management, live presence, and work location) protected by explicit guardrails and scoped bearer tokens.
 
@@ -40,9 +40,44 @@ teams completions fish > ~/.config/fish/completions/teams.fish
 teams completions bash > ~/.local/share/bash-completion/completions/teams
 ```
 
+## Code Mode (`teams repl`) & Agent Skills
+
+For multi-step lookups, joins, filtering, and guarded batch actions, `teams repl` runs JavaScript in an embedded sandboxed QuickJS engine directly against your local SQLite archive (sub-millisecond reads, no daemon or Node/Bun required) and live Teams/Graph APIs:
+
+```sh
+teams repl <<'EOF'
+const hits = search("policy OR coherence", { since: "14d", limit: 15 }).results;
+return hits.slice(0, 3).map(m => ({
+  chat: m.chatName,
+  from: m.sender,
+  context: around(m.id, 4).messages.map(x => `${x.sender}: ${(x.text || "").slice(0, 120)}`),
+}));
+EOF
+```
+
+- **Persistent sessions & `$outN` spill**: top-level variables, helper functions, bound `Chat` handles (`chat("Engineering")`), and `state` persist per `--session`; outputs over 12 KB spill to `$out1`, `$out2`, ... with a compact preview (`--full` or `--out rows.json|rows.csv` to export).
+- **Introspection & safety**: call `types()` / `types("Message")` / `discover("presence")` / `shape(val)` inside JS (or `teams repl --types`), output wraps in `<teams-data nonce="...">...</teams-data>` (`--raw` / `--json` to unwrap), and high-impact writes default to dry-run unless both `--yes` and `TEAMS_CLI_ENABLE_WRITES=1` are set (`--dry-run` previews all writes).
+
+### Installing the Agent Skill
+
+Teach Claude Code, Cursor, Codex, and OpenCode how to drive `teams repl` and `teams`:
+
+```sh
+teams skill install --auto            # Installs canonical ~/.agents/skills/teams-cli + Claude Code symlink
+teams --skill                         # Prints bundled SKILL.md to stdout
+```
+
+Or via Vercel's `skills` CLI (the repo ships `skills/teams-cli/SKILL.md` + `references/repl.d.ts`):
+
+```sh
+npx skills add sasanktumpati/teams-cli -g
+```
+
+Skills installed via `teams skill install` are **automatically refreshed** whenever `teams update` or background auto-update installs a newer release.
+
 ## Usage
 
-Run `teams docs` for the full command, scope, flag, and HTTP API reference.
+Run `teams docs` for the full command, scope, flag, and HTTP API reference, or `teams --skill` for the agent guide.
 
 ```sh
 teams status
@@ -151,7 +186,7 @@ If Graph cannot resolve an archived URL, try `teams file fetch '<HTTPS sharing l
 
 The background daemon (`teams daemon install`) listens on `http://127.0.0.1:47613` (`TEAMS_CLI_PORT` to override) and checks for cache changes every 60s.
 
-- `GET /health` is unauthenticated.
+- `GET /health` and `GET /openapi.json` (OpenAPI 3.1.0, 56 paths) are unauthenticated on loopback. Run `teams openapi` to print the OpenAPI spec without starting the daemon — plugs directly into `@opencode/codemode` (`OpenAPI.fromSpec`), `@hey-api/openapi-ts`, or any OpenAPI SDK generator.
 - All `/v1/*` routes require `Authorization: Bearer <token>` and reject non-loopback `Host`, `Origin`, and cross-site `Sec-Fetch-Site` headers.
 - Every named token has explicit scopes (defaulting to `read` only) and an optional exact-ID chat allowlist (`--chats`) that restricts live chat write actions (archive reads are not chat-filtered).
 - Live write routes under `/v1/live/*` require both `--allow-writes` on the daemon and a token carrying the exact scope (`send`, `modify`, `react`, `mark-read`, `chat:manage`, `presence:write`).
@@ -194,7 +229,7 @@ teams debug trace status
 teams debug trace off
 ```
 
-`status` prints the path. The default is `~/Library/Logs/teams-cli/trace.jsonl` (`$TEAMS_CLI_HOME/logs/trace.jsonl` with a custom home). Read it locally with `tail -n 50 ~/Library/Logs/teams-cli/trace.jsonl`. Turning tracing off keeps the file for review; unset `TEAMS_CLI_TRACE` if exported. The private log rotates at about 2 MB with one backup (`trace.jsonl.1`).
+`status` prints the path. The default is `~/Library/Logs/teams-cli/trace.jsonl` (`$TEAMS_CLI_HOME/logs/trace.jsonl` with a custom home). Read it locally with `tail -n 50 ~/Library/Logs/teams-cli/trace.jsonl`. Turning tracing off keeps the file for review; set `TEAMS_CLI_TRACE=0` to disable tracing for a single command even when persistent tracing is on. The private log rotates at about 2 MB with one backup (`trace.jsonl.1`).
 
 Each line records a timestamp, version, process and thread IDs, and a diagnostic event. Look for `session.load_error` versus `session.cached_error`, `session.missing`, `session.expired`, or a `live.response` / `download.response` status. `daemon.error` with `unauthorized` refers to the local API. Traces include command names, timings, error categories, retry delays and failed transfer byte counts, never arguments, raw error messages, URLs, headers, credentials, or content. Nothing is uploaded. Review the relevant lines before sharing.
 
