@@ -635,10 +635,19 @@ fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &st
     let _ = stream.flush();
 }
 
-fn handle_callback_connection(mut stream: std::net::TcpStream, expected_state: &str) -> Option<Result<String, String>> {
+fn handle_callback_connection(
+    mut stream: std::net::TcpStream,
+    expected_state: &str,
+    deadline: Instant,
+) -> Option<Result<String, String>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let io_timeout = remaining.min(Duration::from_secs(5));
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     let mut req_line = String::new();
     let n = {
         let mut reader = BufReader::new(Read::by_ref(&mut stream).take(MAX_CALLBACK_LINE_BYTES));
@@ -729,7 +738,7 @@ fn receive_oauth_callback(
             match listener.accept() {
                 Ok((stream, _)) => {
                     accepted_any = true;
-                    if let Some(outcome) = handle_callback_connection(stream, expected_state) {
+                    if let Some(outcome) = handle_callback_connection(stream, expected_state, deadline) {
                         return outcome;
                     }
                 }

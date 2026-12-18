@@ -60,6 +60,9 @@ jobs:
         run: |
           "target/${{ matrix.target }}/release/teams" --version
           "target/${{ matrix.target }}/release/teams" --help > /dev/null
+          "target/${{ matrix.target }}/release/teams" --skill > /dev/null
+          "target/${{ matrix.target }}/release/teams" openapi > /dev/null
+          test "$("target/${{ matrix.target }}/release/teams" repl --fresh --raw 'return 1 + 1')" = "2"
 
       - name: Package tarball
         run: |

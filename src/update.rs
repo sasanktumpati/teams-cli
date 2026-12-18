@@ -65,6 +65,7 @@ pub struct UpdateOutcome {
     pub current_version: String,
     pub target_version: String,
     pub tag: String,
+    pub published_at: Option<u64>,
     pub target_triple: String,
     pub update_available: bool,
     pub updated: bool,
@@ -72,6 +73,8 @@ pub struct UpdateOutcome {
     pub sha256: Option<String>,
     pub daemon_restarted: bool,
     pub daemon_restart_error: Option<String>,
+    pub skills_refreshed: usize,
+    pub skills_refresh_error: Option<String>,
 }
 
 impl UpdateOutcome {
@@ -87,6 +90,8 @@ impl UpdateOutcome {
             "sha256": self.sha256,
             "daemonRestarted": self.daemon_restarted,
             "daemonRestartError": self.daemon_restart_error,
+            "skillsRefreshed": self.skills_refreshed,
+            "skillsRefreshError": self.skills_refresh_error,
         })
     }
 }
@@ -361,6 +366,33 @@ pub fn install_binary_atomically(dest: &Path, bytes: &[u8]) -> Result<(), String
     paths::atomic_write_bytes(dest, bytes, 0o755).map_err(|e| format!("Could not replace {}: {e}", dest.display()))
 }
 
+fn refresh_installed_skills_via_binary(exe: &Path) -> Result<usize, String> {
+    if !crate::skill::has_installed_skills() {
+        return Ok(0);
+    }
+    let output = Command::new(exe)
+        .args(["skill", "refresh", "--json"])
+        .env("TEAMS_CLI_CALLER", "internal")
+        .env(NO_UPDATE_CHECK_ENV, "1")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Could not run updated binary to refresh skills: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("Skill refresh exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    let count = parsed["results"]
+        .as_array()
+        .map(|arr| arr.iter().filter(|r| r["status"].as_str() == Some("refreshed")).count())
+        .unwrap_or(0);
+    Ok(count)
+}
+
 pub fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome, String> {
     let target = current_target()?;
     let exe = env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
@@ -372,9 +404,14 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome, String> {
         cache.checked_at = now_unix_secs();
         cache.latest_version = Some(outcome.target_version.clone());
         cache.tag = Some(outcome.tag.clone());
+        cache.published_at = outcome.published_at;
         let _ = save_update_cache(&cache_path, &cache);
     }
     if outcome.updated {
+        match refresh_installed_skills_via_binary(&exe) {
+            Ok(n) => outcome.skills_refreshed = n,
+            Err(e) => outcome.skills_refresh_error = Some(e),
+        }
         let agent = launchd::status();
         if agent["loaded"].as_bool().unwrap_or(false) {
             if agent["executableMatches"].as_bool() == Some(false) {
@@ -732,6 +769,7 @@ pub fn run_background_check() {
         env_override,
     ) && outcome.updated
     {
+        let _ = refresh_installed_skills_via_binary(&exe);
         let agent = launchd::status();
         if agent["loaded"].as_bool().unwrap_or(false) && agent["executableMatches"].as_bool() != Some(false) {
             let _ = launchd::restart();
@@ -812,6 +850,10 @@ pub fn run_update_with(
         .ok_or_else(|| "GitHub release response is missing tag_name.".to_string())?
         .to_string();
     let target_version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+    let published_at = release["published_at"]
+        .as_str()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .and_then(|ts| u64::try_from(ts.as_second()).ok());
     let update_available = is_newer(current_version, &target_version);
     let explicit_different =
         opts.version.is_some() && current_version.trim().trim_start_matches('v') != target_version.as_str();
@@ -821,6 +863,7 @@ pub fn run_update_with(
         current_version: current_version.to_string(),
         target_version,
         tag: tag.clone(),
+        published_at,
         target_triple: target_triple.to_string(),
         update_available,
         updated: false,
@@ -828,6 +871,8 @@ pub fn run_update_with(
         sha256: None,
         daemon_restarted: false,
         daemon_restart_error: None,
+        skills_refreshed: 0,
+        skills_refresh_error: None,
     };
 
     if opts.check_only || !should_install {

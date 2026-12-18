@@ -130,7 +130,7 @@ impl SyncCoordinator {
             }
         }
         let _ = self.sync_now(true, false);
-        if self.fast_change_check {
+        if self.fast_change_check && !SYNC_CANCELLED.load(Ordering::SeqCst) {
             let _ = crate::update::spawn_background_check_if_due();
         }
         let fails = self.state.lock().unwrap_or_else(|p| p.into_inner()).consecutive_errors;

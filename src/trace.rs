@@ -151,6 +151,15 @@ impl CommandTrace {
         }
         record("cli.start", || {
             let mut names = Vec::new();
+            if matches
+                .try_get_one::<bool>("skill")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false)
+            {
+                names.push("--skill");
+            }
             while let Some((name, sub)) = matches.subcommand() {
                 names.push(name);
                 matches = sub;

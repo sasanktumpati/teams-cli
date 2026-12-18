@@ -14,9 +14,16 @@ fn main() -> ExitCode {
         e.exit()
     };
     let mut matches = command.try_get_matches().unwrap_or_else(|e| parse_error(e));
-    let trace = teams_cli::trace::CommandTrace::start(&matches);
-    let parsed = cli::Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| parse_error(e));
-    if !parsed.skill && parsed.command.is_none() {
+    let has_skill = matches.get_flag("skill");
+    if has_skill && matches.subcommand_name().is_some() {
+        let mut cmd = cli::Cli::command();
+        let err = cmd.error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "`--skill` cannot be combined with a subcommand",
+        );
+        parse_error(err);
+    }
+    if !has_skill && matches.subcommand_name().is_none() {
         let mut cmd = cli::Cli::command();
         let err = cmd.error(
             clap::error::ErrorKind::MissingSubcommand,
@@ -24,6 +31,8 @@ fn main() -> ExitCode {
         );
         parse_error(err);
     }
+    let trace = teams_cli::trace::CommandTrace::start(&matches);
+    let parsed = cli::Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| parse_error(e));
     let notice_mode = if parsed.skill {
         cli::UpdateNoticeMode::None
     } else {

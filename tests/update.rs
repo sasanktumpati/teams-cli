@@ -445,6 +445,8 @@ fn background_auto_update_installs_newer_releases_and_respects_guardrails() {
         }
     });
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let td = tempfile::tempdir().unwrap();
     let prev_home = std::env::var_os("TEAMS_CLI_HOME");
     unsafe {

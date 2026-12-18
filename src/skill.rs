@@ -3,14 +3,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::symlink;
+use std::path::{Component, Path, PathBuf};
 
 pub const SKILL_NAME: &str = "teams-cli";
-pub const SKILL_DESCRIPTION: &str = "Reads, searches, exports, and acts on Microsoft Teams via `teams repl` (sandboxed QuickJS code mode) and `teams` CLI commands.";
 const MANAGED_MARKER: &str = ".teams-cli-managed";
 
 pub fn skill_text() -> &'static str {
-    include_str!("SKILL.md")
+    include_str!("../skills/teams-cli/SKILL.md")
+}
+
+pub fn skill_description() -> &'static str {
+    for line in skill_text().lines() {
+        if let Some(rest) = line.strip_prefix("description:") {
+            let trimmed = rest.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    "Read, search, export, and act on Microsoft Teams chats, channels, files, meetings, calls, and presence on macOS."
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,34 +48,61 @@ impl SkillTarget {
         }
     }
 
-    pub fn dir(self, project: bool) -> PathBuf {
+    fn is_universal(self) -> bool {
+        matches!(self, Self::General | Self::Codex | Self::Cursor | Self::OpenCode)
+    }
+
+    fn claude_root(project: bool) -> Result<PathBuf, String> {
+        if project {
+            let cwd = std::env::current_dir().map_err(|e| format!("Failed reading current directory: {e}"))?;
+            return Ok(cwd.join(".claude"));
+        }
+        if let Some(custom) = std::env::var_os("CLAUDE_CONFIG_DIR")
+            && !custom.is_empty()
+        {
+            return Ok(PathBuf::from(custom));
+        }
+        Ok(paths::home_dir().join(".claude"))
+    }
+
+    fn canonical_dir(project: bool) -> Result<PathBuf, String> {
         let base = if project {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            std::env::current_dir().map_err(|e| format!("Failed reading current directory: {e}"))?
+        } else {
+            paths::home_dir()
+        };
+        Ok(base.join(".agents/skills").join(SKILL_NAME))
+    }
+
+    pub fn dir(self, project: bool, copy_mode: bool) -> Result<PathBuf, String> {
+        if self.is_universal() && !copy_mode {
+            return Self::canonical_dir(project);
+        }
+        let base = if project {
+            std::env::current_dir().map_err(|e| format!("Failed reading current directory: {e}"))?
         } else {
             paths::home_dir()
         };
         match self {
-            Self::General | Self::Codex => base.join(".agents/skills").join(SKILL_NAME),
-            Self::ClaudeCode => base.join(".claude/skills").join(SKILL_NAME),
-            Self::Cursor => base.join(".cursor/skills").join(SKILL_NAME),
+            Self::General | Self::Codex => Self::canonical_dir(project),
+            Self::ClaudeCode => Ok(Self::claude_root(project)?.join("skills").join(SKILL_NAME)),
+            Self::Cursor => Ok(base.join(".cursor/skills").join(SKILL_NAME)),
             Self::OpenCode => {
                 if project {
-                    base.join(".opencode/skills").join(SKILL_NAME)
+                    Ok(base.join(".opencode/skills").join(SKILL_NAME))
+                } else if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+                    && !xdg.is_empty()
+                {
+                    Ok(PathBuf::from(xdg).join("opencode/skills").join(SKILL_NAME))
                 } else {
-                    base.join(".config/opencode/skills").join(SKILL_NAME)
+                    Ok(base.join(".config/opencode/skills").join(SKILL_NAME))
                 }
             }
         }
     }
 
-    fn detect_root(self) -> PathBuf {
-        let home = paths::home_dir();
-        match self {
-            Self::General | Self::Codex => home.join(".agents"),
-            Self::ClaudeCode => home.join(".claude"),
-            Self::Cursor => home.join(".cursor"),
-            Self::OpenCode => home.join(".config/opencode"),
-        }
+    fn claude_detected(project: bool) -> bool {
+        Self::claude_root(project).map(|p| p.is_dir()).unwrap_or(false)
     }
 }
 
@@ -73,42 +112,74 @@ struct SkillRegistry {
     installed: BTreeSet<String>,
 }
 
-fn registry_path() -> PathBuf {
+fn registry_path_rw() -> PathBuf {
     paths::home().join("skills.json")
 }
 
-fn load_registry() -> SkillRegistry {
-    let Ok(bytes) = fs::read(registry_path()) else {
-        return SkillRegistry::default();
+fn registry_path_ro() -> PathBuf {
+    paths::home_path().join("skills.json")
+}
+
+fn load_registry(strict: bool) -> Result<SkillRegistry, String> {
+    let path = registry_path_ro();
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SkillRegistry::default()),
+        Err(e) => return Err(format!("Failed reading skills registry metadata: {e}")),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    if !meta.is_file() {
+        return Err(format!("Refusing non-regular skills registry at {}", path.display()));
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+    match serde_json::from_slice(&bytes) {
+        Ok(reg) => Ok(reg),
+        Err(e) if strict => Err(format!(
+            "Corrupt skills registry at {} ({e}). Fix or remove it before installing/refreshing skills.",
+            path.display()
+        )),
+        Err(_) => Ok(SkillRegistry::default()),
+    }
 }
 
 fn save_registry(reg: &SkillRegistry) -> Result<(), String> {
     let text = serde_json::to_string_pretty(reg).map_err(|e| e.to_string())? + "\n";
-    paths::atomic_write_text(&registry_path(), &text).map_err(|e| format!("Failed saving skills registry: {e}"))
+    paths::atomic_write_text(&registry_path_rw(), &text).map_err(|e| format!("Failed saving skills registry: {e}"))
+}
+
+fn ensure_no_symlink_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!("Refusing to follow symlink at {}", path.display())),
+        Ok(meta) if !meta.is_dir() => Err(format!("Refusing non-directory at {}", path.display())),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed inspecting {}: {e}", path.display())),
+    }
 }
 
 fn is_managed_dir(dir: &Path) -> bool {
-    if dir.join(MANAGED_MARKER).is_file() {
-        return true;
-    }
-    let skill_md = dir.join("SKILL.md");
-    if let Ok(content) = fs::read_to_string(skill_md) {
-        return content.contains("name: teams-cli") && content.contains("teams repl");
-    }
-    false
+    matches!(
+        fs::symlink_metadata(dir.join(MANAGED_MARKER)),
+        Ok(m) if m.is_file()
+    )
 }
 
 fn write_skill_dir(dir: &Path, replace: bool) -> Result<&'static str, String> {
+    if let Some(parent) = dir.parent() {
+        ensure_no_symlink_dir(parent)?;
+    }
+    ensure_no_symlink_dir(dir)?;
     if dir.exists() && !replace && !is_managed_dir(dir) {
         return Ok("skipped_unmanaged");
     }
     fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
+    ensure_no_symlink_dir(dir)?;
+    let refs_dir = dir.join("references");
+    ensure_no_symlink_dir(&refs_dir)?;
+    fs::create_dir_all(&refs_dir).map_err(|e| format!("Failed creating {}: {e}", refs_dir.display()))?;
+    ensure_no_symlink_dir(&refs_dir)?;
+
     paths::atomic_write_bytes(&dir.join("SKILL.md"), skill_text().as_bytes(), 0o644)
         .map_err(|e| format!("Failed writing {}: {e}", dir.join("SKILL.md").display()))?;
-    let refs_dir = dir.join("references");
-    fs::create_dir_all(&refs_dir).map_err(|e| format!("Failed creating {}: {e}", refs_dir.display()))?;
     paths::atomic_write_bytes(
         &refs_dir.join("repl.d.ts"),
         crate::repl::repl_types_dts().as_bytes(),
@@ -121,38 +192,124 @@ fn write_skill_dir(dir: &Path, replace: bool) -> Result<&'static str, String> {
     Ok("installed")
 }
 
-pub fn install(targets: &[String], project: bool, auto: bool, replace: bool) -> Result<Value, String> {
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    if auto && targets.is_empty() {
-        for t in [
-            SkillTarget::ClaudeCode,
-            SkillTarget::Cursor,
-            SkillTarget::OpenCode,
-            SkillTarget::Codex,
-        ] {
-            if t.detect_root().is_dir() {
-                dirs.insert(t.dir(project));
+fn relative_path(from_dir: &Path, to_path: &Path) -> PathBuf {
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let to_comps: Vec<Component<'_>> = to_path.components().collect();
+    let mut common = 0;
+    while common < from_comps.len() && common < to_comps.len() && from_comps[common] == to_comps[common] {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..from_comps.len() {
+        rel.push("..");
+    }
+    for c in &to_comps[common..] {
+        rel.push(c.as_os_str());
+    }
+    rel
+}
+
+fn link_to_canonical(link_path: &Path, canonical_dir: &Path, replace: bool) -> Result<&'static str, String> {
+    let Some(parent) = link_path.parent() else {
+        return Err(format!("Invalid skill path {}", link_path.display()));
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    let real_parent = fs::canonicalize(parent).map_err(|e| format!("Failed resolving {}: {e}", parent.display()))?;
+    let real_canonical =
+        fs::canonicalize(canonical_dir).map_err(|e| format!("Failed resolving {}: {e}", canonical_dir.display()))?;
+    if real_parent.join(SKILL_NAME) == real_canonical {
+        return Ok("linked");
+    }
+
+    match fs::symlink_metadata(link_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let points_same = fs::canonicalize(link_path).ok().as_deref() == Some(real_canonical.as_path());
+            if points_same {
+                return Ok("linked");
             }
+            if !replace {
+                return Ok("skipped_unmanaged");
+            }
+            fs::remove_file(link_path).map_err(|e| format!("Failed replacing symlink {}: {e}", link_path.display()))?;
         }
-        if dirs.is_empty() {
-            dirs.insert(SkillTarget::General.dir(project));
+        Ok(meta) if meta.is_dir() => {
+            if !is_managed_dir(link_path) && !replace {
+                return Ok("skipped_unmanaged");
+            }
+            fs::remove_dir_all(link_path)
+                .map_err(|e| format!("Failed replacing directory {}: {e}", link_path.display()))?;
+        }
+        Ok(_) => {
+            if !replace {
+                return Ok("skipped_unmanaged");
+            }
+            fs::remove_file(link_path).map_err(|e| format!("Failed replacing file {}: {e}", link_path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed inspecting {}: {e}", link_path.display())),
+    }
+
+    let rel = relative_path(&real_parent, &real_canonical);
+    match symlink(&rel, link_path) {
+        Ok(()) => Ok("linked"),
+        Err(_) => write_skill_dir(link_path, replace),
+    }
+}
+
+pub fn install(targets: &[String], project: bool, auto: bool, copy_mode: bool, replace: bool) -> Result<Value, String> {
+    let mut parsed_targets: BTreeSet<SkillTarget> = BTreeSet::new();
+    if auto && !targets.is_empty() {
+        return Err("Specify either --auto or --target, not both.".into());
+    }
+    if auto {
+        parsed_targets.insert(SkillTarget::General);
+        if SkillTarget::claude_detected(project) {
+            parsed_targets.insert(SkillTarget::ClaudeCode);
         }
     } else if targets.is_empty() {
-        dirs.insert(SkillTarget::General.dir(project));
+        parsed_targets.insert(SkillTarget::General);
     } else {
         for raw in targets {
-            let t = SkillTarget::parse(raw)?;
-            dirs.insert(t.dir(project));
+            parsed_targets.insert(SkillTarget::parse(raw)?);
         }
     }
 
-    let mut reg = load_registry();
+    let mut reg = load_registry(true)?;
     let mut results = Vec::new();
-    for dir in dirs {
-        let status = write_skill_dir(&dir, replace)?;
+    let canonical = SkillTarget::canonical_dir(project)?;
+
+    let needs_canonical = !copy_mode
+        || parsed_targets
+            .iter()
+            .any(|t| matches!(t, SkillTarget::General | SkillTarget::Codex));
+    if needs_canonical {
+        let status = write_skill_dir(&canonical, replace)?;
+        let path_str = canonical.display().to_string();
+        if status == "installed" {
+            reg.installed.insert(path_str.clone());
+            save_registry(&reg)?;
+        }
+        results.push(json!({
+            "path": path_str,
+            "skillFile": canonical.join("SKILL.md").display().to_string(),
+            "status": status,
+        }));
+    }
+
+    for t in parsed_targets {
+        let dir = t.dir(project, copy_mode)?;
+        if dir == canonical {
+            continue;
+        }
+        let status = if copy_mode {
+            write_skill_dir(&dir, replace)?
+        } else {
+            link_to_canonical(&dir, &canonical, replace)?
+        };
         let path_str = dir.display().to_string();
         if status == "installed" {
             reg.installed.insert(path_str.clone());
+            save_registry(&reg)?;
         }
         results.push(json!({
             "path": path_str,
@@ -160,6 +317,7 @@ pub fn install(targets: &[String], project: bool, auto: bool, replace: bool) -> 
             "status": status,
         }));
     }
+
     save_registry(&reg)?;
     Ok(json!({
         "name": SKILL_NAME,
@@ -168,20 +326,54 @@ pub fn install(targets: &[String], project: bool, auto: bool, replace: bool) -> 
     }))
 }
 
+pub fn has_installed_skills() -> bool {
+    load_registry(false).map(|r| !r.installed.is_empty()).unwrap_or(false)
+}
+
 pub fn refresh() -> Result<Value, String> {
-    let mut reg = load_registry();
+    let mut reg = load_registry(true)?;
     let mut results = Vec::new();
     let mut keep = BTreeSet::new();
-    for path_str in &reg.installed {
-        let dir = PathBuf::from(path_str);
-        if !dir.is_dir() {
-            results.push(json!({
-                "path": path_str,
-                "status": "removed_by_user",
-            }));
-            continue;
+    let paths_snapshot: Vec<String> = reg.installed.iter().cloned().collect();
+    for path_str in paths_snapshot {
+        let dir = PathBuf::from(&path_str);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                results.push(json!({
+                    "path": path_str,
+                    "status": "removed_by_user",
+                }));
+                continue;
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                results.push(json!({
+                    "path": path_str,
+                    "status": "skipped_symlink",
+                }));
+                continue;
+            }
+            Ok(meta) if !meta.is_dir() => {
+                results.push(json!({
+                    "path": path_str,
+                    "status": "skipped_non_directory",
+                }));
+                continue;
+            }
+            Err(e) => {
+                reg.installed = keep;
+                let _ = save_registry(&reg);
+                return Err(format!("Failed inspecting {}: {e}", dir.display()));
+            }
+            Ok(_) => {}
         }
-        let status = write_skill_dir(&dir, false)?;
+        let status = match write_skill_dir(&dir, false) {
+            Ok(st) => st,
+            Err(e) => {
+                reg.installed = keep;
+                let _ = save_registry(&reg);
+                return Err(e);
+            }
+        };
         keep.insert(path_str.clone());
         results.push(json!({
             "path": path_str,
@@ -199,7 +391,7 @@ pub fn refresh() -> Result<Value, String> {
 }
 
 pub fn list() -> Value {
-    let reg = load_registry();
+    let reg = load_registry(false).unwrap_or_default();
     let installed: Vec<Value> = reg
         .installed
         .iter()
@@ -214,7 +406,7 @@ pub fn list() -> Value {
     json!({
         "name": SKILL_NAME,
         "version": crate::VERSION,
-        "description": SKILL_DESCRIPTION,
+        "description": skill_description(),
         "installed": installed,
     })
 }

@@ -79,6 +79,7 @@ pub struct ReplArgs {
         short = 'f',
         long = "file",
         value_name = "FILE",
+        value_hint = clap::ValueHint::FilePath,
         help = "JavaScript file to evaluate"
     )]
     pub file: Option<PathBuf>,
@@ -105,6 +106,7 @@ pub struct ReplArgs {
     #[arg(
         long,
         value_name = "PATH",
+        value_hint = clap::ValueHint::FilePath,
         help = "Write full un-spilled return value to a .json or .csv file"
     )]
     pub out: Option<PathBuf>,
@@ -184,7 +186,7 @@ pub struct LightWriteArgs {
     after_help = "Tip for agents/scripts: run `teams --skill` (or `teams docs`) for the agent skill and command reference."
 )]
 pub struct Cli {
-    #[arg(long, help = "Print the bundled agent skill (SKILL.md) and exit")]
+    #[arg(long, exclusive = true, help = "Print the bundled agent skill (SKILL.md) and exit")]
     pub skill: bool,
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -552,7 +554,7 @@ pub enum Commands {
     },
 
     #[command(
-        about = "Sandboxed QuickJS code mode over your Teams archive and live reads (multi-step queries in one call)",
+        about = "Sandboxed QuickJS code mode over your Teams archive, live reads, files, and guarded writes",
         after_long_help = "Examples:\n  \
             teams repl 'return inbox({ since: \"24h\" }).unreadChats.length'\n  \
             teams repl <<'EOF'\n  \
@@ -1384,18 +1386,27 @@ pub enum PresenceMessageAction {
 pub enum SkillAction {
     #[command(alias = "print", about = "Print the bundled SKILL.md to stdout")]
     Get,
-    #[command(about = "Install the teams-cli skill for coding agents (Claude Code, Cursor, Codex, OpenCode)")]
+    #[command(
+        about = "Install the teams-cli skill for coding agents (canonical ~/.agents/skills + Claude Code symlink)"
+    )]
     Install {
         #[arg(
             long,
             value_name = "TARGET",
+            value_parser = ["general", "codex", "claude-code", "cursor", "opencode"],
             help = "Target agent: general, codex, claude-code, cursor, opencode (repeatable)"
         )]
         target: Vec<String>,
         #[arg(long, help = "Install into the current project directory instead of $HOME")]
         project: bool,
-        #[arg(long, help = "Install for every coding agent detected on this machine")]
+        #[arg(
+            long,
+            conflicts_with = "target",
+            help = "Install canonical skill and link detected coding agents on this machine"
+        )]
         auto: bool,
+        #[arg(long, help = "Write independent copies instead of symlinking to ~/.agents/skills")]
+        copy: bool,
         #[arg(long, help = "Replace an existing teams-cli skill folder not written by teams-cli")]
         replace: bool,
         #[arg(long, help = "Output as JSON")]
@@ -1944,6 +1955,12 @@ pub(crate) fn load_media_paths(
         let expanded = paths::expanduser(&raw_path.to_string_lossy());
         let meta = fs::metadata(&expanded)
             .map_err(|e| CliError::Live(LiveError::bad(format!("Cannot stat '{}': {e}", expanded.display()))))?;
+        if !meta.is_file() {
+            return Err(CliError::Live(LiveError::bad(format!(
+                "{kind} '{}' is not a regular file.",
+                expanded.display()
+            ))));
+        }
         if meta.len() > max_bytes as u64 {
             return Err(CliError::Live(LiveError::bad(format!(
                 "{kind} '{}' is {} bytes (max {max_bytes} bytes).",
@@ -2872,6 +2889,14 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
                     println!("  {green}{:<12}{reset} {}", "installed", outcome.binary_path);
                     if outcome.daemon_restarted {
                         println!("  {green}{:<12}{reset} restarted", "daemon");
+                    }
+                    if outcome.skills_refreshed > 0 {
+                        println!(
+                            "  {green}{:<12}{reset} refreshed ({})",
+                            "skills", outcome.skills_refreshed
+                        );
+                    } else if let Some(ref serr) = outcome.skills_refresh_error {
+                        println!("  {dim}{:<12}{reset} refresh skipped ({serr})", "skills");
                     }
                     if !crate::live::graph_auth::is_authenticated() {
                         println!(
@@ -5473,7 +5498,14 @@ fn run_repl(args: ReplArgs) -> Result<i32, CliError> {
         Some(text)
     } else if let Some(arg) = code {
         let expanded = paths::expanduser(&arg);
-        if !arg.contains('\n') && expanded.is_file() {
+        let looks_like_file = !arg.contains('\n')
+            && (arg.ends_with(".js")
+                || arg.ends_with(".mjs")
+                || arg.ends_with(".cjs")
+                || arg.contains('/')
+                || arg.starts_with("~/"))
+            && expanded.is_file();
+        if looks_like_file {
             let text = fs::read_to_string(&expanded)
                 .map_err(|e| CliError::Runtime(format!("Failed reading {}: {e}", expanded.display())))?;
             Some(text)
@@ -5491,7 +5523,7 @@ fn run_repl(args: ReplArgs) -> Result<i32, CliError> {
     };
 
     let Some(script) = script else {
-        if reset {
+        if reset && !fresh {
             repl::reset_session(&session_name).map_err(CliError::Runtime)?;
             if json {
                 fmt::print_json(&json!({"reset": true, "session": session_name}));
@@ -5534,8 +5566,19 @@ fn run_repl(args: ReplArgs) -> Result<i32, CliError> {
                 "elapsedMs": outcome.elapsed_ms,
             }));
         } else {
-            for line in &outcome.logs {
-                println!("{line}");
+            if !outcome.logs.is_empty() {
+                let log_only = repl::ReplOutcome {
+                    result: None,
+                    logs: outcome.logs.clone(),
+                    spilled: None,
+                    session: outcome.session.clone(),
+                    calls: outcome.calls.clone(),
+                    elapsed_ms: outcome.elapsed_ms,
+                };
+                print!(
+                    "{}",
+                    repl::format_text_output(&log_only, raw).map_err(CliError::Runtime)?
+                );
             }
             println!("Wrote {} ({kind}, {bytes} bytes).", expanded.display());
         }
@@ -5554,7 +5597,7 @@ fn run_repl(args: ReplArgs) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    let rendered = repl::format_text_output(&outcome, raw);
+    let rendered = repl::format_text_output(&outcome, raw).map_err(CliError::Runtime)?;
     print!("{rendered}");
     Ok(0)
 }
@@ -5569,11 +5612,12 @@ fn run_skill(action: Option<SkillAction>) -> Result<i32, CliError> {
             target,
             project,
             auto,
+            copy,
             replace,
             json,
         }) => {
-            let res = skill::install(&target, project, auto, replace).map_err(|e| {
-                if e.starts_with("Unknown skill target") {
+            let res = skill::install(&target, project, auto, copy, replace).map_err(|e| {
+                if e.starts_with("Unknown skill target") || e.starts_with("Specify either") {
                     CliError::Api(api::ApiError::bad("bad_target", e))
                 } else {
                     CliError::Runtime(e)
@@ -5588,6 +5632,7 @@ fn run_skill(action: Option<SkillAction>) -> Result<i32, CliError> {
                 let path = item["skillFile"].as_str().or(item["path"].as_str()).unwrap_or("");
                 match status {
                     "installed" => println!("Installed teams-cli skill to {path}"),
+                    "linked" => println!("Linked teams-cli skill at {path}"),
                     "skipped_unmanaged" => {
                         println!(
                             "Skipped {path} (already exists and not managed by teams-cli; pass --replace to overwrite)"

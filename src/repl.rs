@@ -3,8 +3,9 @@ use crate::doctor;
 use crate::ingest::sync;
 use crate::live::clients::{ams, sharepoint};
 use crate::live::compose::{BodyFormat, Importance};
+use crate::live::cookies;
 use crate::live::fetch::{self, FetchOptions};
-use crate::live::policy::Principal;
+use crate::live::policy::{self, Principal};
 use crate::live::service::backfill::{BackfillRequest, DEFAULT_BACKFILL_MAX_PAGES, DEFAULT_BACKFILL_PAGE_SIZE};
 use crate::live::service::chats::{ChatStateRequest, CreateChatRequest, MemberChangeRequest, RenameChatRequest};
 use crate::live::service::messages::{
@@ -16,6 +17,7 @@ use crate::paths;
 use crate::query::resolve::{self, Strictness};
 use crate::query::{api, export, views};
 use crate::stats;
+use regex::Regex;
 use rquickjs::{CatchResultExt, CaughtError, Context, Function, Runtime};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -23,8 +25,11 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -36,9 +41,221 @@ const MAX_STACK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STORED_OUTS: usize = 10;
 const MAX_SESSION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOGS: usize = 200;
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+
+static TEAMS_DATA_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<(/?\s*teams-data)").unwrap());
 
 pub fn repl_types_dts() -> &'static str {
-    include_str!("repl.d.ts")
+    include_str!("../skills/teams-cli/references/repl.d.ts")
+}
+
+pub fn discover_catalog(query: &str) -> Value {
+    let q = query.trim().to_ascii_lowercase();
+    let mut items = Vec::new();
+    for (name, block) in split_dts_blocks(repl_types_dts()) {
+        let first = block.lines().next().unwrap_or("").trim();
+        let kind = if first.starts_with("declare function ") {
+            "function"
+        } else if first.starts_with("interface ") {
+            "interface"
+        } else if first.starts_with("type ") {
+            "type"
+        } else {
+            continue;
+        };
+        if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) && !block.to_ascii_lowercase().contains(&q) {
+            continue;
+        }
+        let signature = first
+            .strip_prefix("declare ")
+            .unwrap_or(first)
+            .trim_end_matches('{')
+            .trim()
+            .to_string();
+        items.push(json!({
+            "name": name,
+            "kind": kind,
+            "signature": signature,
+        }));
+    }
+    json!({ "items": items })
+}
+
+fn is_reserved_binding_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with("__teams_") || name.starts_with("$out") {
+        return true;
+    }
+    matches!(
+        name,
+        "__proto__"
+            | "constructor"
+            | "prototype"
+            | "globalThis"
+            | "Object"
+            | "Array"
+            | "String"
+            | "Number"
+            | "Boolean"
+            | "Symbol"
+            | "BigInt"
+            | "Function"
+            | "JSON"
+            | "Math"
+            | "Date"
+            | "RegExp"
+            | "Error"
+            | "TypeError"
+            | "RangeError"
+            | "SyntaxError"
+            | "Map"
+            | "Set"
+            | "WeakMap"
+            | "WeakSet"
+            | "Promise"
+            | "Proxy"
+            | "Reflect"
+            | "console"
+            | "teams"
+            | "status"
+            | "inbox"
+            | "digest"
+            | "chats"
+            | "chat"
+            | "messages"
+            | "around"
+            | "message"
+            | "search"
+            | "threads"
+            | "members"
+            | "people"
+            | "person"
+            | "files"
+            | "mentions"
+            | "changes"
+            | "calls"
+            | "meetings"
+            | "recaps"
+            | "saved"
+            | "pinned"
+            | "drafts"
+            | "reminders"
+            | "records"
+            | "exportChat"
+            | "doctor"
+            | "stats"
+            | "authStatus"
+            | "sync"
+            | "backfill"
+            | "hydrate"
+            | "presence"
+            | "liveStatus"
+            | "fetchFile"
+            | "download"
+            | "send"
+            | "edit"
+            | "deleteMessage"
+            | "del"
+            | "forward"
+            | "createDraft"
+            | "updateDraft"
+            | "deleteDraft"
+            | "react"
+            | "unreact"
+            | "pin"
+            | "unpin"
+            | "save"
+            | "unsave"
+            | "remind"
+            | "unremind"
+            | "createChat"
+            | "renameChat"
+            | "addMember"
+            | "removeMember"
+            | "markRead"
+            | "markUnread"
+            | "mute"
+            | "unmute"
+            | "setPresence"
+            | "setStatusMessage"
+            | "clearStatusMessage"
+            | "setWorkLocation"
+            | "discover"
+            | "types"
+            | "shape"
+            | "help"
+    )
+}
+
+fn is_safe_fn_source(src: &str) -> bool {
+    let t = src.trim();
+    !t.is_empty()
+        && t.len() <= 64 * 1024
+        && (t.starts_with("function") || t.starts_with("async function") || t.starts_with('(') || t.contains("=>"))
+}
+
+fn strip_internal_fields(val: &mut Value) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                strip_internal_fields(item);
+            }
+        }
+        Value::Object(map) => {
+            map.remove("__teamsChatId");
+            for v in map.values_mut() {
+                strip_internal_fields(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn confine_download_out(raw_out: &str) -> Result<String, String> {
+    let trimmed = raw_out.trim();
+    if trimmed.is_empty() {
+        return Err("fetchFile `out` path cannot be empty.".into());
+    }
+    let dl_dir = fetch::downloads_dir();
+    let dl_canon = fs::canonicalize(&dl_dir).unwrap_or_else(|_| dl_dir.clone());
+    let candidate = Path::new(trimmed);
+    let resolved = if candidate.is_absolute() || trimmed.starts_with("~/") {
+        let expanded = paths::expanduser(trimmed);
+        if expanded.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("fetchFile `out` cannot contain '..'.".into());
+        }
+        let check_target = if expanded.exists() {
+            fs::canonicalize(&expanded).map_err(|e| format!("Invalid fetchFile `out` path: {e}"))?
+        } else if let Some(parent) = expanded.parent()
+            && parent.exists()
+        {
+            fs::canonicalize(parent)
+                .map_err(|e| format!("Invalid fetchFile `out` parent: {e}"))?
+                .join(
+                    expanded
+                        .file_name()
+                        .ok_or_else(|| "Invalid fetchFile `out` filename.".to_string())?,
+                )
+        } else {
+            expanded
+        };
+        if !check_target.starts_with(&dl_canon) && !check_target.starts_with(&dl_dir) {
+            return Err(format!(
+                "In REPL mode, fetchFile `out` must stay inside {} (got '{}').",
+                dl_dir.display(),
+                raw_out
+            ));
+        }
+        check_target
+    } else {
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err("fetchFile `out` cannot traverse parent directories ('..').".into());
+        }
+        dl_dir.join(candidate)
+    };
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 pub fn lookup_types(query: &str) -> String {
@@ -314,13 +531,35 @@ fn session_path(session: &str) -> std::path::PathBuf {
 
 fn load_session(session: &str) -> SessionData {
     let path = session_path(session);
-    let Ok(bytes) = fs::read(&path) else {
+    let Ok(meta) = fs::symlink_metadata(&path) else {
         return SessionData::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    if !meta.is_file() || (meta.permissions().mode() & 0o077 != 0) || meta.len() > (MAX_SESSION_BYTES as u64) * 2 {
+        return SessionData::default();
+    }
+    let Ok(file) = fs::File::open(&path) else {
+        return SessionData::default();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_SESSION_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_SESSION_BYTES
+    {
+        return SessionData::default();
+    }
+    let mut data: SessionData = serde_json::from_slice(&bytes).unwrap_or_default();
+    data.vars.retain(|k, _| !is_reserved_binding_name(k));
+    data.fns
+        .retain(|k, src| !is_reserved_binding_name(k) && is_safe_fn_source(src));
+    data
 }
 
 fn save_session(session: &str, data: &mut SessionData) -> Result<(), String> {
+    data.vars.retain(|k, _| !is_reserved_binding_name(k));
+    data.fns
+        .retain(|k, src| !is_reserved_binding_name(k) && is_safe_fn_source(src));
     while data.outs.len() > MAX_STORED_OUTS {
         data.outs.remove(0);
     }
@@ -331,6 +570,14 @@ fn save_session(session: &str, data: &mut SessionData) -> Result<(), String> {
     }
     if encoded.len() > MAX_SESSION_BYTES {
         data.vars.clear();
+        encoded = serde_json::to_string(data).map_err(|e| format!("Failed serializing REPL session: {e}"))?;
+    }
+    if encoded.len() > MAX_SESSION_BYTES {
+        data.fns.clear();
+        encoded = serde_json::to_string(data).map_err(|e| format!("Failed serializing REPL session: {e}"))?;
+    }
+    if encoded.len() > MAX_SESSION_BYTES {
+        data.state = default_state_obj();
         encoded = serde_json::to_string(data).map_err(|e| format!("Failed serializing REPL session: {e}"))?;
     }
     let path = session_path(session);
@@ -375,12 +622,14 @@ impl HostState {
         }
     }
 
-    fn high_impact_dry_run(&self, obj: &Map<String, Value>) -> bool {
-        self.force_dry_run || !self.allow_writes || opt_bool(obj, &["dryRun"], false)
+    fn high_impact_dry_run(&self, obj: &Map<String, Value>) -> Result<bool, String> {
+        let req_dry = opt_bool_strict(obj, &["dryRun"], false)?;
+        Ok(self.force_dry_run || !self.allow_writes || req_dry)
     }
 
-    fn low_impact_dry_run(&self, obj: &Map<String, Value>) -> bool {
-        self.force_dry_run || opt_bool(obj, &["dryRun"], false)
+    fn low_impact_dry_run(&self, obj: &Map<String, Value>) -> Result<bool, String> {
+        let req_dry = opt_bool_strict(obj, &["dryRun"], false)?;
+        Ok(self.force_dry_run || req_dry)
     }
 
     fn open_optional_archive_conn(&self) -> Option<Connection> {
@@ -436,31 +685,52 @@ fn opt_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
-fn opt_usize(obj: &Map<String, Value>, keys: &[&str], default: usize) -> usize {
+fn opt_usize_strict(obj: &Map<String, Value>, keys: &[&str], default: usize) -> Result<usize, String> {
     for k in keys {
-        if let Some(n) = obj.get(*k).and_then(|v| v.as_u64()) {
-            return n as usize;
+        if let Some(v) = obj.get(*k)
+            && !v.is_null()
+        {
+            return v
+                .as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("Option '{k}' must be a non-negative integer."));
         }
     }
-    default
+    Ok(default)
+}
+
+fn opt_bool_strict(obj: &Map<String, Value>, keys: &[&str], default: bool) -> Result<bool, String> {
+    for k in keys {
+        if let Some(v) = obj.get(*k)
+            && !v.is_null()
+        {
+            return v
+                .as_bool()
+                .ok_or_else(|| format!("Option '{k}' must be a boolean (true or false)."));
+        }
+    }
+    Ok(default)
+}
+
+fn opt_u64_strict(obj: &Map<String, Value>, keys: &[&str], default: u64) -> Result<u64, String> {
+    for k in keys {
+        if let Some(v) = obj.get(*k)
+            && !v.is_null()
+        {
+            return v
+                .as_u64()
+                .ok_or_else(|| format!("Option '{k}' must be a non-negative integer."));
+        }
+    }
+    Ok(default)
+}
+
+fn opt_usize(obj: &Map<String, Value>, keys: &[&str], default: usize) -> usize {
+    opt_usize_strict(obj, keys, default).unwrap_or(default)
 }
 
 fn opt_bool(obj: &Map<String, Value>, keys: &[&str], default: bool) -> bool {
-    for k in keys {
-        if let Some(b) = obj.get(*k).and_then(|v| v.as_bool()) {
-            return b;
-        }
-    }
-    default
-}
-
-fn opt_u64(obj: &Map<String, Value>, keys: &[&str], default: u64) -> u64 {
-    for k in keys {
-        if let Some(n) = obj.get(*k).and_then(|v| v.as_u64()) {
-            return n;
-        }
-    }
-    default
+    opt_bool_strict(obj, keys, default).unwrap_or(default)
 }
 
 fn opt_str_list(obj: &Map<String, Value>, keys: &[&str]) -> Vec<String> {
@@ -1098,16 +1368,54 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             Ok(Value::Object(out))
         }
         "fetchFile" => {
+            validate_opts(
+                "fetchFile",
+                obj,
+                &[
+                    "target",
+                    "url",
+                    "query",
+                    "chat",
+                    "message",
+                    "messageId",
+                    "index",
+                    "all",
+                    "out",
+                    "forceDownload",
+                    "graph",
+                    "dryRun",
+                    "maxBytes",
+                ],
+            )?;
             let target = opt_str(obj, &["target", "url", "query"]);
             let chat = opt_str(obj, &["chat"]);
             let message = opt_str(obj, &["message", "messageId"]);
-            let index = obj.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
-            let all = opt_bool(obj, &["all"], false);
-            let out = opt_str(obj, &["out"]);
-            let force_download = opt_bool(obj, &["forceDownload"], false);
-            let graph = opt_bool(obj, &["graph"], false);
-            let dry_run = host.force_dry_run || opt_bool(obj, &["dryRun"], false);
-            let max_bytes = opt_u64(obj, &["maxBytes"], 0);
+            if let Some(t) = target
+                && message.is_none()
+                && (t.starts_with("http://") || t.starts_with("https://"))
+                && !cookies::is_trusted_url(t)
+            {
+                return Err(format!(
+                    "Refusing direct untrusted URL '{t}' in REPL fetchFile. Pass a Microsoft Teams/SharePoint/OneDrive URL or resolve by archive message/chat."
+                ));
+            }
+            let index = match obj.get("index") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| "Option 'index' must be a positive integer.".to_string())?
+                        as usize,
+                ),
+            };
+            let all = opt_bool_strict(obj, &["all"], false)?;
+            let confined_out = match opt_str(obj, &["out"]) {
+                Some(raw_out) => Some(confine_download_out(raw_out)?),
+                None => None,
+            };
+            let force_download = opt_bool_strict(obj, &["forceDownload"], false)?;
+            let graph = opt_bool_strict(obj, &["graph"], false)?;
+            let dry_run = host.low_impact_dry_run(obj)?;
+            let max_bytes = opt_u64_strict(obj, &["maxBytes"], 0)?;
             let archive_conn = host.open_optional_archive_conn();
             let items = fetch::fetch_with_options(
                 archive_conn.as_ref(),
@@ -1117,7 +1425,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 index,
                 all,
                 FetchOptions {
-                    out,
+                    out: confined_out.as_deref(),
                     force_download,
                     max_bytes,
                     dry_run,
@@ -1176,11 +1484,46 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
+            let dry_run = host.high_impact_dry_run(obj)?;
             let files = load_file_paths(&file_paths, MAX_FILES_PER_MESSAGE, sharepoint::MAX_FILE_BYTES)
                 .map_err(cli_err_to_string)?;
-            let images = load_media_paths(&image_paths, MAX_IMAGES_PER_MESSAGE, ams::MAX_IMAGE_BYTES, "Image")
-                .map_err(cli_err_to_string)?;
-            let dry_run = host.high_impact_dry_run(obj);
+            let images = if dry_run {
+                let mut previews = Vec::with_capacity(image_paths.len());
+                for p in &image_paths {
+                    let expanded = paths::expanduser(&p.to_string_lossy());
+                    let meta =
+                        fs::metadata(&expanded).map_err(|e| format!("Cannot stat '{}': {e}", expanded.display()))?;
+                    if !meta.is_file() {
+                        return Err(format!("Image '{}' is not a regular file.", expanded.display()));
+                    }
+                    if meta.len() == 0 {
+                        return Err(format!("Image '{}' is empty.", expanded.display()));
+                    }
+                    if meta.len() > ams::MAX_IMAGE_BYTES as u64 {
+                        return Err(format!(
+                            "Image '{}' exceeds max size of {} bytes.",
+                            expanded.display(),
+                            ams::MAX_IMAGE_BYTES
+                        ));
+                    }
+                    let name = expanded
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("Invalid image path '{}'.", expanded.display()))?
+                        .to_string();
+                    let ct = crate::live::compose::guess_mime_from_filename(&name).to_string();
+                    previews.push(crate::live::service::messages::MediaUpload {
+                        filename: name,
+                        content_type: ct,
+                        bytes: vec![0u8; 1],
+                    });
+                }
+                previews
+            } else {
+                load_media_paths(&image_paths, MAX_IMAGES_PER_MESSAGE, ams::MAX_IMAGE_BYTES, "Image")
+                    .map_err(cli_err_to_string)?
+            };
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1210,12 +1553,31 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             Ok(res)
         }
         "edit" => {
+            validate_opts(
+                "edit",
+                obj,
+                &[
+                    "id",
+                    "messageId",
+                    "msg",
+                    "chat",
+                    "text",
+                    "markdown",
+                    "html",
+                    "format",
+                    "dryRun",
+                ],
+            )?;
             let message_id = opt_str(obj, &["id", "messageId", "msg"])
                 .ok_or_else(|| "edit(msgId, text, opts?) requires a message ID.".to_string())?
                 .to_string();
-            let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let text = obj
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "edit(msgId, text, opts?) requires replacement text.".to_string())?
+                .to_string();
             let format = opt_format(obj)?;
-            let dry_run = host.high_impact_dry_run(obj);
+            let dry_run = host.high_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1234,10 +1596,11 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "deleteMessage" => {
+            validate_opts("deleteMessage", obj, &["id", "messageId", "msg", "chat", "dryRun"])?;
             let message_id = opt_str(obj, &["id", "messageId", "msg"])
                 .ok_or_else(|| "deleteMessage(msgId, opts?) requires a message ID.".to_string())?
                 .to_string();
-            let dry_run = host.high_impact_dry_run(obj);
+            let dry_run = host.high_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1254,6 +1617,26 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "forward" => {
+            validate_opts(
+                "forward",
+                obj,
+                &[
+                    "id",
+                    "messageId",
+                    "msg",
+                    "fromChat",
+                    "chat",
+                    "toChat",
+                    "to",
+                    "target",
+                    "comment",
+                    "markdown",
+                    "html",
+                    "format",
+                    "idempotencyKey",
+                    "dryRun",
+                ],
+            )?;
             let message_id = opt_str(obj, &["id", "messageId", "msg"])
                 .ok_or_else(|| "forward(msgId, toChat, opts?) requires a message ID.".to_string())?
                 .to_string();
@@ -1262,7 +1645,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .to_string();
             let comment = obj.get("comment").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let format = opt_format(obj)?;
-            let dry_run = host.high_impact_dry_run(obj);
+            let dry_run = host.high_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1283,6 +1666,31 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "createDraft" | "updateDraft" => {
+            validate_opts(
+                op,
+                obj,
+                &[
+                    "draftId",
+                    "id",
+                    "target",
+                    "chat",
+                    "text",
+                    "markdown",
+                    "html",
+                    "format",
+                    "replyTo",
+                    "subject",
+                    "important",
+                    "urgent",
+                    "importance",
+                    "mention",
+                    "mentions",
+                    "at",
+                    "sendAt",
+                    "idempotencyKey",
+                    "dryRun",
+                ],
+            )?;
             let draft_id = if op == "updateDraft" {
                 Some(
                     opt_str(obj, &["draftId", "id"])
@@ -1299,7 +1707,13 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             let format = opt_format(obj)?;
             let importance = opt_importance(obj)?;
             let mentions = opt_str_list(obj, &["mentions", "mention"]);
-            let dry_run = host.high_impact_dry_run(obj);
+            let dry_run = host.high_impact_dry_run(obj)?;
+            if !dry_run && !policy::is_cli_writes_enabled() {
+                return Err(
+                    "Live writes are disabled. Set TEAMS_CLI_ENABLE_WRITES=1 and pass --yes (or preview with dryRun: true)."
+                        .into(),
+                );
+            }
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1324,10 +1738,11 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "deleteDraft" => {
+            validate_opts("deleteDraft", obj, &["draftId", "id", "dryRun"])?;
             let draft_id = opt_str(obj, &["draftId", "id"])
                 .ok_or_else(|| "deleteDraft(draftId, opts?) requires a draft ID.".to_string())?
                 .to_string();
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1336,13 +1751,14 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "react" | "unreact" => {
+            validate_opts(op, obj, &["id", "messageId", "msg", "chat", "reaction", "dryRun"])?;
             let message_id = opt_str(obj, &["id", "messageId", "msg"])
                 .ok_or_else(|| format!("{op}(msgId, reaction, opts?) requires a message ID."))?
                 .to_string();
             let reaction = opt_str(obj, &["reaction"])
                 .ok_or_else(|| format!("{op}(msgId, reaction, opts?) requires a reaction."))?
                 .to_string();
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1361,10 +1777,11 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "pin" | "unpin" => {
+            validate_opts(op, obj, &["id", "messageId", "msg", "chat", "dryRun"])?;
             let message_id = opt_str(obj, &["id", "messageId", "msg"])
                 .ok_or_else(|| format!("{op}(msgId, opts?) requires a message ID."))?
                 .to_string();
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1382,10 +1799,11 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "save" | "unsave" => {
+            validate_opts(op, obj, &["id", "messageId", "msg", "chat", "dryRun"])?;
             let message_id = opt_str(obj, &["id", "messageId", "msg"])
                 .ok_or_else(|| format!("{op}(msgId, opts?) requires a message ID."))?
                 .to_string();
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1403,6 +1821,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "remind" | "unremind" => {
+            validate_opts(op, obj, &["id", "messageId", "msg", "chat", "at", "remindAt", "dryRun"])?;
             let message_id = opt_str(obj, &["id", "messageId", "msg"])
                 .ok_or_else(|| format!("{op} requires a message ID."))?
                 .to_string();
@@ -1415,7 +1834,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             } else {
                 None
             };
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1433,8 +1852,9 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "createChat" => {
+            validate_opts("createChat", obj, &["members", "people", "topic", "dryRun"])?;
             let members = opt_str_list(obj, &["members", "people"]);
-            let dry_run = host.high_impact_dry_run(obj);
+            let dry_run = host.high_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1451,13 +1871,14 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "renameChat" => {
+            validate_opts("renameChat", obj, &["chat", "id", "topic", "dryRun"])?;
             let chat = opt_str(obj, &["chat", "id"])
                 .ok_or_else(|| "renameChat(chat, topic, opts?) requires a chat.".to_string())?
                 .to_string();
             let topic = opt_str(obj, &["topic"])
                 .ok_or_else(|| "renameChat(chat, topic, opts?) requires a topic.".to_string())?
                 .to_string();
-            let dry_run = host.high_impact_dry_run(obj);
+            let dry_run = host.high_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1466,13 +1887,14 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "addMember" | "removeMember" => {
+            validate_opts(op, obj, &["chat", "id", "member", "person", "dryRun"])?;
             let chat = opt_str(obj, &["chat", "id"])
                 .ok_or_else(|| format!("{op}(chat, person, opts?) requires a chat."))?
                 .to_string();
             let member = opt_str(obj, &["member", "person"])
                 .ok_or_else(|| format!("{op}(chat, person, opts?) requires a person."))?
                 .to_string();
-            let dry_run = host.high_impact_dry_run(obj);
+            let dry_run = host.high_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1490,10 +1912,11 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "markRead" | "markUnread" => {
+            validate_opts(op, obj, &["chat", "id", "dryRun"])?;
             let chat = opt_str(obj, &["chat", "id"])
                 .ok_or_else(|| format!("{op}(chat, opts?) requires a chat."))?
                 .to_string();
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1502,10 +1925,11 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "mute" | "unmute" => {
+            validate_opts(op, obj, &["chat", "id", "dryRun"])?;
             let chat = opt_str(obj, &["chat", "id"])
                 .ok_or_else(|| format!("{op}(chat, opts?) requires a chat."))?
                 .to_string();
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
@@ -1514,31 +1938,46 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())
         }
         "setPresence" => {
+            validate_opts(
+                "setPresence",
+                obj,
+                &["availability", "status", "for", "expires", "duration", "dryRun"],
+            )?;
             let availability = opt_str(obj, &["availability", "status"])
                 .ok_or_else(|| "setPresence(availability, opts?) requires an availability value.".to_string())?;
             let expires = opt_str(obj, &["for", "expires", "duration"]);
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let principal = host.principal.clone();
             host.live()
                 .set_presence(&principal, availability, expires, dry_run)
                 .map_err(|e| e.to_string())
         }
         "setStatusMessage" | "clearStatusMessage" => {
-            let clear = op == "clearStatusMessage" || opt_bool(obj, &["clear"], false);
+            validate_opts(
+                op,
+                obj,
+                &["message", "text", "for", "expires", "duration", "clear", "dryRun"],
+            )?;
+            let clear = op == "clearStatusMessage" || opt_bool_strict(obj, &["clear"], false)?;
             let message = opt_str(obj, &["message", "text"]);
             let expires = opt_str(obj, &["for", "expires", "duration"]);
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let principal = host.principal.clone();
             host.live()
                 .set_status_message(&principal, message, clear, expires, dry_run)
                 .map_err(|e| e.to_string())
         }
         "setWorkLocation" => {
+            validate_opts(
+                "setWorkLocation",
+                obj,
+                &["location", "for", "expires", "duration", "dryRun"],
+            )?;
             let location = opt_str(obj, &["location"]).ok_or_else(|| {
                 "setWorkLocation(location, opts?) requires a location (office|remote|time-off|clear).".to_string()
             })?;
             let expires = opt_str(obj, &["for", "expires", "duration"]);
-            let dry_run = host.low_impact_dry_run(obj);
+            let dry_run = host.low_impact_dry_run(obj)?;
             let principal = host.principal.clone();
             host.live()
                 .set_work_location(&principal, location, expires, dry_run)
@@ -1547,6 +1986,10 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
         "types" => {
             let query = opt_str(obj, &["name", "query"]).unwrap_or("");
             Ok(Value::String(lookup_types(query)))
+        }
+        "discover" => {
+            let query = opt_str(obj, &["query", "q"]).unwrap_or("");
+            Ok(discover_catalog(query))
         }
         other => Err(format!("Unknown REPL host operation '{other}'.")),
     }
@@ -1659,6 +2102,37 @@ fn tokenize_js(code: &str) -> Vec<Tok> {
             i = (i + 2).min(n);
             continue;
         }
+        if b == b'/' && can_start_regex(toks.last().map(|t: &Tok| &t.kind)) {
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if bytes[i] == b'[' {
+                    in_class = true;
+                } else if bytes[i] == b']' {
+                    in_class = false;
+                } else if bytes[i] == b'/' && !in_class {
+                    i += 1;
+                    while i < n && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    break;
+                } else if bytes[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            toks.push(Tok {
+                kind: TokKind::Other,
+                start,
+                end: i,
+            });
+            continue;
+        }
         if b == b'\'' || b == b'"' {
             let start = i;
             let quote = b;
@@ -1684,6 +2158,7 @@ fn tokenize_js(code: &str) -> Vec<Tok> {
         if b == b'`' {
             let start = i;
             i += 1;
+            let mut opened_expr = false;
             while i < n {
                 if bytes[i] == b'\\' {
                     i = (i + 2).min(n);
@@ -1693,6 +2168,7 @@ fn tokenize_js(code: &str) -> Vec<Tok> {
                     template_expr_depths.push(brace_depth);
                     brace_depth += 1;
                     i += 2;
+                    opened_expr = true;
                     break;
                 }
                 if bytes[i] == b'`' {
@@ -1706,13 +2182,27 @@ fn tokenize_js(code: &str) -> Vec<Tok> {
                 start,
                 end: i,
             });
+            if opened_expr {
+                toks.push(Tok {
+                    kind: TokKind::Punct('{'),
+                    start: i.saturating_sub(1),
+                    end: i,
+                });
+            }
             continue;
         }
         if b == b'}' && template_expr_depths.last().copied() == Some(brace_depth.saturating_sub(1)) {
             template_expr_depths.pop();
             brace_depth = brace_depth.saturating_sub(1);
+            let close_start = i;
+            toks.push(Tok {
+                kind: TokKind::Punct('}'),
+                start: close_start,
+                end: close_start + 1,
+            });
             let start = i;
             i += 1;
+            let mut opened_expr = false;
             while i < n {
                 if bytes[i] == b'\\' {
                     i = (i + 2).min(n);
@@ -1722,6 +2212,7 @@ fn tokenize_js(code: &str) -> Vec<Tok> {
                     template_expr_depths.push(brace_depth);
                     brace_depth += 1;
                     i += 2;
+                    opened_expr = true;
                     break;
                 }
                 if bytes[i] == b'`' {
@@ -1735,6 +2226,13 @@ fn tokenize_js(code: &str) -> Vec<Tok> {
                 start,
                 end: i,
             });
+            if opened_expr {
+                toks.push(Tok {
+                    kind: TokKind::Punct('{'),
+                    start: i.saturating_sub(1),
+                    end: i,
+                });
+            }
             continue;
         }
         if is_js_ident_start(b) {
@@ -1786,8 +2284,21 @@ fn tokenize_js(code: &str) -> Vec<Tok> {
     toks
 }
 
+fn can_start_regex(prev: Option<&TokKind>) -> bool {
+    match prev {
+        None => true,
+        Some(TokKind::Arrow) => true,
+        Some(TokKind::Punct(c)) => matches!(c, '(' | '[' | '{' | ';' | ',' | '=' | ':'),
+        Some(TokKind::Ident(w)) => matches!(
+            w.as_str(),
+            "return" | "throw" | "case" | "in" | "of" | "typeof" | "void" | "delete" | "new" | "await" | "yield"
+        ),
+        Some(TokKind::Other) => true,
+    }
+}
+
 fn push_unique(list: &mut Vec<String>, seen: &mut HashSet<String>, name: String) {
-    if !name.is_empty() && !is_js_keyword(&name) && !name.starts_with("__teams_") && seen.insert(name.clone()) {
+    if !name.is_empty() && !is_js_keyword(&name) && !is_reserved_binding_name(&name) && seen.insert(name.clone()) {
         list.push(name);
     }
 }
@@ -1925,12 +2436,13 @@ fn scan_top_level(code: &str) -> ScanResult {
     let mut pending_fn_body = false;
 
     let mut i = 0;
+    let mut method_paren_depth: Option<usize> = None;
     while i < toks.len() {
         let prev_is_dot = i > 0 && toks[i - 1].kind == TokKind::Punct('.');
         match &toks[i].kind {
             TokKind::Punct('{') => {
                 brace_depth += 1;
-                if pending_fn_body {
+                if pending_fn_body && paren_depth == 0 {
                     fn_brace_stack.push(brace_depth);
                     pending_fn_body = false;
                 }
@@ -1941,8 +2453,32 @@ fn scan_top_level(code: &str) -> ScanResult {
                 }
                 brace_depth = brace_depth.saturating_sub(1);
             }
-            TokKind::Punct('(') => paren_depth += 1,
-            TokKind::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+            TokKind::Punct('(') => {
+                if brace_depth > 0
+                    && !pending_fn_body
+                    && i > 0
+                    && let TokKind::Ident(prev_word) = &toks[i - 1].kind
+                    && !matches!(prev_word.as_str(), "if" | "for" | "while" | "switch" | "catch" | "with")
+                    && (i < 2
+                        || matches!(
+                            toks[i - 2].kind,
+                            TokKind::Punct('{') | TokKind::Punct(',') | TokKind::Punct(';') | TokKind::Punct('}')
+                        )
+                        || matches!(&toks[i - 2].kind, TokKind::Ident(w) if matches!(w.as_str(), "get" | "set" | "async" | "static")))
+                {
+                    method_paren_depth = Some(paren_depth);
+                }
+                paren_depth += 1;
+            }
+            TokKind::Punct(')') => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if method_paren_depth == Some(paren_depth) {
+                    method_paren_depth = None;
+                    if toks.get(i + 1).map(|t| &t.kind) == Some(&TokKind::Punct('{')) {
+                        pending_fn_body = true;
+                    }
+                }
+            }
             TokKind::Punct('[') => bracket_depth += 1,
             TokKind::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
             TokKind::Arrow => {
@@ -1951,21 +2487,26 @@ fn scan_top_level(code: &str) -> ScanResult {
                 }
             }
             TokKind::Ident(word) if !prev_is_dot => {
-                if word == "return" && fn_brace_stack.is_empty() {
+                let next_is_colon = toks.get(i + 1).map(|t| &t.kind) == Some(&TokKind::Punct(':'));
+                if word == "return" && !next_is_colon && fn_brace_stack.is_empty() {
                     res.has_top_level_return = true;
-                } else if word == "function" {
+                } else if word == "function" && !next_is_colon {
                     pending_fn_body = true;
-                    if brace_depth == 0
+                    let is_statement = i == 0 || matches!(toks[i - 1].kind, TokKind::Punct(';') | TokKind::Punct('}'));
+                    if is_statement
+                        && brace_depth == 0
                         && paren_depth == 0
                         && bracket_depth == 0
                         && let Some(next_tok) = toks.get(i + 1)
                         && let TokKind::Ident(fname) = &next_tok.kind
+                        && !is_reserved_binding_name(fname)
                     {
                         push_unique(&mut res.declared_fns, &mut seen_fns, fname.clone());
                         res.rewrites
                             .push((toks[i].start, next_tok.end, format!("var {fname} = function {fname}")));
                     }
                 } else if matches!(word.as_str(), "const" | "let" | "var")
+                    && !next_is_colon
                     && brace_depth == 0
                     && paren_depth == 0
                     && bracket_depth == 0
@@ -1997,13 +2538,29 @@ fn scan_top_level(code: &str) -> ScanResult {
 
 const REPL_PRELUDE_JS: &str = r#"
 (function () {
+  const __nativeCall = globalThis.__teams_call;
+  const __nativeLog = globalThis.__teams_log;
+  const __nativeSaveVar = globalThis.__teams_save_var;
+  const __nativeSaveFn = globalThis.__teams_save_fn;
+  delete globalThis.__teams_call;
+  delete globalThis.__teams_log;
+  delete globalThis.__teams_save_var;
+  delete globalThis.__teams_save_fn;
+
   const __call = function (op, args) {
-    const raw = __teams_call(op, JSON.stringify(args || {}));
+    const raw = __nativeCall(op, JSON.stringify(args || {}));
     const parsed = JSON.parse(raw);
     if (!parsed.ok) {
       throw new Error(parsed.error || ("REPL error in " + op));
     }
     return parsed.value;
+  };
+
+  const __reqStr = function (v, label) {
+    if (v === undefined || v === null || String(v).trim() === "") {
+      throw new TypeError(label + " is required.");
+    }
+    return String(v);
   };
 
   const __chatId = function (c) {
@@ -2054,18 +2611,24 @@ const REPL_PRELUDE_JS: &str = r#"
     return obj;
   };
 
-  globalThis.__teams_hydrate = function (val) {
-    if (Array.isArray(val)) return val.map(globalThis.__teams_hydrate);
+  const __hydrate = function (val) {
+    if (Array.isArray(val)) return val.map(__hydrate);
     if (val && typeof val === "object") {
       if (typeof val.__teamsChatId === "string") {
         return __wrapChat(val);
       }
       for (const k of Object.keys(val)) {
-        val[k] = globalThis.__teams_hydrate(val[k]);
+        val[k] = __hydrate(val[k]);
       }
     }
     return val;
   };
+  Object.defineProperty(globalThis, "__teams_hydrate", {
+    value: __hydrate,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
 
   const __fmtLog = function (args) {
     return Array.prototype.map.call(args, function (a) {
@@ -2076,10 +2639,10 @@ const REPL_PRELUDE_JS: &str = r#"
   };
 
   globalThis.console = {
-    log: function () { __teams_log("log", __fmtLog(arguments)); },
-    info: function () { __teams_log("info", __fmtLog(arguments)); },
-    warn: function () { __teams_log("warn", __fmtLog(arguments)); },
-    error: function () { __teams_log("error", __fmtLog(arguments)); },
+    log: function () { __nativeLog("log", __fmtLog(arguments)); },
+    info: function () { __nativeLog("info", __fmtLog(arguments)); },
+    warn: function () { __nativeLog("warn", __fmtLog(arguments)); },
+    error: function () { __nativeLog("error", __fmtLog(arguments)); },
   };
 
   globalThis.status = function () { return __call("status", {}); };
@@ -2094,16 +2657,19 @@ const REPL_PRELUDE_JS: &str = r#"
   };
   globalThis.messages = function (target, opts) {
     if (typeof target === "object" && target !== null && !target.__teamsChatId && !target.id) {
-      return __call("messages", target);
+      const o = Object.assign({}, target);
+      if (o.chat) o.chat = __chatId(o.chat);
+      return __call("messages", o);
     }
     return __call("messages", Object.assign({}, opts || {}, { chat: __chatId(target) }));
   };
   globalThis.around = function (msgId, opts) {
-    if (typeof opts === "number") return __call("around", { id: String(msgId), context: opts });
-    return __call("around", Object.assign({}, opts || {}, { id: String(msgId) }));
+    const id = __reqStr(msgId, "msgId");
+    if (typeof opts === "number") return __call("around", { id: id, context: opts });
+    return __call("around", Object.assign({}, opts || {}, { id: id }));
   };
   globalThis.message = function (msgId, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("message", o);
   };
@@ -2131,7 +2697,7 @@ const REPL_PRELUDE_JS: &str = r#"
     return __call("people", o);
   };
   globalThis.person = function (target, opts) {
-    return __call("person", Object.assign({}, opts || {}, { person: String(target) }));
+    return __call("person", Object.assign({}, opts || {}, { person: __reqStr(target, "person") }));
   };
   globalThis.files = function (opts) {
     if (typeof opts === "string") return __call("files", { query: opts });
@@ -2173,7 +2739,9 @@ const REPL_PRELUDE_JS: &str = r#"
   globalThis.sync = function (opts) { return __call("sync", opts || {}); };
   globalThis.backfill = function (target, opts) {
     if (typeof target === "object" && target !== null && !target.__teamsChatId && !target.id) {
-      return __call("backfill", target);
+      const o = Object.assign({}, target);
+      if (o.chat) o.chat = __chatId(o.chat);
+      return __call("backfill", o);
     }
     const o = Object.assign({}, opts || {});
     if (target !== undefined && target !== null) o.chat = __chatId(target);
@@ -2216,88 +2784,88 @@ const REPL_PRELUDE_JS: &str = r#"
   globalThis.download = globalThis.fetchFile;
 
   globalThis.send = function (target, text, opts) {
-    const o = Object.assign({}, opts || {}, { target: __chatId(target) || String(target), text: text === undefined || text === null ? "" : String(text) });
+    const o = Object.assign({}, opts || {}, { target: __chatId(target) || __reqStr(target, "target"), text: text === undefined || text === null ? "" : String(text) });
     return __call("send", o);
   };
   globalThis.edit = function (msgId, text, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId), text: String(text) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId"), text: __reqStr(text, "text") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("edit", o);
   };
   globalThis.deleteMessage = function (msgId, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("deleteMessage", o);
   };
   globalThis.del = globalThis.deleteMessage;
   globalThis.forward = function (msgId, toChat, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId), toChat: __chatId(toChat) || String(toChat) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId"), toChat: __chatId(toChat) || __reqStr(toChat, "toChat") });
     if (o.fromChat) o.fromChat = __chatId(o.fromChat);
     return __call("forward", o);
   };
   globalThis.createDraft = function (target, text, opts) {
-    const o = Object.assign({}, opts || {}, { target: __chatId(target) || String(target), text: text === undefined || text === null ? "" : String(text) });
+    const o = Object.assign({}, opts || {}, { target: __chatId(target) || __reqStr(target, "target"), text: text === undefined || text === null ? "" : String(text) });
     return __call("createDraft", o);
   };
   globalThis.updateDraft = function (draftId, target, text, opts) {
-    const o = Object.assign({}, opts || {}, { draftId: String(draftId), target: __chatId(target) || String(target), text: String(text) });
+    const o = Object.assign({}, opts || {}, { draftId: __reqStr(draftId, "draftId"), target: __chatId(target) || __reqStr(target, "target"), text: __reqStr(text, "text") });
     return __call("updateDraft", o);
   };
   globalThis.deleteDraft = function (draftId, opts) {
-    return __call("deleteDraft", Object.assign({}, opts || {}, { draftId: String(draftId) }));
+    return __call("deleteDraft", Object.assign({}, opts || {}, { draftId: __reqStr(draftId, "draftId") }));
   };
   globalThis.react = function (msgId, reaction, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId), reaction: String(reaction) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId"), reaction: __reqStr(reaction, "reaction") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("react", o);
   };
   globalThis.unreact = function (msgId, reaction, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId), reaction: String(reaction) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId"), reaction: __reqStr(reaction, "reaction") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("unreact", o);
   };
   globalThis.pin = function (msgId, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("pin", o);
   };
   globalThis.unpin = function (msgId, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("unpin", o);
   };
   globalThis.save = function (msgId, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("save", o);
   };
   globalThis.unsave = function (msgId, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("unsave", o);
   };
   globalThis.remind = function (msgId, at, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId), at: String(at) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId"), at: __reqStr(at, "at") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("remind", o);
   };
   globalThis.unremind = function (msgId, opts) {
-    const o = Object.assign({}, opts || {}, { id: String(msgId) });
+    const o = Object.assign({}, opts || {}, { id: __reqStr(msgId, "msgId") });
     if (o.chat) o.chat = __chatId(o.chat);
     return __call("unremind", o);
   };
   globalThis.createChat = function (peopleArg, opts) {
-    const membersList = Array.isArray(peopleArg) ? peopleArg.map(String) : [String(peopleArg)];
+    const membersList = Array.isArray(peopleArg) ? peopleArg.map(p => __reqStr(p, "member")) : [__reqStr(peopleArg, "people")];
     return __call("createChat", Object.assign({}, opts || {}, { members: membersList }));
   };
   globalThis.renameChat = function (target, topic, opts) {
-    return __call("renameChat", Object.assign({}, opts || {}, { chat: __chatId(target), topic: String(topic) }));
+    return __call("renameChat", Object.assign({}, opts || {}, { chat: __chatId(target), topic: __reqStr(topic, "topic") }));
   };
   globalThis.addMember = function (target, personArg, opts) {
-    return __call("addMember", Object.assign({}, opts || {}, { chat: __chatId(target), person: String(personArg) }));
+    return __call("addMember", Object.assign({}, opts || {}, { chat: __chatId(target), person: __reqStr(personArg, "person") }));
   };
   globalThis.removeMember = function (target, personArg, opts) {
-    return __call("removeMember", Object.assign({}, opts || {}, { chat: __chatId(target), person: String(personArg) }));
+    return __call("removeMember", Object.assign({}, opts || {}, { chat: __chatId(target), person: __reqStr(personArg, "person") }));
   };
   globalThis.markRead = function (target, opts) {
     return __call("markRead", Object.assign({}, opts || {}, { chat: __chatId(target) }));
@@ -2312,16 +2880,20 @@ const REPL_PRELUDE_JS: &str = r#"
     return __call("unmute", Object.assign({}, opts || {}, { chat: __chatId(target) }));
   };
   globalThis.setPresence = function (availability, opts) {
-    return __call("setPresence", Object.assign({}, opts || {}, { availability: String(availability) }));
+    return __call("setPresence", Object.assign({}, opts || {}, { availability: __reqStr(availability, "availability") }));
   };
   globalThis.setStatusMessage = function (text, opts) {
-    return __call("setStatusMessage", Object.assign({}, opts || {}, { message: String(text), clear: false }));
+    return __call("setStatusMessage", Object.assign({}, opts || {}, { message: __reqStr(text, "text"), clear: false }));
   };
   globalThis.clearStatusMessage = function (opts) {
     return __call("clearStatusMessage", Object.assign({}, opts || {}, { clear: true }));
   };
   globalThis.setWorkLocation = function (location, opts) {
-    return __call("setWorkLocation", Object.assign({}, opts || {}, { location: String(location) }));
+    return __call("setWorkLocation", Object.assign({}, opts || {}, { location: __reqStr(location, "location") }));
+  };
+
+  globalThis.discover = function (query) {
+    return __call("discover", query ? { query: String(query) } : {});
   };
 
   globalThis.types = function (name) {
@@ -2384,7 +2956,7 @@ const REPL_PRELUDE_JS: &str = r#"
       "  inbox({since,limit}) -> { unreadChats, awaitingReply, mentions, unreadActivities, counts }",
       "  digest({since,limit}) -> { counts, unreadChats, awaitingReply, mentions, changes, missedCalls, meetings, recaps }",
       "  chats(q|{query,kind,member,limit,all}) -> { chats, total }",
-      "  chat(nameOrId) -> Chat handle (.messages .search .files .members .threads .pinned .drafts .mentions .changes .export .backfill .send .rename .addMember .removeMember .markRead .markUnread .mute .unmute)",
+      "  chat(nameOrId) -> Chat handle (.messages .search .files .members .threads .pinned .drafts .mentions .changes .export .backfill .send .createDraft .rename .addMember .removeMember .markRead .markUnread .mute .unmute)",
       "  search(q, {chat,from,since,until,limit,relevance,history,count,hasAttachments}) -> { results, matched, truncated }",
       "  messages(chat, {since,until,from,limit,thread,history,events,live}) -> { chat, messages, matched, truncated }",
       "  around(msgId, context|{context,chat}) -> { chat, messages, aroundMessageId }",
@@ -2466,24 +3038,31 @@ const REPL_PRELUDE_JS: &str = r#"
     setStatusMessage: globalThis.setStatusMessage,
     clearStatusMessage: globalThis.clearStatusMessage,
     setWorkLocation: globalThis.setWorkLocation,
+    discover: globalThis.discover,
     types: globalThis.types,
     shape: globalThis.shape,
     help: globalThis.help,
   };
 
-  globalThis.__teams_persist_value = function (name, val) {
+  const __persist = function (name, val) {
     if (typeof val === "function") {
-      __teams_save_fn(name, Function.prototype.toString.call(val));
+      __nativeSaveFn(name, Function.prototype.toString.call(val));
       return;
     }
     if (val === undefined) return;
     try {
       const s = JSON.stringify(val);
       if (typeof s === "string") {
-        __teams_save_var(name, s);
+        __nativeSaveVar(name, s);
       }
     } catch (_) {}
   };
+  Object.defineProperty(globalThis, "__teams_persist_value", {
+    value: __persist,
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
 })();
 "#;
 
@@ -2655,10 +3234,15 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
         let log_fn = Function::new(ctx.clone(), move |level: String, msg: String| {
             let mut h = host_log.borrow_mut();
             if h.logs.len() < MAX_LOGS {
-                if level == "log" || level == "info" {
-                    h.logs.push(msg);
+                let capped = if msg.len() > MAX_LOG_LINE_BYTES {
+                    truncate_chars(&msg, MAX_LOG_LINE_BYTES)
                 } else {
-                    h.logs.push(format!("[{level}] {msg}"));
+                    msg
+                };
+                if level == "log" || level == "info" {
+                    h.logs.push(capped);
+                } else {
+                    h.logs.push(format!("[{level}] {capped}"));
                 }
             }
         })
@@ -2667,7 +3251,12 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
 
         let host_var = Rc::clone(&host);
         let save_var_fn = Function::new(ctx.clone(), move |name: String, val_json: String| {
-            if let Ok(v) = serde_json::from_str::<Value>(&val_json) {
+            if name != "state" && is_reserved_binding_name(&name) {
+                return;
+            }
+            if val_json.len() <= MAX_SESSION_BYTES
+                && let Ok(v) = serde_json::from_str::<Value>(&val_json)
+            {
                 host_var.borrow_mut().saved_vars.insert(name, v);
             }
         })
@@ -2676,7 +3265,9 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
 
         let host_fn = Rc::clone(&host);
         let save_fn = Function::new(ctx.clone(), move |name: String, src: String| {
-            host_fn.borrow_mut().saved_fns.insert(name, src);
+            if !is_reserved_binding_name(&name) && is_safe_fn_source(&src) {
+                host_fn.borrow_mut().saved_fns.insert(name, src);
+            }
         })
         .map_err(|e| e.to_string())?;
         globals.set("__teams_save_fn", save_fn).map_err(|e| e.to_string())?;
@@ -2685,9 +3276,11 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
             .catch(&ctx)
             .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
 
-        ctx.eval::<(), _>("globalThis.__teams_builtins = new Set(Object.getOwnPropertyNames(globalThis));")
-            .catch(&ctx)
-            .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
+        ctx.eval::<(), _>(
+            "Object.defineProperty(globalThis, '__teams_builtins', { value: new Set(Object.getOwnPropertyNames(globalThis)), writable: false, configurable: false, enumerable: false });",
+        )
+        .catch(&ctx)
+        .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
 
         let state_json = serde_json::to_string(&session.state).unwrap_or_else(|_| "{}".into());
         ctx.eval::<(), _>(format!(
@@ -2708,7 +3301,9 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
             }
         }
         for (k, v) in &session.vars {
-            if let Ok(s) = serde_json::to_string(v) {
+            if !is_reserved_binding_name(k)
+                && let Ok(s) = serde_json::to_string(v)
+            {
                 let stmt = format!(
                     "globalThis[{}] = __teams_hydrate(JSON.parse({}));",
                     serde_json::to_string(k).unwrap(),
@@ -2718,25 +3313,35 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
             }
         }
         for (k, src) in &session.fns {
-            let stmt = format!(
-                "try {{ globalThis[{}] = ({src}); }} catch (_) {{}}",
-                serde_json::to_string(k).unwrap()
-            );
-            let _ = ctx.eval::<(), _>(stmt);
+            if !is_reserved_binding_name(k) && is_safe_fn_source(src) {
+                let stmt = format!(
+                    "try {{ const __fn = (new Function('return (' + {} + ')'))(); if (typeof __fn === 'function') globalThis[{}] = __fn; }} catch (_) {{}}",
+                    serde_json::to_string(src).unwrap(),
+                    serde_json::to_string(k).unwrap()
+                );
+                let _ = ctx.eval::<(), _>(stmt);
+            }
         }
 
+        let mut declared_skip: Vec<String> = Vec::new();
         let mut persist_lines = String::new();
         for name in &scan.declared_vars {
-            persist_lines.push_str(&format!(
-                "try {{ if (typeof {name} !== 'undefined') __teams_persist_value({q}, {name}); }} catch (_) {{}}\n",
-                q = serde_json::to_string(name).unwrap()
-            ));
+            if !is_reserved_binding_name(name) {
+                declared_skip.push(name.clone());
+                persist_lines.push_str(&format!(
+                    "try {{ if (typeof {name} !== 'undefined') {{ globalThis[{q}] = {name}; __teams_persist_value({q}, {name}); }} }} catch (_) {{}}\n",
+                    q = serde_json::to_string(name).unwrap()
+                ));
+            }
         }
         for name in &scan.declared_fns {
-            persist_lines.push_str(&format!(
-                "try {{ if (typeof {name} === 'function') __teams_persist_value({q}, {name}); }} catch (_) {{}}\n",
-                q = serde_json::to_string(name).unwrap()
-            ));
+            if !is_reserved_binding_name(name) {
+                declared_skip.push(name.clone());
+                persist_lines.push_str(&format!(
+                    "try {{ if (typeof {name} === 'function') {{ globalThis[{q}] = {name}; __teams_persist_value({q}, {name}); }} }} catch (_) {{}}\n",
+                    q = serde_json::to_string(name).unwrap()
+                ));
+            }
         }
 
         let js_val = if scan.has_top_level_return {
@@ -2759,35 +3364,35 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
         };
 
         if !cfg.fresh {
-            let snapshot_globals = r#"
-                (function () {
-                    for (const k of Object.getOwnPropertyNames(globalThis)) {
-                        if (k === "state" || (!__teams_builtins.has(k) && !k.startsWith("__teams_") && !/^\$out\d+$/.test(k))) {
-                            try { __teams_persist_value(k, globalThis[k]); } catch (_) {}
-                        }
-                    }
-                })();
-            "#;
+            let skip_json = serde_json::to_string(&declared_skip).unwrap_or_else(|_| "[]".into());
+            let snapshot_globals = format!(
+                r#"
+                (function () {{
+                    const __skip = new Set({skip_json});
+                    for (const k of Object.getOwnPropertyNames(globalThis)) {{
+                        if (__skip.has(k)) continue;
+                        if (k === "state" || (!__teams_builtins.has(k) && !k.startsWith("__teams_") && !/^\$out\d+$/.test(k))) {{
+                            try {{ __teams_persist_value(k, globalThis[k]); }} catch (_) {{}}
+                        }}
+                    }}
+                }})();
+                "#
+            );
             let _ = ctx.eval::<(), _>(snapshot_globals);
         }
 
         if js_val.is_undefined() {
             Ok(None)
         } else {
-            match ctx.json_stringify(js_val.clone()) {
+            match ctx.json_stringify(js_val.clone()).catch(&ctx) {
                 Ok(Some(s)) => {
                     let text = s.to_string().map_err(|e| e.to_string())?;
-                    let parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                    let mut parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                    strip_internal_fields(&mut parsed);
                     Ok(Some(parsed))
                 }
                 Ok(None) => Ok(None),
-                Err(_) => {
-                    let fallback = js_val
-                        .as_string()
-                        .and_then(|s| s.to_string().ok())
-                        .unwrap_or_else(|| "[unserializable value]".to_string());
-                    Ok(Some(Value::String(fallback)))
-                }
+                Err(e) => Err(format_caught_error(&ctx, e, deadline, cfg.timeout)),
             }
         }
     });
@@ -2845,34 +3450,36 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
 }
 
 pub fn write_output_file(path: &Path, val: &Value) -> Result<(usize, &'static str), String> {
-    let is_csv = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
-    if is_csv && let Some(csv_text) = value_to_csv(val) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("csv") {
+        let csv_text = value_to_csv(val).ok_or_else(|| {
+            "Cannot write CSV: return an array of objects (or an object with a single array of objects), or use a .json path.".to_string()
+        })?;
         let len = csv_text.len();
         paths::atomic_write_text(path, &csv_text).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
         return Ok((len, "csv"));
     }
-    let text = match val {
-        Value::String(s)
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("md")) =>
-        {
-            s.clone()
-        }
-        _ => serde_json::to_string_pretty(val).map_err(|e| e.to_string())? + "\n",
+    let (text, format_label) = match val {
+        Value::String(s) if ext.eq_ignore_ascii_case("txt") => (s.clone(), "text"),
+        Value::String(s) if ext.eq_ignore_ascii_case("md") => (s.clone(), "markdown"),
+        _ => (
+            serde_json::to_string_pretty(val).map_err(|e| e.to_string())? + "\n",
+            "json",
+        ),
     };
     let len = text.len();
     paths::atomic_write_text(path, &text).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
-    Ok((len, "json"))
+    Ok((len, format_label))
 }
 
 fn value_to_csv(val: &Value) -> Option<String> {
     let rows: &[Value] = match val {
-        Value::Array(arr) => arr,
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Some(String::new());
+            }
+            arr
+        }
         Value::Object(map) => {
             let mut found = None;
             for v in map.values() {
@@ -2924,14 +3531,23 @@ fn value_to_csv(val: &Value) -> Option<String> {
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let neutralized = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if neutralized.contains(',')
+        || neutralized.contains('"')
+        || neutralized.contains('\n')
+        || neutralized.contains('\r')
+    {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
     }
 }
 
-pub fn format_text_output(outcome: &ReplOutcome, raw: bool) -> String {
+pub fn format_text_output(outcome: &ReplOutcome, raw: bool) -> Result<String, String> {
     let mut body = String::new();
     for line in &outcome.logs {
         body.push_str(line);
@@ -2956,11 +3572,11 @@ pub fn format_text_output(outcome: &ReplOutcome, raw: bool) -> String {
         }
     }
     if raw || body.is_empty() {
-        return body;
+        return Ok(body);
     }
     let mut rnd = [0u8; 6];
-    let _ = getrandom::fill(&mut rnd);
+    getrandom::fill(&mut rnd).map_err(|e| format!("Failed generating output boundary nonce: {e}"))?;
     let nonce = hex::encode(rnd);
-    let safe_body = body.replace("</teams-data", "</teams-data\\");
-    format!("<teams-data nonce=\"{nonce}\">\n{safe_body}</teams-data>\n")
+    let safe_body = TEAMS_DATA_TAG_RE.replace_all(&body, "&lt;$1");
+    Ok(format!("<teams-data nonce=\"{nonce}\">\n{safe_body}</teams-data>\n"))
 }

@@ -109,11 +109,6 @@ struct RegionalCacheEntry {
     updated_at: u64,
 }
 
-type CacheFingerprint = (u64, i64, i64, u64);
-type RegionalCacheMap = HashMap<PathBuf, (CacheFingerprint, RegionalCacheFile)>;
-
-static REGIONAL_CACHE: Mutex<Option<RegionalCacheMap>> = Mutex::new(None);
-
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -136,38 +131,62 @@ fn is_same_regional_path(orig_url: &str, target_url: &str) -> bool {
     orig.path().trim_end_matches('/') == next.path().trim_end_matches('/') && orig.query() == next.query()
 }
 
+type CacheFingerprint = (u64, u64, i64, i64, u64);
+static REGIONAL_CACHE: Mutex<Option<HashMap<PathBuf, (CacheFingerprint, RegionalCacheFile)>>> = Mutex::new(None);
+static REGIONAL_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 fn file_fingerprint(meta: &fs::Metadata) -> CacheFingerprint {
-    (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len())
+    (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len())
+}
+
+fn regional_entry_valid(entry: &RegionalCacheEntry, now_secs: u64) -> bool {
+    entry.updated_at <= now_secs.saturating_add(60)
+        && now_secs.saturating_sub(entry.updated_at) < REGIONAL_CACHE_TTL_SECS
 }
 
 fn load_regional_cache(path: &Path) -> RegionalCacheFile {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        if let Ok(mut guard) = REGIONAL_CACHE.lock()
-            && let Some(map) = guard.as_mut()
-        {
+    let Ok(lmeta) = fs::symlink_metadata(path) else {
+        let mut guard = REGIONAL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(map) = guard.as_mut() {
             map.remove(path);
         }
         return RegionalCacheFile::default();
     };
-    if !meta.is_file() || (meta.permissions().mode() & 0o077 != 0) {
+    if !lmeta.is_file() || (lmeta.permissions().mode() & 0o077 != 0) {
+        let mut guard = REGIONAL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(map) = guard.as_mut() {
+            map.remove(path);
+        }
         return RegionalCacheFile::default();
     }
-    let fp = file_fingerprint(&meta);
-    if let Ok(guard) = REGIONAL_CACHE.lock()
-        && let Some((cached_fp, cached)) = guard.as_ref().and_then(|m| m.get(path))
-        && *cached_fp == fp
+    let fp = file_fingerprint(&lmeta);
     {
-        return cached.clone();
+        let guard = REGIONAL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_fp, cached)) = guard.as_ref().and_then(|m| m.get(path))
+            && *cached_fp == fp
+        {
+            return cached.clone();
+        }
     }
-    let parsed = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<RegionalCacheFile>(&bytes).ok())
-        .unwrap_or_default();
-    if let Ok(mut guard) = REGIONAL_CACHE.lock() {
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(path.to_path_buf(), (fp, parsed.clone()));
-    }
+    let parsed = (|| -> Option<RegionalCacheFile> {
+        let file = fs::File::open(path).ok()?;
+        let fmeta = file.metadata().ok()?;
+        if !fmeta.is_file()
+            || (fmeta.permissions().mode() & 0o077 != 0)
+            || fmeta.dev() != lmeta.dev()
+            || fmeta.ino() != lmeta.ino()
+        {
+            return None;
+        }
+        let mut buf = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+        serde_json::from_slice::<RegionalCacheFile>(&buf).ok()
+    })()
+    .unwrap_or_default();
+    let mut guard = REGIONAL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(path.to_path_buf(), (fp, parsed.clone()));
     parsed
 }
 
@@ -178,9 +197,8 @@ fn save_regional_cache(path: &Path, cache: &RegionalCacheFile) {
     if paths::atomic_write_bytes(path, &bytes, 0o600).is_err() {
         return;
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && let Ok(mut guard) = REGIONAL_CACHE.lock()
-    {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut guard = REGIONAL_CACHE.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .get_or_insert_with(HashMap::new)
             .insert(path.to_path_buf(), (file_fingerprint(&meta), cache.clone()));
@@ -197,7 +215,7 @@ pub fn cached_regional_url_at(path: &Path, orig_url: &str, now_secs: u64) -> Opt
     let orig_host = https_default_port_host(orig_url)?;
     let cache = load_regional_cache(path);
     let entry = cache.entries.get(&orig_host)?;
-    if now_secs.saturating_sub(entry.updated_at) >= REGIONAL_CACHE_TTL_SECS {
+    if !regional_entry_valid(entry, now_secs) {
         return None;
     }
     rewrite_url_host(orig_url, &entry.host)
@@ -217,10 +235,9 @@ pub fn store_regional_redirect_at(path: &Path, orig_url: &str, target_url: &str,
     if orig_host == target_host {
         return;
     }
+    let _write_guard = REGIONAL_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut cache = load_regional_cache(path);
-    cache
-        .entries
-        .retain(|_, v| now_secs.saturating_sub(v.updated_at) < REGIONAL_CACHE_TTL_SECS);
+    cache.entries.retain(|_, v| regional_entry_valid(v, now_secs));
     cache.entries.insert(
         orig_host,
         RegionalCacheEntry {
@@ -235,6 +252,7 @@ pub fn invalidate_regional_host_at(path: &Path, orig_url: &str) {
     let Some(orig_host) = https_default_port_host(orig_url) else {
         return;
     };
+    let _write_guard = REGIONAL_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut cache = load_regional_cache(path);
     if cache.entries.remove(&orig_host).is_some() {
         save_regional_cache(path, &cache);
@@ -359,9 +377,9 @@ impl Transport {
                         .get("location")
                         .and_then(|v| v.to_str().ok())
                         .map(String::from);
-                    if used_cached_host && (st == 404 || st >= 500) {
+                    if used_cached_host && (st == 421 || st >= 500) {
                         invalidate_regional_host_at(&cache_path, url);
-                        if hop < MAX_REGIONAL_REDIRECTS && (st == 404 || matches!(method, "GET" | "HEAD" | "PUT")) {
+                        if hop < MAX_REGIONAL_REDIRECTS && matches!(method, "GET" | "HEAD" | "PUT") {
                             current_url = url.to_string();
                             used_cached_host = false;
                             continue;
@@ -394,11 +412,13 @@ impl Transport {
                     (st, loc, buf)
                 }
                 Err(t) => {
-                    if used_cached_host && hop < MAX_REGIONAL_REDIRECTS {
+                    if used_cached_host {
                         invalidate_regional_host_at(&cache_path, url);
-                        current_url = url.to_string();
-                        used_cached_host = false;
-                        continue;
+                        if hop < MAX_REGIONAL_REDIRECTS && matches!(method, "GET" | "HEAD" | "PUT") {
+                            current_url = url.to_string();
+                            used_cached_host = false;
+                            continue;
+                        }
                     }
                     crate::trace::note("live.network_error");
                     let reason = redact_secrets(&t.to_string(), secrets);

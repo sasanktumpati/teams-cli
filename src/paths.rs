@@ -174,7 +174,10 @@ fn random_suffix() -> io::Result<[u8; 6]> {
 }
 
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let rnd = random_suffix()?;
@@ -200,7 +203,10 @@ pub fn atomic_write_text(dest: &Path, text: &str) -> io::Result<()> {
 }
 
 pub fn atomic_copy_file(src: &Path, dest: &Path, mode: u32, prefix: &str) -> io::Result<u64> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let rnd = random_suffix()?;
     let tmp = parent.join(format!("{prefix}{}.{}.partial", std::process::id(), hex::encode(rnd)));

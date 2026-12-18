@@ -95,7 +95,7 @@ Commands
     Local only, off by default. Auto-detects agent markers/TTY; TEAMS_CLI_CALLER=agent|human overrides. Raw args may hold private text.
   teams repl [CODE_OR_FILE] [-e|--eval CODE] [-f|--file FILE] [--session NAME] [--fresh] [--reset] [--timeout DUR=30s] [--out PATH] [--full] [--types] [--dry-run] [--yes] [--raw] [--json]
     Sandboxed QuickJS code mode exposing all archive reads, live reads/files, and guarded writes. Variables, functions, `state`, and spilled `$outN` persist per session; wraps output in `<teams-data>` unless `--raw`/`--json`. Run `teams repl --types`, `types('Message')`, `shape(val)`, or `help('writes')`.
-  teams skill [get|list [--json]|install [--target T]... [--project] [--auto] [--replace] [--json]|refresh [--json]] (or `teams --skill`)
+  teams skill [get|list [--json]|install [--target T]... [--project] [--auto] [--copy] [--replace] [--json]|refresh [--json]] (or `teams --skill`)
   teams openapi [--port PORT] (print OpenAPI 3.1.0 JSON for the HTTP API; also served at GET /openapi.json)
   teams doctor [--json]
   teams daemon install [--interval SEC=60] [--port PORT] [--allow-writes] | uninstall | restart | status | logs [--lines N=50] [--follow] | run [--port PORT] [--interval SEC=60] [--no-sync] [--allow-writes] [--log-stderr]
@@ -108,4 +108,4 @@ Commands
   teams completions bash|zsh|fish|elvish|powershell
 
 Env
-  TEAMS_CLI_HOME, TEAMS_CLI_SOURCE, TEAMS_CLI_PORT, TEAMS_CLI_FULL_SYNC=1, TEAMS_CLI_NO_UPDATE_CHECK=1, TEAMS_CLI_AUTO_UPDATE=0|1, TEAMS_CLI_ENABLE_WRITES=1, TEAMS_CLI_WRITE_ALLOWLIST
+  TEAMS_CLI_HOME, TEAMS_CLI_SOURCE, TEAMS_CLI_PORT, TEAMS_CLI_REPL_SESSION, TEAMS_CLI_FULL_SYNC=1, TEAMS_CLI_NO_UPDATE_CHECK=1, TEAMS_CLI_AUTO_UPDATE=0|1, TEAMS_CLI_ENABLE_WRITES=1, TEAMS_CLI_WRITE_ALLOWLIST

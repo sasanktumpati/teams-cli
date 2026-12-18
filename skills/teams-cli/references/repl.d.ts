@@ -3,14 +3,20 @@ type ChatRef = string | ChatHandle | { id: string };
 
 interface Chat {
   id: string;
-  name: string;
+  name: string | null;
   kind: "chat" | "channel" | "meeting" | "team" | "community" | "system" | string;
   topic: string | null;
   teamId: string | null;
   messageCount: number;
   lastActivity: string | null;
   lastActivityMs: number | null;
-  otherMatches?: Chat[];
+  otherMatches?: ChatMatch[];
+}
+
+interface ChatMatch {
+  id: string;
+  name: string | null;
+  kind: string;
 }
 
 interface ChatHandle extends Chat {
@@ -43,8 +49,8 @@ interface Message {
   isReply: boolean;
   time: string | null;
   timeMs: number | null;
-  sender: string;
-  senderId: string;
+  sender: string | null;
+  senderId: string | null;
   kind: string;
   text: string;
   subject: string | null;
@@ -60,23 +66,23 @@ interface Message {
 }
 
 interface SearchResult extends Message {
-  chatName: string;
-  chatKind: string;
+  chatName: string | null;
+  chatKind: string | null;
   snippet: string | null;
 }
 
 interface Attachment {
   kind: "file" | "image" | "link" | string;
-  name: string;
+  name: string | null;
   type: string | null;
   url: string | null;
   time: string | null;
   timeMs: number | null;
-  sender: string;
-  senderId: string;
+  sender: string | null;
+  senderId: string | null;
   chatId: string;
-  chatName: string;
-  chatKind: string;
+  chatName: string | null;
+  chatKind: string | null;
   messageId: string;
   threadId: string | null;
   messageDeleted: boolean;
@@ -86,7 +92,7 @@ interface Attachment {
 
 interface Person {
   id: string;
-  name: string;
+  name: string | null;
   email: string | null;
   jobTitle: string | null;
   department: string | null;
@@ -105,7 +111,7 @@ interface PersonDetail {
 
 interface Member {
   id: string;
-  name: string;
+  name: string | null;
   email: string | null;
   jobTitle: string | null;
   department: string | null;
@@ -117,8 +123,8 @@ interface Member {
 interface ThreadSummary {
   threadId: string;
   subject: string | null;
-  sender: string;
-  senderId: string;
+  sender: string | null;
+  senderId: string | null;
   preview: string;
   startedAt: string | null;
   startedAtMs: number | null;
@@ -134,20 +140,20 @@ interface ThreadSummary {
 interface Mention {
   messageId: string;
   chatId: string;
-  chatName: string;
-  chatKind: string;
+  chatName: string | null;
+  chatKind: string | null;
   threadId: string | null;
   time: string | null;
   timeMs: number | null;
-  sender: string;
-  senderId: string;
+  sender: string | null;
+  senderId: string | null;
   text: string;
   isRead: boolean | null;
 }
 
 interface Change extends Message {
-  chatName: string;
-  chatKind: string;
+  chatName: string | null;
+  chatKind: string | null;
   history: Array<Record<string, unknown>>;
 }
 
@@ -161,8 +167,8 @@ interface CallRecord {
   direction: string | null;
   callType: string | null;
   state: string | null;
-  originator: string | null;
-  target: string | null;
+  originator: Record<string, unknown> | null;
+  target: Record<string, unknown> | null;
   participants: Array<Record<string, unknown>>;
   chatId: string | null;
   chatName: string | null;
@@ -170,7 +176,7 @@ interface CallRecord {
 
 interface Meeting {
   id: string;
-  subject: string;
+  subject: string | null;
   start: string | null;
   startMs: number | null;
   end: string | null;
@@ -214,8 +220,8 @@ interface InboxAwaitingReply {
 }
 
 interface InboxResponse {
-  me: { id: string | null; name: string };
-  since: string;
+  me: { id: string | null; name: string | null } | null;
+  since: string | null;
   unreadChats: InboxUnreadChat[];
   awaitingReply: InboxAwaitingReply[];
   mentions: Mention[];
@@ -229,8 +235,8 @@ interface InboxResponse {
 }
 
 interface DigestResponse {
-  since: string;
-  me: { id: string | null; name: string };
+  since: string | null;
+  me: { id: string | null; name: string | null } | null;
   counts: Record<string, number>;
   unreadChats: InboxUnreadChat[];
   awaitingReply: InboxAwaitingReply[];
@@ -268,6 +274,20 @@ interface AuthStatus {
   error?: string;
 }
 
+interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  summary: string;
+  hint: string | null;
+}
+
+interface DoctorResponse {
+  ok: boolean;
+  version: string;
+  schemaVersion: number;
+  checks: DoctorCheck[];
+}
+
 interface ChatsResponse {
   chats: Chat[];
   total: number;
@@ -279,21 +299,22 @@ interface MessagesResponse {
   matched: number;
   truncated: boolean;
   aroundMessageId?: string;
-  otherMatches?: Chat[];
+  otherMatches?: ChatMatch[];
 }
 
 interface SearchResponse {
   query: string | null;
   chat: Chat | null;
-  senders: Array<Record<string, unknown>>;
-  results: SearchResult[];
+  senders: Array<Record<string, unknown>> | null;
+  results?: SearchResult[];
   matched: number;
-  truncated: boolean;
+  truncated?: boolean;
+  countOnly?: boolean;
 }
 
 interface FilesResponse {
   chat: Chat | null;
-  senders: Array<Record<string, unknown>>;
+  senders: Array<Record<string, unknown>> | null;
   attachments: Attachment[];
   matched: number;
   truncated: boolean;
@@ -303,6 +324,7 @@ interface MembersResponse {
   chat: Chat;
   members: Member[];
   total: number;
+  otherMatches?: ChatMatch[];
 }
 
 interface ThreadsResponse {
@@ -310,6 +332,7 @@ interface ThreadsResponse {
   threads: ThreadSummary[];
   matched: number;
   truncated: boolean;
+  otherMatches?: ChatMatch[];
 }
 
 interface PeopleResponse {
@@ -317,7 +340,7 @@ interface PeopleResponse {
 }
 
 interface MentionsResponse {
-  me: { id: string | null; name: string };
+  me: string | null;
   chat: Chat | null;
   mentions: Mention[];
   matched: number;
@@ -377,10 +400,12 @@ interface RemindersResponse {
 
 interface PresenceResponse {
   ok: boolean;
-  self?: boolean;
+  self: boolean;
   availability?: string;
   activity?: string;
-  people?: Array<{
+  lastActiveTime?: string | null;
+  deviceType?: string | null;
+  presence?: Array<{
     mri: string;
     name: string;
     availability: string;
@@ -390,7 +415,7 @@ interface PresenceResponse {
 }
 
 interface FetchFileResponse {
-  dryRun: boolean;
+  dryRun?: boolean;
   path: string;
   sizeBytes?: number;
   contentType?: string;
@@ -517,6 +542,7 @@ interface ExportChatOpts {
   sender?: string;
   thread?: string;
   events?: boolean;
+  includeEvents?: boolean;
   history?: boolean;
 }
 
@@ -602,6 +628,7 @@ interface ForwardOpts {
   comment?: string;
   markdown?: boolean;
   html?: boolean;
+  format?: "plain" | "markdown" | "html";
   idempotencyKey?: string;
   dryRun?: boolean;
 }
@@ -617,7 +644,7 @@ declare function message(msgId: string, opts?: { chat?: ChatRef; live?: boolean 
 declare function search(query?: string | SearchOpts, opts?: SearchOpts): SearchResponse;
 declare function threads(chat: ChatRef, opts?: ThreadsOpts): ThreadsResponse;
 declare function members(chat: ChatRef, opts?: { live?: boolean }): MembersResponse;
-declare function people(query?: string | { query?: string; limit?: number; bots?: boolean }, opts?: { limit?: number; bots?: boolean }): PeopleResponse;
+declare function people(query?: string | { query?: string; limit?: number; bots?: boolean; includeBots?: boolean }, opts?: { limit?: number; bots?: boolean; includeBots?: boolean }): PeopleResponse;
 declare function person(nameOrEmail: string, opts?: { limit?: number }): PersonDetail;
 declare function files(opts?: string | FilesOpts): FilesResponse;
 declare function mentions(opts?: MentionsOpts): MentionsResponse;
@@ -629,9 +656,9 @@ declare function saved(opts?: { includeUnsaved?: boolean; limit?: number }): Sav
 declare function pinned(opts?: string | { chat?: ChatRef; limit?: number }): PinnedResponse;
 declare function drafts(opts?: string | { chat?: ChatRef; scheduled?: boolean; scheduledOnly?: boolean; limit?: number }): DraftsResponse;
 declare function reminders(opts?: { limit?: number }): RemindersResponse;
-declare function records(source?: string, opts?: { key?: string; since?: TimeSpec; allVersions?: boolean; limit?: number }): Record<string, unknown>;
+declare function records(source?: string | { source?: string; key?: string; since?: TimeSpec; allVersions?: boolean; limit?: number }, opts?: { key?: string; since?: TimeSpec; allVersions?: boolean; limit?: number }): Record<string, unknown>;
 declare function exportChat(chat: ChatRef, opts?: ExportChatOpts): string;
-declare function doctor(): { healthy: boolean; checks: Array<{ name: string; status: string; detail: string }> };
+declare function doctor(): DoctorResponse;
 declare function stats(opts?: { since?: string; errors?: boolean; raw?: boolean }): Record<string, unknown>;
 declare function authStatus(): AuthStatus;
 declare function liveStatus(): Record<string, unknown>;
@@ -670,6 +697,7 @@ declare function setStatusMessage(text: string, opts?: { for?: TimeSpec; dryRun?
 declare function clearStatusMessage(opts?: { dryRun?: boolean }): WriteResponse;
 declare function setWorkLocation(location: "office" | "remote" | "time-off" | "clear", opts?: { for?: TimeSpec; dryRun?: boolean }): WriteResponse;
 
+declare function discover(query?: string): { items: Array<{ name: string; kind: string; signature: string }> };
 declare function types(name?: string): string;
 declare function shape(val: unknown, maxDepth?: number): unknown;
 declare function help(topic?: string): string;

@@ -239,6 +239,7 @@ fn route_archive(
                 let static_code: &'static str = match kind.as_str() {
                     "sync_busy" => "sync_busy",
                     "no_syncer" => "no_syncer",
+                    "sync_cancelled" => "sync_cancelled",
                     _ => "sync_error",
                 };
                 Err(LiveError::new(kind_enum, static_code, msg))
@@ -688,6 +689,7 @@ fn handle_sse_events(
 #[allow(clippy::too_many_arguments)]
 fn handle(
     mut req: HttpRequest,
+    bound_port: Option<u16>,
     pool: &Arc<ReadConnPool>,
     syncer: Option<&Arc<SyncCoordinator>>,
     token: &ApiToken,
@@ -710,11 +712,7 @@ fn handle(
     }
 
     if path == "/openapi.json" && matches!(method.as_str(), "GET" | "HEAD") {
-        let host_port = req
-            .first_header("Host")
-            .and_then(|h| h.rsplit_once(':'))
-            .and_then(|(_, p)| p.parse::<u16>().ok());
-        send_json(req, 200, &crate::openapi::spec(host_port));
+        send_json(req, 200, &crate::openapi::spec(bound_port));
         return;
     }
 
@@ -917,9 +915,11 @@ fn spawn_http_worker(
                 let Some(stream) = stream else {
                     break;
                 };
+                let bound_port = stream.local_addr().ok().map(|a| a.port());
                 if let Ok(Some(req)) = http::read_request_head(stream) {
                     handle(
                         req,
+                        bound_port,
                         &pool,
                         syncer.as_ref(),
                         &token,

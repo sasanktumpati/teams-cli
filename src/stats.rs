@@ -148,7 +148,11 @@ impl Invocation {
             cmd = sub;
         }
         let command = if names.is_empty() {
-            "teams".to_string()
+            if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() == Some("--skill") {
+                "skill".to_string()
+            } else {
+                "teams".to_string()
+            }
         } else {
             names.join(" ")
         };

@@ -74,6 +74,31 @@ fn get_op(operation_id: &str, tag: &str, summary: &str, params: Vec<Value>, resp
     })
 }
 
+fn idempotency_header() -> Value {
+    json!({
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Optional client-generated idempotency key to prevent duplicate writes on retry",
+        "schema": { "type": "string" }
+    })
+}
+
+fn post_op_with_params(
+    operation_id: &str,
+    tag: &str,
+    summary: &str,
+    body_schema: Option<Value>,
+    response_schema: Value,
+    params: Vec<Value>,
+) -> Value {
+    let mut op = post_op(operation_id, tag, summary, body_schema, response_schema);
+    if !params.is_empty() {
+        op["parameters"] = Value::Array(params);
+    }
+    op
+}
+
 fn post_op(operation_id: &str, tag: &str, summary: &str, body_schema: Option<Value>, response_schema: Value) -> Value {
     let mut op = Map::new();
     op.insert("operationId".into(), json!(operation_id));
@@ -175,6 +200,18 @@ fn components_schemas() -> Value {
         }),
     );
     add(
+        "ChatMatch",
+        json!({
+            "type": "object",
+            "required": ["id", "kind"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": ["string", "null"] },
+                "kind": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "Reaction",
         json!({
             "type": "object",
@@ -200,7 +237,7 @@ fn components_schemas() -> Value {
         "Message",
         json!({
             "type": "object",
-            "required": ["id", "chatId", "isReply", "sender", "senderId", "kind", "text", "edited", "deleted", "reactions", "attachments"],
+            "required": ["id", "chatId", "isReply", "kind", "text", "edited", "deleted", "reactions", "attachments"],
             "properties": {
                 "id": { "type": "string" },
                 "chatId": { "type": "string" },
@@ -208,8 +245,8 @@ fn components_schemas() -> Value {
                 "isReply": { "type": "boolean" },
                 "time": { "type": ["string", "null"] },
                 "timeMs": { "type": ["integer", "null"] },
-                "sender": { "type": "string" },
-                "senderId": { "type": "string" },
+                "sender": { "type": ["string", "null"] },
+                "senderId": { "type": ["string", "null"] },
                 "kind": { "type": "string" },
                 "text": { "type": "string" },
                 "subject": { "type": ["string", "null"] },
@@ -232,19 +269,19 @@ fn components_schemas() -> Value {
         "Attachment",
         json!({
             "type": "object",
-            "required": ["kind", "name", "chatId", "messageId"],
+            "required": ["kind", "chatId", "messageId"],
             "properties": {
                 "kind": { "type": "string", "enum": ["file", "image", "link"] },
-                "name": { "type": "string" },
+                "name": { "type": ["string", "null"] },
                 "type": { "type": ["string", "null"] },
                 "url": { "type": ["string", "null"] },
                 "time": { "type": ["string", "null"] },
                 "timeMs": { "type": ["integer", "null"] },
-                "sender": { "type": "string" },
-                "senderId": { "type": "string" },
+                "sender": { "type": ["string", "null"] },
+                "senderId": { "type": ["string", "null"] },
                 "chatId": { "type": "string" },
-                "chatName": { "type": "string" },
-                "chatKind": { "type": "string" },
+                "chatName": { "type": ["string", "null"] },
+                "chatKind": { "type": ["string", "null"] },
                 "messageId": { "type": "string" },
                 "threadId": { "type": ["string", "null"] },
                 "messageDeleted": { "type": "boolean" },
@@ -257,10 +294,10 @@ fn components_schemas() -> Value {
         "Person",
         json!({
             "type": "object",
-            "required": ["id", "name", "messagesInArchive"],
+            "required": ["id", "messagesInArchive"],
             "properties": {
                 "id": { "type": "string" },
-                "name": { "type": "string" },
+                "name": { "type": ["string", "null"] },
                 "email": { "type": ["string", "null"] },
                 "jobTitle": { "type": ["string", "null"] },
                 "department": { "type": ["string", "null"] },
@@ -273,10 +310,10 @@ fn components_schemas() -> Value {
         "Member",
         json!({
             "type": "object",
-            "required": ["id", "name", "messagesInChat"],
+            "required": ["id", "messagesInChat"],
             "properties": {
                 "id": { "type": "string" },
-                "name": { "type": "string" },
+                "name": { "type": ["string", "null"] },
                 "email": { "type": ["string", "null"] },
                 "jobTitle": { "type": ["string", "null"] },
                 "department": { "type": ["string", "null"] },
@@ -290,12 +327,12 @@ fn components_schemas() -> Value {
         "ThreadSummary",
         json!({
             "type": "object",
-            "required": ["threadId", "sender", "replyCount", "messageCount"],
+            "required": ["threadId", "replyCount", "messageCount"],
             "properties": {
                 "threadId": { "type": "string" },
                 "subject": { "type": ["string", "null"] },
-                "sender": { "type": "string" },
-                "senderId": { "type": "string" },
+                "sender": { "type": ["string", "null"] },
+                "senderId": { "type": ["string", "null"] },
                 "preview": { "type": "string" },
                 "startedAt": { "type": ["string", "null"] },
                 "startedAtMs": { "type": ["integer", "null"] },
@@ -313,17 +350,17 @@ fn components_schemas() -> Value {
         "Mention",
         json!({
             "type": "object",
-            "required": ["messageId", "chatId", "chatName", "sender", "text"],
+            "required": ["messageId", "chatId", "text"],
             "properties": {
                 "messageId": { "type": "string" },
                 "chatId": { "type": "string" },
-                "chatName": { "type": "string" },
-                "chatKind": { "type": "string" },
+                "chatName": { "type": ["string", "null"] },
+                "chatKind": { "type": ["string", "null"] },
                 "threadId": { "type": ["string", "null"] },
                 "time": { "type": ["string", "null"] },
                 "timeMs": { "type": ["integer", "null"] },
-                "sender": { "type": "string" },
-                "senderId": { "type": "string" },
+                "sender": { "type": ["string", "null"] },
+                "senderId": { "type": ["string", "null"] },
                 "text": { "type": "string" },
                 "isRead": { "type": ["boolean", "null"] }
             }
@@ -343,8 +380,8 @@ fn components_schemas() -> Value {
                 "direction": { "type": ["string", "null"] },
                 "callType": { "type": ["string", "null"] },
                 "state": { "type": ["string", "null"] },
-                "originator": { "type": ["string", "null"] },
-                "target": { "type": ["string", "null"] },
+                "originator": { "type": ["object", "null"] },
+                "target": { "type": ["object", "null"] },
                 "participants": { "type": "array", "items": { "type": "object" } },
                 "chatId": { "type": ["string", "null"] },
                 "chatName": { "type": ["string", "null"] }
@@ -357,7 +394,7 @@ fn components_schemas() -> Value {
             "type": "object",
             "properties": {
                 "id": { "type": "string" },
-                "subject": { "type": "string" },
+                "subject": { "type": ["string", "null"] },
                 "start": { "type": ["string", "null"] },
                 "startMs": { "type": ["integer", "null"] },
                 "end": { "type": ["string", "null"] },
@@ -421,7 +458,8 @@ fn components_schemas() -> Value {
             "properties": {
                 "chat": ref_schema("Chat"),
                 "members": { "type": "array", "items": ref_schema("Member") },
-                "total": { "type": "integer" }
+                "total": { "type": "integer" },
+                "otherMatches": { "type": "array", "items": ref_schema("ChatMatch") }
             }
         }),
     );
@@ -436,7 +474,7 @@ fn components_schemas() -> Value {
                 "matched": { "type": "integer" },
                 "truncated": { "type": "boolean" },
                 "aroundMessageId": { "type": ["string", "null"] },
-                "otherMatches": { "type": "array", "items": ref_schema("Chat") }
+                "otherMatches": { "type": "array", "items": ref_schema("ChatMatch") }
             }
         }),
     );
@@ -460,7 +498,8 @@ fn components_schemas() -> Value {
                 "chat": ref_schema("Chat"),
                 "threads": { "type": "array", "items": ref_schema("ThreadSummary") },
                 "matched": { "type": "integer" },
-                "truncated": { "type": "boolean" }
+                "truncated": { "type": "boolean" },
+                "otherMatches": { "type": "array", "items": ref_schema("ChatMatch") }
             }
         }),
     );
@@ -468,14 +507,15 @@ fn components_schemas() -> Value {
         "SearchResponse",
         json!({
             "type": "object",
-            "required": ["results", "matched", "truncated"],
+            "required": ["matched"],
             "properties": {
                 "query": { "type": ["string", "null"] },
                 "chat": { "oneOf": [ref_schema("Chat"), { "type": "null" }] },
-                "senders": { "type": "array", "items": { "type": "object" } },
+                "senders": { "oneOf": [{ "type": "array", "items": { "type": "object" } }, { "type": "null" }] },
                 "results": { "type": "array", "items": ref_schema("Message") },
                 "matched": { "type": "integer" },
-                "truncated": { "type": "boolean" }
+                "truncated": { "type": "boolean" },
+                "countOnly": { "type": "boolean" }
             }
         }),
     );
@@ -486,7 +526,7 @@ fn components_schemas() -> Value {
             "required": ["attachments", "matched", "truncated"],
             "properties": {
                 "chat": { "oneOf": [ref_schema("Chat"), { "type": "null" }] },
-                "senders": { "type": "array", "items": { "type": "object" } },
+                "senders": { "oneOf": [{ "type": "array", "items": { "type": "object" } }, { "type": "null" }] },
                 "attachments": { "type": "array", "items": ref_schema("Attachment") },
                 "matched": { "type": "integer" },
                 "truncated": { "type": "boolean" }
@@ -537,8 +577,8 @@ fn components_schemas() -> Value {
             "type": "object",
             "required": ["me", "since", "unreadChats", "awaitingReply", "mentions", "unreadActivities", "counts"],
             "properties": {
-                "me": { "type": "object", "properties": { "id": { "type": ["string", "null"] }, "name": { "type": "string" } } },
-                "since": { "type": "string" },
+                "me": { "type": ["object", "null"], "properties": { "id": { "type": ["string", "null"] }, "name": { "type": ["string", "null"] } } },
+                "since": { "type": ["string", "null"] },
                 "unreadChats": { "type": "array", "items": { "type": "object" } },
                 "awaitingReply": { "type": "array", "items": { "type": "object" } },
                 "mentions": { "type": "array", "items": ref_schema("Mention") },
@@ -561,8 +601,8 @@ fn components_schemas() -> Value {
             "type": "object",
             "required": ["since", "me", "counts", "unreadChats", "awaitingReply", "mentions", "changes", "missedCalls", "meetings", "recaps"],
             "properties": {
-                "since": { "type": "string" },
-                "me": { "type": "object" },
+                "since": { "type": ["string", "null"] },
+                "me": { "type": ["object", "null"] },
                 "counts": { "type": "object" },
                 "unreadChats": { "type": "array", "items": { "type": "object" } },
                 "awaitingReply": { "type": "array", "items": { "type": "object" } },
@@ -581,7 +621,7 @@ fn components_schemas() -> Value {
             "type": "object",
             "required": ["mentions", "matched", "truncated"],
             "properties": {
-                "me": { "type": "object" },
+                "me": { "type": ["string", "null"] },
                 "chat": { "oneOf": [ref_schema("Chat"), { "type": "null" }] },
                 "mentions": { "type": "array", "items": ref_schema("Mention") },
                 "matched": { "type": "integer" },
@@ -657,7 +697,7 @@ fn components_schemas() -> Value {
             "properties": {
                 "target": { "type": "string", "description": "Chat name, person name/email, or conversation ID" },
                 "text": { "type": "string" },
-                "format": { "type": "string", "enum": ["plain", "markdown", "html"] },
+                "format": { "type": "string", "enum": ["plain", "markdown"] },
                 "replyTo": { "type": "string" },
                 "quote": { "type": "string" },
                 "subject": { "type": "string" },
@@ -680,7 +720,7 @@ fn components_schemas() -> Value {
                 "chat": { "type": "string" },
                 "messageId": { "type": "string" },
                 "text": { "type": "string" },
-                "format": { "type": "string", "enum": ["plain", "markdown", "html"] },
+                "format": { "type": "string", "enum": ["plain", "markdown"] },
                 "dryRun": { "type": "boolean" }
             }
         }),
@@ -733,7 +773,7 @@ fn components_schemas() -> Value {
                 "messageId": { "type": "string" },
                 "toChat": { "type": "string" },
                 "comment": { "type": "string" },
-                "format": { "type": "string", "enum": ["plain", "markdown", "html"] },
+                "format": { "type": "string", "enum": ["plain", "markdown"] },
                 "dryRun": { "type": "boolean" }
             }
         }),
@@ -746,7 +786,7 @@ fn components_schemas() -> Value {
             "properties": {
                 "target": { "type": "string" },
                 "text": { "type": "string" },
-                "format": { "type": "string", "enum": ["plain", "markdown", "html"] },
+                "format": { "type": "string", "enum": ["plain", "markdown"] },
                 "replyTo": { "type": "string" },
                 "subject": { "type": "string" },
                 "importance": { "type": "string", "enum": ["normal", "high", "urgent"] },
@@ -765,7 +805,7 @@ fn components_schemas() -> Value {
                 "draftId": { "type": "string" },
                 "target": { "type": "string" },
                 "text": { "type": "string" },
-                "format": { "type": "string", "enum": ["plain", "markdown", "html"] },
+                "format": { "type": "string", "enum": ["plain", "markdown"] },
                 "replyTo": { "type": "string" },
                 "subject": { "type": "string" },
                 "importance": { "type": "string", "enum": ["normal", "high", "urgent"] },
@@ -1090,6 +1130,62 @@ pub fn spec(port: Option<u16>) -> Value {
         }),
     );
     paths_obj.insert(
+        "/v1/attachments".into(),
+        json!({
+            "get": {
+                "operationId": "files.listAttachments",
+                "tags": ["files"],
+                "summary": "Alias for GET /v1/files",
+                "deprecated": true,
+                "parameters": [
+                    q_str("query", "Filter by filename or URL fragment", false),
+                    q_str("chat", "Limit to one chat", false),
+                    q_str("sender", "Limit to one sender", false),
+                    q_enum("kind", "Filter by attachment kind", &["file", "image", "link"]),
+                    q_str("type", "Filter by file extension (e.g. pdf, xlsx)", false),
+                    q_str("since", "Only items at or after this time", false),
+                    q_str("until", "Only items before this time", false),
+                    q_int("limit", "Maximum attachments (0 = all)", 50),
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Success",
+                        "content": {
+                            "application/json": { "schema": ref_schema("FilesResponse") }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    paths_obj.insert(
+        "/v1/events".into(),
+        json!({
+            "get": {
+                "operationId": "archive.events",
+                "tags": ["archive"],
+                "summary": "Server-Sent Events stream of new, edited, and deleted messages",
+                "parameters": [
+                    q_str("chat", "Limit to one chat", false),
+                    q_str("since", "Replay events starting at this time", false),
+                    q_bool("mentionsOnly", "Only emit messages mentioning you"),
+                    q_bool("includeEvents", "Include system events"),
+                    q_int("pollMs", "Poll interval in milliseconds", 1500),
+                    q_int("maxEvents", "Close stream after emitting this many events", 0),
+                    q_bool("once", "Emit currently available events and close"),
+                ],
+                "responses": {
+                    "200": {
+                        "description": "SSE event stream",
+                        "content": {
+                            "text/event-stream": { "schema": { "type": "string" } }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    paths_obj.insert(
         "/v1/changes".into(),
         json!({
             "get": get_op(
@@ -1317,7 +1413,7 @@ pub fn spec(port: Option<u16>) -> Value {
     paths_obj.insert(
         "/v1/live/messages/send".into(),
         json!({
-            "post": post_op("messages.send", "messages", "Send a Teams message (supports dryRun: true preview)", Some(ref_schema("SendMessageBody")), ref_schema("WriteResponse"))
+            "post": post_op_with_params("messages.send", "messages", "Send a Teams message (supports dryRun: true preview)", Some(ref_schema("SendMessageBody")), ref_schema("WriteResponse"), vec![idempotency_header()])
         }),
     );
     paths_obj.insert(
@@ -1335,7 +1431,7 @@ pub fn spec(port: Option<u16>) -> Value {
     paths_obj.insert(
         "/v1/live/messages/forward".into(),
         json!({
-            "post": post_op("messages.forward", "messages", "Forward a message to another chat", Some(ref_schema("ForwardMessageBody")), ref_schema("WriteResponse"))
+            "post": post_op_with_params("messages.forward", "messages", "Forward a message to another chat", Some(ref_schema("ForwardMessageBody")), ref_schema("WriteResponse"), vec![idempotency_header()])
         }),
     );
     paths_obj.insert(
@@ -1389,13 +1485,13 @@ pub fn spec(port: Option<u16>) -> Value {
     paths_obj.insert(
         "/v1/live/drafts/create".into(),
         json!({
-            "post": post_op("drafts.create", "drafts", "Create a draft or scheduled message", Some(ref_schema("DraftCreateBody")), ref_schema("WriteResponse"))
+            "post": post_op_with_params("drafts.create", "drafts", "Create a draft or scheduled message", Some(ref_schema("DraftCreateBody")), ref_schema("WriteResponse"), vec![idempotency_header()])
         }),
     );
     paths_obj.insert(
         "/v1/live/drafts/update".into(),
         json!({
-            "post": post_op("drafts.update", "drafts", "Update an existing draft", Some(ref_schema("DraftUpdateBody")), ref_schema("WriteResponse"))
+            "post": post_op_with_params("drafts.update", "drafts", "Update an existing draft", Some(ref_schema("DraftUpdateBody")), ref_schema("WriteResponse"), vec![idempotency_header()])
         }),
     );
     paths_obj.insert(
