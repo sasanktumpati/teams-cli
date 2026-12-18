@@ -359,7 +359,7 @@ fn update_notice_modes_respect_json_and_machine_commands() {
     use clap::Parser;
     use teams_cli::cli::{Cli, UpdateNoticeMode};
 
-    let mode = |args: &[&str]| Cli::parse_from(args).command.update_notice_mode();
+    let mode = |args: &[&str]| Cli::parse_from(args).command.unwrap().update_notice_mode();
     assert_eq!(mode(&["teams", "inbox"]), UpdateNoticeMode::Full);
     assert_eq!(mode(&["teams", "inbox", "--json"]), UpdateNoticeMode::None);
     assert_eq!(mode(&["teams", "status"]), UpdateNoticeMode::CheckOnly);
@@ -446,6 +446,22 @@ fn background_auto_update_installs_newer_releases_and_respects_guardrails() {
     });
 
     let td = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("TEAMS_CLI_HOME");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
+    struct HomeGuard(Option<std::ffi::OsString>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("TEAMS_CLI_HOME", v),
+                    None => std::env::remove_var("TEAMS_CLI_HOME"),
+                }
+            }
+        }
+    }
+    let _home_guard = HomeGuard(prev_home);
     let cache_path = td.path().join("update-check.json");
     let lock_path = td.path().join("update.lock");
     let bin_path = td.path().join("teams");

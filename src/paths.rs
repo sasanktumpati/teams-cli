@@ -92,8 +92,20 @@ pub fn update_lock_path() -> PathBuf {
     home().join("update.lock")
 }
 
+pub(crate) fn regional_endpoints_path_ro() -> PathBuf {
+    home_path().join("regional-endpoints.json")
+}
+
+pub fn regional_endpoints_path() -> PathBuf {
+    home().join("regional-endpoints.json")
+}
+
 pub fn backups_dir() -> PathBuf {
     ensure_private_dir_once(home().join("backups"))
+}
+
+pub fn repl_dir() -> PathBuf {
+    ensure_private_dir_once(home().join("repl"))
 }
 
 pub fn log_dir() -> PathBuf {

@@ -22,6 +22,8 @@ use crate::live::session;
 use crate::paths;
 use crate::query::resolve::{self, Strictness};
 use crate::query::{api, export, views};
+use crate::repl;
+use crate::skill;
 use crate::storage::{archive, backups, migrations};
 use crate::timeutil::{iso, short};
 use crate::update;
@@ -60,6 +62,112 @@ impl WriteConfirmArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct ReplArgs {
+    #[arg(
+        value_name = "CODE_OR_FILE",
+        help = "Inline JavaScript code or path to a .js file (reads stdin if omitted)"
+    )]
+    pub code: Option<String>,
+    #[arg(
+        short = 'e',
+        long = "eval",
+        value_name = "CODE",
+        help = "Inline JavaScript code to evaluate"
+    )]
+    pub eval: Option<String>,
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "FILE",
+        help = "JavaScript file to evaluate"
+    )]
+    pub file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "Persistent session name (default: $TEAMS_CLI_REPL_SESSION or \"default\")"
+    )]
+    pub session: Option<String>,
+    #[arg(
+        long,
+        help = "Run in a one-shot isolated scope without reading or writing session state"
+    )]
+    pub fresh: bool,
+    #[arg(long, help = "Clear saved session variables, functions, and $outN (keeps state)")]
+    pub reset: bool,
+    #[arg(
+        long,
+        default_value = "30s",
+        value_name = "DUR",
+        help = "Script timeout (e.g. 30s, 2m, 500ms; max 5m)"
+    )]
+    pub timeout: String,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Write full un-spilled return value to a .json or .csv file"
+    )]
+    pub out: Option<PathBuf>,
+    #[arg(long, help = "Disable auto-spilling large outputs to $outN")]
+    pub full: bool,
+    #[arg(long, help = "Print the TypeScript API & object definitions (repl.d.ts) and exit")]
+    pub types: bool,
+    #[arg(long, help = "Preview all live writes inside REPL without executing")]
+    pub dry_run: bool,
+    #[arg(
+        long,
+        help = "Allow high-impact live writes inside REPL (still requires TEAMS_CLI_ENABLE_WRITES=1)"
+    )]
+    pub yes: bool,
+    #[arg(long, help = "Omit <teams-data> wrapper tags around output")]
+    pub raw: bool,
+    #[arg(long, help = "Output structured JSON envelope")]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SearchArgs {
+    #[arg(help = "Search words, \"exact phrase\", OR, NOT, or -exclude (optional when filters are set)")]
+    pub query: Vec<String>,
+    #[arg(long, help = "Limit to one chat (name fragment or id)")]
+    pub chat: Option<String>,
+    #[arg(
+        long,
+        help = "Rank by BM25 relevance (subject weighted higher) instead of newest first"
+    )]
+    pub relevance: bool,
+    #[arg(long, help = "Also match wording later edited out of messages")]
+    pub history: bool,
+    #[arg(long, help = "Return only the match count")]
+    pub count: bool,
+    #[arg(long, help = "Only messages that have at least one file, image, or link attachment")]
+    pub has_attachments: bool,
+    #[command(flatten)]
+    pub time: TimeRangeArgs,
+    #[arg(long = "from", help = "Limit to one sender (name, email, or id)")]
+    pub sender: Option<String>,
+    #[arg(
+        long,
+        short = 'n',
+        default_value_t = 30,
+        value_parser = nonneg_int,
+        allow_negative_numbers = true,
+        help = "Maximum results to return (0 = all)"
+    )]
+    pub limit: usize,
+    #[arg(long, help = "Print full message text instead of truncated snippets")]
+    pub full: bool,
+    #[arg(long, help = "Abbreviate long URLs and attachment links in text output")]
+    pub compact: bool,
+    #[arg(long, help = "Sync from Teams cache before searching")]
+    pub sync: bool,
+    #[arg(long, help = "Include system events")]
+    pub events: bool,
+    #[arg(long, help = "Output as JSON")]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct LightWriteArgs {
     #[arg(long, help = "Preview the request without executing")]
     pub dry_run: bool,
@@ -73,11 +181,13 @@ pub struct LightWriteArgs {
     display_name = "teams-cli",
     version = VERSION,
     about = "Durable local archive, CLI, and scoped HTTP API for Microsoft Teams.",
-    after_help = "Tip for agents/scripts: run `teams docs` for every command, flag, and JSON shape on one page."
+    after_help = "Tip for agents/scripts: run `teams --skill` (or `teams docs`) for the agent skill and command reference."
 )]
 pub struct Cli {
+    #[arg(long, help = "Print the bundled agent skill (SKILL.md) and exit")]
+    pub skill: bool,
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -154,46 +264,7 @@ pub enum Commands {
     },
 
     #[command(about = "Full-text search of archived messages", after_help = fmt::ARCHIVE_HINT)]
-    Search {
-        #[arg(help = "Search words, \"exact phrase\", OR, NOT, or -exclude (optional when filters are set)")]
-        query: Vec<String>,
-        #[arg(long, help = "Limit to one chat (name fragment or id)")]
-        chat: Option<String>,
-        #[arg(
-            long,
-            help = "Rank by BM25 relevance (subject weighted higher) instead of newest first"
-        )]
-        relevance: bool,
-        #[arg(long, help = "Also match wording later edited out of messages")]
-        history: bool,
-        #[arg(long, help = "Return only the match count")]
-        count: bool,
-        #[arg(long, help = "Only messages that have at least one file, image, or link attachment")]
-        has_attachments: bool,
-        #[command(flatten)]
-        time: TimeRangeArgs,
-        #[arg(long = "from", help = "Limit to one sender (name, email, or id)")]
-        sender: Option<String>,
-        #[arg(
-            long,
-            short = 'n',
-            default_value_t = 30,
-            value_parser = nonneg_int,
-            allow_negative_numbers = true,
-            help = "Maximum results to return (0 = all)"
-        )]
-        limit: usize,
-        #[arg(long, help = "Print full message text instead of truncated snippets")]
-        full: bool,
-        #[arg(long, help = "Abbreviate long URLs and attachment links in text output")]
-        compact: bool,
-        #[arg(long, help = "Sync from Teams cache before searching")]
-        sync: bool,
-        #[arg(long, help = "Include system events")]
-        events: bool,
-        #[arg(long, help = "Output as JSON")]
-        json: bool,
-    },
+    Search(Box<SearchArgs>),
 
     #[command(about = "Messages that @mention you, newest first")]
     Mentions {
@@ -478,6 +549,35 @@ pub enum Commands {
     Completions {
         #[arg(value_enum, help = "Target shell")]
         shell: completions::Shell,
+    },
+
+    #[command(
+        about = "Sandboxed QuickJS code mode over your Teams archive and live reads (multi-step queries in one call)",
+        after_long_help = "Examples:\n  \
+            teams repl 'return inbox({ since: \"24h\" }).unreadChats.length'\n  \
+            teams repl <<'EOF'\n  \
+              const eng = chat(\"Engineering\");\n  \
+              const hits = eng.search(\"deploy\", { since: \"7d\" }).results;\n  \
+              return hits.slice(0, 3).map(m => ({ from: m.sender, ctx: around(m.id, 4).messages.length }));\n  \
+            EOF\n  \
+            teams repl -e 'return help()' --raw\n  \
+            teams repl --reset"
+    )]
+    Repl(Box<ReplArgs>),
+
+    #[command(
+        alias = "skills",
+        about = "Print or install the bundled teams-cli agent skill (SKILL.md)"
+    )]
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
+
+    #[command(about = "Print the OpenAPI 3.1 JSON specification for the loopback HTTP API")]
+    Openapi {
+        #[arg(long, value_name = "PORT", help = "Server port to embed in the OpenAPI servers URL")]
+        port: Option<u16>,
     },
 
     #[command(about = "Everything on one page: commands, flags, JSON shapes (for agents and scripts)")]
@@ -1281,6 +1381,39 @@ pub enum PresenceMessageAction {
 }
 
 #[derive(Subcommand)]
+pub enum SkillAction {
+    #[command(alias = "print", about = "Print the bundled SKILL.md to stdout")]
+    Get,
+    #[command(about = "Install the teams-cli skill for coding agents (Claude Code, Cursor, Codex, OpenCode)")]
+    Install {
+        #[arg(
+            long,
+            value_name = "TARGET",
+            help = "Target agent: general, codex, claude-code, cursor, opencode (repeatable)"
+        )]
+        target: Vec<String>,
+        #[arg(long, help = "Install into the current project directory instead of $HOME")]
+        project: bool,
+        #[arg(long, help = "Install for every coding agent detected on this machine")]
+        auto: bool,
+        #[arg(long, help = "Replace an existing teams-cli skill folder not written by teams-cli")]
+        replace: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Rewrite previously installed copies of the teams-cli skill with this CLI's version")]
+    Refresh {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Show bundled skill info and installed paths")]
+    List {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum AuthAction {
     #[command(about = "Sign in once via browser PKCE (or --device-code) and store refresh token in Keychain")]
     Login {
@@ -1524,7 +1657,6 @@ impl Commands {
             Commands::Inbox { json, .. }
             | Commands::Digest { json, .. }
             | Commands::Watch { json, .. }
-            | Commands::Search { json, .. }
             | Commands::Mentions { json, .. }
             | Commands::Changes { json, .. }
             | Commands::People { json, .. }
@@ -1539,6 +1671,8 @@ impl Commands {
             | Commands::Messages { json, .. }
             | Commands::Attachments { json, .. }
             | Commands::Fetch { json, .. } => *json,
+            Commands::Search(args) => args.json,
+            Commands::Repl(args) => args.json,
             Commands::Presence { action, json } => match action {
                 None => *json,
                 Some(PresenceAction::Get { json: gj, .. }) => *gj || *json,
@@ -1612,9 +1746,16 @@ impl Commands {
                     AuthAction::Login { json: j, .. } | AuthAction::Status { json: j } | AuthAction::Logout { json: j },
                 ) => *j || *json,
             },
+            Commands::Skill { action } => match action {
+                None | Some(SkillAction::Get) => false,
+                Some(
+                    SkillAction::Install { json, .. } | SkillAction::Refresh { json } | SkillAction::List { json },
+                ) => *json,
+            },
             Commands::Debug { .. }
             | Commands::Daemon { .. }
             | Commands::Completions { .. }
+            | Commands::Openapi { .. }
             | Commands::Docs
             | Commands::Complete { .. } => false,
         }
@@ -1623,6 +1764,9 @@ impl Commands {
     pub fn update_notice_mode(&self) -> UpdateNoticeMode {
         match self {
             Commands::Docs
+            | Commands::Openapi { .. }
+            | Commands::Skill { .. }
+            | Commands::Repl(_)
             | Commands::Stats { .. }
             | Commands::Watch { .. }
             | Commands::Complete { .. }
@@ -1734,7 +1878,11 @@ fn read_text_arg(words: Vec<String>, stdin: bool) -> Result<String, CliError> {
     }
 }
 
-fn load_file_paths(paths_list: &[PathBuf], max_count: usize, max_bytes: u64) -> Result<Vec<FileUpload>, CliError> {
+pub(crate) fn load_file_paths(
+    paths_list: &[PathBuf],
+    max_count: usize,
+    max_bytes: u64,
+) -> Result<Vec<FileUpload>, CliError> {
     if paths_list.len() > max_count {
         return Err(CliError::Live(LiveError::bad(format!(
             "Too many Files ({}; max {max_count} per message).",
@@ -1779,7 +1927,7 @@ fn load_file_paths(paths_list: &[PathBuf], max_count: usize, max_bytes: u64) -> 
     Ok(out)
 }
 
-fn load_media_paths(
+pub(crate) fn load_media_paths(
     paths_list: &[PathBuf],
     max_count: usize,
     max_bytes: usize,
@@ -1832,7 +1980,17 @@ fn load_media_paths(
 }
 
 pub fn run(cli: Cli) -> Result<i32, CliError> {
-    match cli.command {
+    if cli.skill {
+        print!("{}", skill::skill_text());
+        return Ok(0);
+    }
+    let Some(command) = cli.command else {
+        return Err(CliError::Api(api::ApiError::bad(
+            "missing_subcommand",
+            "Missing subcommand. Run `teams --help`, `teams docs`, or `teams --skill`.",
+        )));
+    };
+    match command {
         Commands::Stats {
             action,
             since,
@@ -1847,6 +2005,12 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             print!("{}", docs_text());
             Ok(0)
         }
+        Commands::Openapi { port } => {
+            fmt::print_json(&crate::openapi::spec(port));
+            Ok(0)
+        }
+        Commands::Skill { action } => run_skill(action),
+        Commands::Repl(args) => run_repl(*args),
         Commands::Complete { shell, words } => {
             let cmd = Cli::command();
             completions::print_complete(&cmd, &words, &shell);
@@ -2127,22 +2291,23 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             count,
             json,
         } => run_watch(chat, mentions, events, interval, no_sync, since, count, json),
-        Commands::Search {
-            query,
-            chat,
-            relevance,
-            history,
-            count,
-            has_attachments,
-            time,
-            sender,
-            limit,
-            full,
-            compact,
-            sync,
-            events,
-            json,
-        } => {
+        Commands::Search(args) => {
+            let SearchArgs {
+                query,
+                chat,
+                relevance,
+                history,
+                count,
+                has_attachments,
+                time,
+                sender,
+                limit,
+                full,
+                compact,
+                sync,
+                events,
+                json,
+            } = *args;
             maybe_sync_before_read(sync)?;
             let conn = api::open_archive_readonly()?;
             api::require_data(&conn)?;
@@ -5258,6 +5423,224 @@ fn tail_daemon_log(log_path: &std::path::Path, lines: usize, follow: bool) -> Re
         }
     }
     Ok(())
+}
+
+fn run_repl(args: ReplArgs) -> Result<i32, CliError> {
+    use std::io::IsTerminal;
+
+    let ReplArgs {
+        code,
+        eval,
+        file,
+        session,
+        fresh,
+        reset,
+        timeout,
+        out,
+        full,
+        types,
+        dry_run,
+        yes,
+        raw,
+        json,
+    } = args;
+
+    if types {
+        print!("{}", repl::repl_types_dts());
+        return Ok(0);
+    }
+
+    let session_name = session
+        .as_deref()
+        .map(repl::sanitize_session_name)
+        .unwrap_or_else(repl::default_session_name);
+    let dur = repl::parse_timeout(&timeout).map_err(|e| CliError::Api(api::ApiError::bad("bad_timeout", e)))?;
+
+    let sources = usize::from(code.is_some()) + usize::from(eval.is_some()) + usize::from(file.is_some());
+    if sources > 1 {
+        return Err(CliError::Api(api::ApiError::bad(
+            "bad_args",
+            "Specify only one of positional code/file, -e/--eval, or -f/--file.",
+        )));
+    }
+
+    let script = if let Some(inline) = eval {
+        Some(inline)
+    } else if let Some(path) = file {
+        let expanded = paths::expanduser(&path.to_string_lossy());
+        let text = fs::read_to_string(&expanded)
+            .map_err(|e| CliError::Runtime(format!("Failed reading {}: {e}", expanded.display())))?;
+        Some(text)
+    } else if let Some(arg) = code {
+        let expanded = paths::expanduser(&arg);
+        if !arg.contains('\n') && expanded.is_file() {
+            let text = fs::read_to_string(&expanded)
+                .map_err(|e| CliError::Runtime(format!("Failed reading {}: {e}", expanded.display())))?;
+            Some(text)
+        } else {
+            Some(arg)
+        }
+    } else if !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CliError::Runtime(format!("Failed reading stdin: {e}")))?;
+        if buf.trim().is_empty() { None } else { Some(buf) }
+    } else {
+        None
+    };
+
+    let Some(script) = script else {
+        if reset {
+            repl::reset_session(&session_name).map_err(CliError::Runtime)?;
+            if json {
+                fmt::print_json(&json!({"reset": true, "session": session_name}));
+            } else {
+                println!("Reset REPL session '{session_name}' (preserved `state`).");
+            }
+            return Ok(0);
+        }
+        return Err(CliError::Api(api::ApiError::bad(
+            "missing_code",
+            "No JavaScript provided. Pass inline code, -e '<code>', -f file.js, or pipe via stdin (try: teams repl 'return help()').",
+        )));
+    };
+
+    let cfg = repl::ReplConfig {
+        session: session_name,
+        fresh,
+        reset,
+        timeout: dur,
+        full: full || out.is_some() || json,
+        max_inline_bytes: repl::DEFAULT_MAX_INLINE_BYTES,
+        allow_writes: yes,
+        dry_run,
+    };
+
+    let outcome = repl::eval(&script, &cfg).map_err(CliError::Runtime)?;
+
+    if let Some(out_path) = out {
+        let expanded = paths::expanduser(&out_path.to_string_lossy());
+        let val = outcome.result.clone().unwrap_or(Value::Null);
+        let (bytes, kind) = repl::write_output_file(&expanded, &val).map_err(CliError::Runtime)?;
+        if json {
+            fmt::print_json(&json!({
+                "written": expanded.display().to_string(),
+                "format": kind,
+                "bytes": bytes,
+                "logs": outcome.logs,
+                "session": outcome.session,
+                "calls": outcome.calls,
+                "elapsedMs": outcome.elapsed_ms,
+            }));
+        } else {
+            for line in &outcome.logs {
+                println!("{line}");
+            }
+            println!("Wrote {} ({kind}, {bytes} bytes).", expanded.display());
+        }
+        return Ok(0);
+    }
+
+    if json {
+        fmt::print_json(&json!({
+            "result": outcome.result,
+            "logs": outcome.logs,
+            "spilled": outcome.spilled,
+            "session": outcome.session,
+            "calls": outcome.calls,
+            "elapsedMs": outcome.elapsed_ms,
+        }));
+        return Ok(0);
+    }
+
+    let rendered = repl::format_text_output(&outcome, raw);
+    print!("{rendered}");
+    Ok(0)
+}
+
+fn run_skill(action: Option<SkillAction>) -> Result<i32, CliError> {
+    match action {
+        None | Some(SkillAction::Get) => {
+            print!("{}", skill::skill_text());
+            Ok(0)
+        }
+        Some(SkillAction::Install {
+            target,
+            project,
+            auto,
+            replace,
+            json,
+        }) => {
+            let res = skill::install(&target, project, auto, replace).map_err(|e| {
+                if e.starts_with("Unknown skill target") {
+                    CliError::Api(api::ApiError::bad("bad_target", e))
+                } else {
+                    CliError::Runtime(e)
+                }
+            })?;
+            if json {
+                fmt::print_json(&res);
+                return Ok(0);
+            }
+            for item in res["results"].as_array().into_iter().flatten() {
+                let status = item["status"].as_str().unwrap_or("");
+                let path = item["skillFile"].as_str().or(item["path"].as_str()).unwrap_or("");
+                match status {
+                    "installed" => println!("Installed teams-cli skill to {path}"),
+                    "skipped_unmanaged" => {
+                        println!(
+                            "Skipped {path} (already exists and not managed by teams-cli; pass --replace to overwrite)"
+                        )
+                    }
+                    _ => println!("{status}: {path}"),
+                }
+            }
+            Ok(0)
+        }
+        Some(SkillAction::Refresh { json }) => {
+            let res = skill::refresh().map_err(CliError::Runtime)?;
+            if json {
+                fmt::print_json(&res);
+                return Ok(0);
+            }
+            let items = res["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if items.is_empty() {
+                println!("No installed teams-cli skills recorded. Run `teams skill install --auto` first.");
+                return Ok(0);
+            }
+            for item in items {
+                println!(
+                    "{}: {}",
+                    item["status"].as_str().unwrap_or(""),
+                    item["path"].as_str().unwrap_or("")
+                );
+            }
+            Ok(0)
+        }
+        Some(SkillAction::List { json }) => {
+            let res = skill::list();
+            if json {
+                fmt::print_json(&res);
+                return Ok(0);
+            }
+            println!(
+                "{}\t{}\t{}",
+                res["name"].as_str().unwrap_or(""),
+                res["version"].as_str().unwrap_or(""),
+                res["description"].as_str().unwrap_or("")
+            );
+            for item in res["installed"].as_array().into_iter().flatten() {
+                let state = if item["exists"].as_bool().unwrap_or(false) {
+                    "installed"
+                } else {
+                    "missing"
+                };
+                println!("  [{state}] {}", item["path"].as_str().unwrap_or(""));
+            }
+            Ok(0)
+        }
+    }
 }
 
 pub fn docs_text() -> String {

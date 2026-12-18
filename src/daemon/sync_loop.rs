@@ -95,6 +95,8 @@ impl SyncCoordinator {
             Err((code, kind, msg)) => {
                 if kind == "sync_busy" {
                     log_line(self.to_file, "INFO", "sync skipped: another sync is running");
+                } else if kind == "sync_cancelled" {
+                    log_line(self.to_file, "INFO", "sync cancelled: daemon shutting down");
                 } else {
                     let should_log = {
                         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -161,6 +163,12 @@ impl SyncCoordinator {
     }
 }
 
+enum TrackedChildError {
+    Cancelled,
+    TimedOut,
+    Io(std::io::Error),
+}
+
 pub fn run_sync_subprocess(notify: bool) -> Result<Value, SyncFailure> {
     let exe = env::current_exe().map_err(|e| (500, "internal".into(), e.to_string()))?;
     let mut cmd = Command::new(exe);
@@ -170,14 +178,21 @@ pub fn run_sync_subprocess(notify: bool) -> Result<Value, SyncFailure> {
     }
     let out = match run_tracked_child(&mut cmd, SYNC_SUBPROCESS_TIMEOUT) {
         Ok(o) => o,
-        Err(paths::CommandTimeoutError::TimedOut) => {
+        Err(TrackedChildError::Cancelled) => {
+            return Err((
+                503,
+                "sync_cancelled".into(),
+                "sync cancelled: daemon is shutting down".into(),
+            ));
+        }
+        Err(TrackedChildError::TimedOut) => {
             return Err((
                 500,
                 "internal".into(),
                 format!("sync worker timed out after {}s", SYNC_SUBPROCESS_TIMEOUT.as_secs()),
             ));
         }
-        Err(paths::CommandTimeoutError::Io(e)) => {
+        Err(TrackedChildError::Io(e)) => {
             return Err((500, "internal".into(), format!("failed spawning sync worker: {e}")));
         }
     };
@@ -185,6 +200,13 @@ pub fn run_sync_subprocess(notify: bool) -> Result<Value, SyncFailure> {
         let txt = String::from_utf8_lossy(&out.stdout);
         let parsed = serde_json::from_str(txt.trim()).unwrap_or_else(|_| json!({}));
         return Ok(parsed);
+    }
+    if SYNC_CANCELLED.load(Ordering::SeqCst) {
+        return Err((
+            503,
+            "sync_cancelled".into(),
+            "sync cancelled: daemon is shutting down".into(),
+        ));
     }
     let raw_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let err = raw_err.strip_prefix("teams: ").unwrap_or(&raw_err).to_string();
@@ -198,13 +220,13 @@ pub fn run_sync_subprocess(notify: bool) -> Result<Value, SyncFailure> {
     ))
 }
 
-fn run_tracked_child(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, paths::CommandTimeoutError> {
-    use paths::CommandTimeoutError as E;
+fn run_tracked_child(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, TrackedChildError> {
+    use TrackedChildError as E;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (stdout_pipe, stderr_pipe) = {
         let mut slot = ACTIVE_SYNC_CHILD.lock().unwrap_or_else(|p| p.into_inner());
         if SYNC_CANCELLED.load(Ordering::SeqCst) {
-            return Err(E::Io(std::io::Error::other("daemon is shutting down")));
+            return Err(E::Cancelled);
         }
         let mut child = cmd.spawn().map_err(E::Io)?;
         let pipes = (child.stdout.take(), child.stderr.take());
@@ -229,9 +251,7 @@ fn run_tracked_child(cmd: &mut Command, timeout: Duration) -> Result<std::proces
             drop(slot);
             let _ = out_reader.join();
             let _ = err_reader.join();
-            return Err(E::Io(std::io::Error::other(
-                "sync worker terminated by daemon shutdown",
-            )));
+            return Err(E::Cancelled);
         };
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -365,5 +385,28 @@ pub(crate) fn ensure_migrated_in_subprocess() {
         let mut cmd = Command::new(exe);
         cmd.env("TEAMS_CLI_CALLER", "internal").args(["status", "--json"]);
         let _ = paths::run_command_with_timeout(&mut cmd, MIGRATE_SUBPROCESS_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_cancelled_does_not_count_as_consecutive_error() {
+        let runner: SyncRunner = Arc::new(|_| {
+            Err((
+                503,
+                "sync_cancelled".into(),
+                "sync cancelled: daemon is shutting down".into(),
+            ))
+        });
+        let coord = SyncCoordinator::new(runner, false, false);
+        let err = coord.sync_now(false, false).unwrap_err();
+        assert_eq!(err.0, 503);
+        assert_eq!(err.1, "sync_cancelled");
+        let st = coord.state.lock().unwrap();
+        assert_eq!(st.consecutive_errors, 0);
+        assert!(st.last_error_msg.is_none());
     }
 }

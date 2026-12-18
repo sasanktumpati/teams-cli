@@ -823,7 +823,8 @@ fn sync_subprocess_is_tracked_and_refused_after_shutdown() {
     assert_eq!((code, kind.as_str()), (500, "internal"));
     assert!(msg.contains("json"), "{msg}");
     drop(d);
-    let (_, _, msg) = daemon::run_sync_subprocess(false).unwrap_err();
+    let (code, kind, msg) = daemon::run_sync_subprocess(false).unwrap_err();
+    assert_eq!((code, kind.as_str()), (503, "sync_cancelled"));
     assert!(msg.contains("shutting down"), "{msg}");
 }
 

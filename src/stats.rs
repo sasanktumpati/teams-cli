@@ -333,6 +333,14 @@ fn manage(db: &mut Connection, action: Option<&str>, since: &str, errors: bool, 
     report(db, since, errors, raw)
 }
 
+pub(crate) fn summary_json(since: Option<&str>, errors: bool, raw: bool) -> Result<Value, String> {
+    let day = start_day(since)?;
+    let Some(db) = open(false)? else {
+        return Ok(json!({"mode": "off", "calls": 0, "errors": 0, "usageErrors": 0, "commands": []}));
+    };
+    report(&db, &day, errors, raw).map_err(|e| e.to_string())
+}
+
 pub(crate) fn run(
     action: Option<&str>,
     since: Option<&str>,

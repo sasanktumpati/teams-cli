@@ -11,8 +11,26 @@ const FILE: &str = "trace.jsonl";
 const SWITCH: &str = "trace.enabled";
 const LIMIT: u64 = 2_000_000;
 
+fn env_override() -> Option<bool> {
+    let val = std::env::var("TEAMS_CLI_TRACE").ok()?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(!matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
+}
+
 fn enabled() -> bool {
-    paths::env_is_truthy("TEAMS_CLI_TRACE") || paths::log_dir_path().join(SWITCH).is_file()
+    if let Some(flag) = env_override() {
+        return flag;
+    }
+    if cfg!(test) && std::env::var_os("TEAMS_CLI_HOME").is_none() {
+        return false;
+    }
+    paths::log_dir_path().join(SWITCH).is_file()
 }
 
 pub(crate) fn configure(mode: &str) -> io::Result<()> {
@@ -30,8 +48,10 @@ pub(crate) fn configure(mode: &str) -> io::Result<()> {
     }
     let state = if marker.is_file() { "on" } else { "off" };
     println!("Persistent tracing: {state}");
-    if paths::env_is_truthy("TEAMS_CLI_TRACE") {
-        println!("TEAMS_CLI_TRACE also enables tracing for this process.");
+    match env_override() {
+        Some(true) => println!("TEAMS_CLI_TRACE also enables tracing for this process."),
+        Some(false) => println!("TEAMS_CLI_TRACE disables tracing for this process."),
+        None => {}
     }
     println!("Trace file: {}", paths::log_dir_path().join(FILE).display());
     Ok(())

@@ -16,7 +16,22 @@ fn main() -> ExitCode {
     let mut matches = command.try_get_matches().unwrap_or_else(|e| parse_error(e));
     let trace = teams_cli::trace::CommandTrace::start(&matches);
     let parsed = cli::Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| parse_error(e));
-    let notice_mode = parsed.command.update_notice_mode();
+    if !parsed.skill && parsed.command.is_none() {
+        let mut cmd = cli::Cli::command();
+        let err = cmd.error(
+            clap::error::ErrorKind::MissingSubcommand,
+            "a subcommand is required (try `teams --help`, `teams docs`, or `teams --skill`)",
+        );
+        parse_error(err);
+    }
+    let notice_mode = if parsed.skill {
+        cli::UpdateNoticeMode::None
+    } else {
+        parsed
+            .command
+            .as_ref()
+            .map_or(cli::UpdateNoticeMode::None, cli::Commands::update_notice_mode)
+    };
     let result = cli::run(parsed);
     trace.finish(&result);
     if let Some(invocation) = stats {

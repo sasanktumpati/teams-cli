@@ -709,6 +709,15 @@ fn handle(
         return;
     }
 
+    if path == "/openapi.json" && matches!(method.as_str(), "GET" | "HEAD") {
+        let host_port = req
+            .first_header("Host")
+            .and_then(|h| h.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok());
+        send_json(req, 200, &crate::openapi::spec(host_port));
+        return;
+    }
+
     let Some(candidate) = bearer_token(&req.header_values("Authorization")) else {
         send_unauthorized(req);
         return;

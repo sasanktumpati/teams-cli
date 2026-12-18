@@ -40,6 +40,7 @@ fn teams_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
         .env_remove("TEAMS_CLI_TRACE")
         .env_remove("TEAMS_CLI_ENABLE_WRITES")
         .env_remove("TEAMS_CLI_WRITE_ALLOWLIST")
+        .env("TEAMS_CLI_PORT", "1")
         .env("TEAMS_CLI_SOURCE", home.join("no-teams-cache"))
         .env("HOME", home)
         .env("TZ", "UTC");
@@ -467,6 +468,18 @@ fn tracing_is_opt_in_private_and_does_not_change_output() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     assert_eq!(teams(&h, &["debug", "trace", "on"]).code, 0);
     assert!(teams(&h, &["debug", "trace"]).out.contains("Persistent tracing: on"));
+    let suppressed_status = teams_env(&h, &["debug", "trace"], &[("TEAMS_CLI_TRACE", "0")]);
+    assert!(
+        suppressed_status
+            .out
+            .contains("TEAMS_CLI_TRACE disables tracing for this process."),
+        "{}",
+        suppressed_status.out
+    );
+    let before_suppressed = std::fs::read_to_string(&path).unwrap();
+    let suppressed_run = teams_env(&h, &args, &[("TEAMS_CLI_TRACE", "0")]);
+    assert_eq!(suppressed_run.code, 0);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before_suppressed);
     let error = teams(&h, &["people", "nobody-here"]);
     assert_eq!((error.code, error.err), (failed.code, failed.err));
     assert_eq!(teams(&h, &["debug", "trace", "off"]).code, 0);

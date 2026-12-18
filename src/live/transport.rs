@@ -1,9 +1,16 @@
 use crate::formatters::Quoted;
 use crate::live::cookies;
 use crate::live::error::LiveError;
+use crate::paths;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
 use std::io::Read;
-use std::time::Duration;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -89,6 +96,150 @@ pub fn is_safe_regional_redirect(orig_url: &str, location: &str) -> Option<Strin
 }
 
 const MAX_REGIONAL_REDIRECTS: usize = 2;
+pub const REGIONAL_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RegionalCacheFile {
+    entries: HashMap<String, RegionalCacheEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RegionalCacheEntry {
+    host: String,
+    updated_at: u64,
+}
+
+type CacheFingerprint = (u64, i64, i64, u64);
+type RegionalCacheMap = HashMap<PathBuf, (CacheFingerprint, RegionalCacheFile)>;
+
+static REGIONAL_CACHE: Mutex<Option<RegionalCacheMap>> = Mutex::new(None);
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn https_default_port_host(url_str: &str) -> Option<String> {
+    let parsed = Url::parse(url_str).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("https") || parsed.port_or_known_default() != Some(443) {
+        return None;
+    }
+    Some(parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase())
+}
+
+fn is_same_regional_path(orig_url: &str, target_url: &str) -> bool {
+    let (Ok(orig), Ok(next)) = (Url::parse(orig_url), Url::parse(target_url)) else {
+        return false;
+    };
+    orig.path().trim_end_matches('/') == next.path().trim_end_matches('/') && orig.query() == next.query()
+}
+
+fn file_fingerprint(meta: &fs::Metadata) -> CacheFingerprint {
+    (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len())
+}
+
+fn load_regional_cache(path: &Path) -> RegionalCacheFile {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        if let Ok(mut guard) = REGIONAL_CACHE.lock()
+            && let Some(map) = guard.as_mut()
+        {
+            map.remove(path);
+        }
+        return RegionalCacheFile::default();
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o077 != 0) {
+        return RegionalCacheFile::default();
+    }
+    let fp = file_fingerprint(&meta);
+    if let Ok(guard) = REGIONAL_CACHE.lock()
+        && let Some((cached_fp, cached)) = guard.as_ref().and_then(|m| m.get(path))
+        && *cached_fp == fp
+    {
+        return cached.clone();
+    }
+    let parsed = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RegionalCacheFile>(&bytes).ok())
+        .unwrap_or_default();
+    if let Ok(mut guard) = REGIONAL_CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), (fp, parsed.clone()));
+    }
+    parsed
+}
+
+fn save_regional_cache(path: &Path, cache: &RegionalCacheFile) {
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    if paths::atomic_write_bytes(path, &bytes, 0o600).is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && let Ok(mut guard) = REGIONAL_CACHE.lock()
+    {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), (file_fingerprint(&meta), cache.clone()));
+    }
+}
+
+pub fn rewrite_url_host(orig_url: &str, regional_host: &str) -> Option<String> {
+    let mut candidate = Url::parse(orig_url).ok()?;
+    candidate.set_host(Some(regional_host)).ok()?;
+    is_safe_regional_redirect(orig_url, candidate.as_str())
+}
+
+pub fn cached_regional_url_at(path: &Path, orig_url: &str, now_secs: u64) -> Option<String> {
+    let orig_host = https_default_port_host(orig_url)?;
+    let cache = load_regional_cache(path);
+    let entry = cache.entries.get(&orig_host)?;
+    if now_secs.saturating_sub(entry.updated_at) >= REGIONAL_CACHE_TTL_SECS {
+        return None;
+    }
+    rewrite_url_host(orig_url, &entry.host)
+}
+
+pub fn store_regional_redirect_at(path: &Path, orig_url: &str, target_url: &str, now_secs: u64) {
+    let Some(validated) = is_safe_regional_redirect(orig_url, target_url) else {
+        return;
+    };
+    if !is_same_regional_path(orig_url, &validated) {
+        return;
+    }
+    let (Some(orig_host), Some(target_host)) = (https_default_port_host(orig_url), https_default_port_host(&validated))
+    else {
+        return;
+    };
+    if orig_host == target_host {
+        return;
+    }
+    let mut cache = load_regional_cache(path);
+    cache
+        .entries
+        .retain(|_, v| now_secs.saturating_sub(v.updated_at) < REGIONAL_CACHE_TTL_SECS);
+    cache.entries.insert(
+        orig_host,
+        RegionalCacheEntry {
+            host: target_host,
+            updated_at: now_secs,
+        },
+    );
+    save_regional_cache(path, &cache);
+}
+
+pub fn invalidate_regional_host_at(path: &Path, orig_url: &str) {
+    let Some(orig_host) = https_default_port_host(orig_url) else {
+        return;
+    };
+    let mut cache = load_regional_cache(path);
+    if cache.entries.remove(&orig_host).is_some() {
+        save_regional_cache(path, &cache);
+    }
+}
 
 pub fn validate_endpoint_url(url_str: &str) -> Result<(), LiveError> {
     if !is_allowed_endpoint_url(url_str) {
@@ -156,7 +307,11 @@ impl Transport {
     ) -> Result<HttpResponse, LiveError> {
         validate_endpoint_url(url)?;
         let ag = self.get_agent(timeout);
-        let mut current_url = url.to_string();
+        let cache_path = paths::regional_endpoints_path_ro();
+        let (mut current_url, mut used_cached_host) = match cached_regional_url_at(&cache_path, url, now_unix_secs()) {
+            Some(cached) => (cached, true),
+            None => (url.to_string(), false),
+        };
         let send_without_body = |mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, has_ua: bool| {
             if !has_ua {
                 req = req.header("User-Agent", cookies::USER_AGENT);
@@ -204,6 +359,14 @@ impl Transport {
                         .get("location")
                         .and_then(|v| v.to_str().ok())
                         .map(String::from);
+                    if used_cached_host && (st == 404 || st >= 500) {
+                        invalidate_regional_host_at(&cache_path, url);
+                        if hop < MAX_REGIONAL_REDIRECTS && (st == 404 || matches!(method, "GET" | "HEAD" | "PUT")) {
+                            current_url = url.to_string();
+                            used_cached_host = false;
+                            continue;
+                        }
+                    }
                     if matches!(st, 401 | 403) {
                         return Err(LiveError::auth(format!(
                             "Authentication failed (HTTP {st}). Open Microsoft Teams to refresh your session, then try again."
@@ -231,6 +394,12 @@ impl Transport {
                     (st, loc, buf)
                 }
                 Err(t) => {
+                    if used_cached_host && hop < MAX_REGIONAL_REDIRECTS {
+                        invalidate_regional_host_at(&cache_path, url);
+                        current_url = url.to_string();
+                        used_cached_host = false;
+                        continue;
+                    }
                     crate::trace::note("live.network_error");
                     let reason = redact_secrets(&t.to_string(), secrets);
                     return Err(LiveError::upstream(format!("Request failed: {reason}")));
@@ -243,7 +412,17 @@ impl Transport {
                     && let Some(ref loc) = location
                     && let Some(next_url) = is_safe_regional_redirect(url, loc)
                 {
+                    if matches!(status, 301 | 308) {
+                        store_regional_redirect_at(&paths::regional_endpoints_path(), url, &next_url, now_unix_secs());
+                    }
                     current_url = next_url;
+                    used_cached_host = false;
+                    continue;
+                }
+                if used_cached_host && hop < MAX_REGIONAL_REDIRECTS {
+                    invalidate_regional_host_at(&cache_path, url);
+                    current_url = url.to_string();
+                    used_cached_host = false;
                     continue;
                 }
                 let target_hint = location
@@ -290,5 +469,80 @@ impl Transport {
             secrets,
             WRITE_TIMEOUT,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regional_redirect_cache_stores_rewrites_expires_and_invalidates() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("regional-endpoints.json");
+        let orig = "https://presence.teams.microsoft.com/v1/me/presence";
+        let regional = "https://noam.presence.teams.microsoft.com/v1/me/presence";
+
+        assert!(cached_regional_url_at(&path, orig, 1_000).is_none());
+        store_regional_redirect_at(&path, orig, regional, 1_000);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        assert_eq!(cached_regional_url_at(&path, orig, 1_000).as_deref(), Some(regional));
+        assert_eq!(
+            cached_regional_url_at(
+                &path,
+                "https://presence.teams.microsoft.com/v1/me/publishnote?x=1",
+                1_000 + REGIONAL_CACHE_TTL_SECS - 1,
+            )
+            .as_deref(),
+            Some("https://noam.presence.teams.microsoft.com/v1/me/publishnote?x=1")
+        );
+        assert!(cached_regional_url_at(&path, orig, 1_000 + REGIONAL_CACHE_TTL_SECS).is_none());
+
+        invalidate_regional_host_at(&path, orig);
+        assert!(cached_regional_url_at(&path, orig, 1_000).is_none());
+    }
+
+    #[test]
+    fn regional_redirect_cache_rejects_unsafe_targets_and_insecure_files() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("regional-endpoints.json");
+        let orig = "https://presence.teams.microsoft.com/v1/me/presence";
+
+        store_regional_redirect_at(&path, orig, "https://login.microsoftonline.com/v1/me/presence", 1_000);
+        store_regional_redirect_at(&path, orig, "https://evil.example/v1/me/presence", 1_000);
+        store_regional_redirect_at(&path, orig, "https://noam.presence.teams.microsoft.com/v1/other", 1_000);
+        assert!(!path.exists());
+
+        let tampered = serde_json::json!({
+            "entries": {
+                "presence.teams.microsoft.com": {
+                    "host": "evil.example",
+                    "updated_at": 1_000
+                }
+            }
+        });
+        paths::atomic_write_bytes(&path, tampered.to_string().as_bytes(), 0o600).unwrap();
+        assert!(cached_regional_url_at(&path, orig, 1_000).is_none());
+
+        store_regional_redirect_at(
+            &path,
+            orig,
+            "https://emea.presence.teams.microsoft.com/v1/me/presence",
+            2_000,
+        );
+        assert_eq!(
+            cached_regional_url_at(&path, orig, 2_000).as_deref(),
+            Some("https://emea.presence.teams.microsoft.com/v1/me/presence")
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(cached_regional_url_at(&path, orig, 2_000).is_none());
+
+        let real_copy = td.path().join("other.json");
+        fs::rename(&path, &real_copy).unwrap();
+        fs::set_permissions(&real_copy, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real_copy, &path).unwrap();
+        assert!(cached_regional_url_at(&path, orig, 2_000).is_none());
     }
 }
