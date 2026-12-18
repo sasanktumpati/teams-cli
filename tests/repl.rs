@@ -728,3 +728,158 @@ fn openapi_cli_and_daemon_endpoint_cover_routes_and_schemas() {
     assert_eq!(live_spec["paths"].as_object().unwrap().len(), 56);
     handle.shutdown();
 }
+
+#[test]
+fn repl_spill_includes_session_flag_nested_shapes_and_sizes() {
+    let (_td, h) = home_with_archive();
+    let spill = run_teams(
+        &h,
+        &[
+            "repl",
+            "--session",
+            "cre",
+            "return { recentMeetings: { meetings: Array.from({ length: 120 }, (_, i) => ({ id: 'm' + i, subject: 'Kickoff ' + i, notes: 'x'.repeat(120) })), matched: 120 }, small: 1 };",
+        ],
+        None,
+    );
+    assert_eq!(spill.code, 0, "stderr: {}", spill.err);
+    assert!(
+        spill
+            .out
+            .contains("teams repl --session cre 'return Object.keys($out1)'"),
+        "expected --session cre in Next hint, got: {}",
+        spill.out
+    );
+    assert!(
+        spill.out.contains("meetings: Array(120) [{ id, subject, notes }]"),
+        "expected nested object shape expansion, got: {}",
+        spill.out
+    );
+    assert!(
+        spill.out.contains(" KB)"),
+        "expected per-key KB size in shape summary, got: {}",
+        spill.out
+    );
+}
+
+#[test]
+fn repl_parallel_same_session_merges_without_clobber_and_readonly_skips_write() {
+    let (_td, h) = home_with_archive();
+
+    let init = run_teams(
+        &h,
+        &["repl", "--session", "race", "const seed = 42; return seed;"],
+        None,
+    );
+    assert_eq!(init.code, 0, "stderr: {}", init.err);
+
+    let session_file = h.join("repl/race.json");
+    let before_mtime = std::fs::metadata(&session_file).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let ro = run_teams(&h, &["repl", "--session", "race", "return seed + 1;"], None);
+    assert_eq!(ro.code, 0, "stderr: {}", ro.err);
+    let after_mtime = std::fs::metadata(&session_file).unwrap().modified().unwrap();
+    assert_eq!(
+        before_mtime, after_mtime,
+        "read-only eval should not rewrite session file"
+    );
+
+    let h1 = h.clone();
+    let h2 = h.clone();
+    let h3 = h.clone();
+    let t1 = std::thread::spawn(move || {
+        run_teams(
+            &h1,
+            &[
+                "repl",
+                "--session",
+                "race",
+                "const alpha = 10; state.k1 = 'v1'; return Array.from({ length: 300 }, (_, i) => ({ a: i, pad: 'a'.repeat(50) }));",
+            ],
+            None,
+        )
+    });
+    let t2 = std::thread::spawn(move || {
+        run_teams(
+            &h2,
+            &[
+                "repl",
+                "--session",
+                "race",
+                "const beta = 20; state.k2 = 'v2'; return Array.from({ length: 300 }, (_, i) => ({ b: i, pad: 'b'.repeat(50) }));",
+            ],
+            None,
+        )
+    });
+    let t3 = std::thread::spawn(move || run_teams(&h3, &["repl", "--session", "race", "return seed;"], None));
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    let r3 = t3.join().unwrap();
+    assert_eq!(r1.code, 0, "t1 stderr: {}", r1.err);
+    assert_eq!(r2.code, 0, "t2 stderr: {}", r2.err);
+    assert_eq!(r3.code, 0, "t3 stderr: {}", r3.err);
+
+    assert!(
+        (r1.out.contains("Spilled to $out1") && r2.out.contains("Spilled to $out2"))
+            || (r1.out.contains("Spilled to $out2") && r2.out.contains("Spilled to $out1")),
+        "expected distinct $out1/$out2 spills:\nr1={}\nr2={}",
+        r1.out,
+        r2.out
+    );
+
+    let check = run_teams(
+        &h,
+        &[
+            "repl",
+            "--session",
+            "race",
+            "--json",
+            "return { seed, alpha, beta, k1: state.k1, k2: state.k2, o1: $out1.length, o2: $out2.length };",
+        ],
+        None,
+    );
+    assert_eq!(check.code, 0, "stderr: {}", check.err);
+    let parsed: Value = serde_json::from_str(&check.out).unwrap();
+    let val = &parsed["result"];
+    assert_eq!(val["seed"], 42);
+    assert_eq!(val["alpha"], 10);
+    assert_eq!(val["beta"], 20);
+    assert_eq!(val["k1"], "v1");
+    assert_eq!(val["k2"], "v2");
+    assert_eq!(val["o1"], 300);
+    assert_eq!(val["o2"], 300);
+}
+
+#[test]
+fn chat_members_excludes_conversation_thread_id_system_senders() {
+    let (_td, h) = home_with_archive();
+    let db_path = h.join("archive.sqlite3");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO messages(conversation_id, message_id, thread_id, arrived_at, sender_mri, sender_name, kind, text, first_seen_at, last_seen_at) \
+         VALUES('19:group@thread.v2', '9990001', '9990001', 1790000000000, '19:group@thread.v2', '', 'event', 'Topic changed', 1790000000000, 1790000000000)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let res = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "--json",
+            "return chat('19:group@thread.v2').members();",
+        ],
+        None,
+    );
+    assert_eq!(res.code, 0, "stderr: {}", res.err);
+    let parsed: Value = serde_json::from_str(&res.out).unwrap();
+    let val = &parsed["result"];
+    let members = val["members"].as_array().unwrap();
+    assert!(
+        !members.iter().any(|m| m["id"].as_str() == Some("19:group@thread.v2")),
+        "thread ID should not appear as a chat member: {val}"
+    );
+}

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
@@ -21,9 +21,9 @@ use url::Url;
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
-pub const DEFAULT_CLIENT_ID: &str = "14d82eec-204b-4c2f-b7e8-296a70dab67e";
+pub const DEFAULT_CLIENT_ID: &str = "1fec8e78-bce4-4aaf-ab1b-5451cc387264";
 pub const DEFAULT_TENANT: &str = "organizations";
-pub const DEFAULT_SCOPES: &str = "offline_access openid profile User.Read Files.ReadWrite";
+pub const DEFAULT_SCOPES: &str = "offline_access https://graph.microsoft.com/.default";
 pub const DEFAULT_GRAPH_API_BASE: &str = "https://graph.microsoft.com";
 const DEFAULT_AUTHORITY_BASE: &str = "https://login.microsoftonline.com";
 const KEYCHAIN_KEY_SERVICE: &str = "teams-cli-graph-oauth-key";
@@ -40,6 +40,8 @@ pub struct GraphTokenRecord {
     pub client_id: String,
     pub tenant: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_scope: Option<String>,
     pub account: Option<String>,
     pub access_token: String,
     pub refresh_token: String,
@@ -548,10 +550,12 @@ fn parse_token_response(
         .unwrap_or(fallback_scope)
         .to_string();
     let account = extract_account_from_tokens(val).or_else(|| fallback_account.map(String::from));
+    let preserved_refresh_scope = Some(refresh_scope(fallback_scope));
     Ok(GraphTokenRecord {
         client_id: client_id.to_string(),
         tenant: tenant.to_string(),
         scope,
+        refresh_scope: preserved_refresh_scope,
         account,
         access_token,
         refresh_token,
@@ -576,6 +580,7 @@ fn status_json(rec: Option<&GraphTokenRecord>) -> Value {
                 "tenant": r.tenant,
                 "clientId": r.client_id,
                 "scopes": scopes,
+                "sharedFilesAccess": scope_allows_shared_files(&r.scope),
                 "expiresAt": exp_iso,
                 "accessTokenValid": r.expires_at > now + REFRESH_LEAD_SECS,
                 "hasRefreshToken": !r.refresh_token.is_empty(),
@@ -588,6 +593,7 @@ fn status_json(rec: Option<&GraphTokenRecord>) -> Value {
             "tenant": DEFAULT_TENANT,
             "clientId": DEFAULT_CLIENT_ID,
             "scopes": [],
+            "sharedFilesAccess": false,
             "expiresAt": Value::Null,
             "accessTokenValid": false,
             "hasRefreshToken": false,
@@ -824,7 +830,40 @@ fn login_browser(authority: &str, tenant: &str, client_id: &str, scope: &str) ->
     parse_token_response(&val, client_id, tenant, scope, None, None)
 }
 
-fn login_device_code(authority: &str, tenant: &str, client_id: &str, scope: &str) -> Result<GraphTokenRecord, String> {
+fn trusted_device_login_url(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let u = Url::parse(raw).ok()?;
+    let ok = u.scheme() == "https"
+        && u.port().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none()
+        && matches!(
+            u.host_str().map(|h| h.trim_end_matches('.')),
+            Some("microsoft.com" | "www.microsoft.com" | "login.microsoft.com" | "login.microsoftonline.com")
+        );
+    ok.then(|| u.as_str().to_string())
+}
+
+fn copy_code_to_clipboard(code: &str) -> bool {
+    if code.is_empty() || code.len() > 64 || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return false;
+    }
+    let mut cmd = Command::new("/usr/bin/pbcopy");
+    paths::run_command_with_stdin_and_timeout(&mut cmd, code.as_bytes(), Duration::from_secs(2))
+        .is_ok_and(|out| out.status.success())
+}
+
+fn login_device_code(
+    authority: &str,
+    tenant: &str,
+    client_id: &str,
+    scope: &str,
+    open_browser: bool,
+) -> Result<GraphTokenRecord, String> {
     let dc_url = format!("{authority}/{tenant}/oauth2/v2.0/devicecode");
     let (status, val) = post_form_json(&dc_url, &[("client_id", client_id), ("scope", scope)])?;
     if !(200..300).contains(&status) {
@@ -840,14 +879,53 @@ fn login_device_code(authority: &str, tenant: &str, client_id: &str, scope: &str
         .get("device_code")
         .and_then(Value::as_str)
         .ok_or_else(|| "Microsoft device code response missing device_code.".to_string())?;
+    let user_code = val
+        .get("user_code")
+        .and_then(Value::as_str)
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty());
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .map(sanitize_text)
         .unwrap_or_else(|| "Complete Microsoft sign-in in your browser.".to_string());
+    let verification_uri = val
+        .get("verification_uri")
+        .or_else(|| val.get("verification_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(trusted_device_login_url);
     let expires_in = val.get("expires_in").and_then(Value::as_u64).unwrap_or(900);
     let mut interval = val.get("interval").and_then(Value::as_u64).unwrap_or(5).max(1);
-    eprintln!("{message}");
+    let interactive_browser = open_browser
+        && !authority.starts_with("http://")
+        && env::var_os("SSH_CONNECTION").is_none()
+        && env::var_os("SSH_TTY").is_none()
+        && std::io::stderr().is_terminal();
+    if let (Some(code), Some(uri)) = (user_code.as_deref(), verification_uri.as_deref()) {
+        if interactive_browser {
+            let copied = copy_code_to_clipboard(code);
+            let clip_note = if copied { "  (copied to clipboard)" } else { "" };
+            eprintln!("Microsoft Graph sign-in:");
+            eprintln!("  1. Code: {code}{clip_note}");
+            eprintln!("  2. Opening {uri} in your browser...");
+            eprintln!("  3. Paste the code and approve sign-in.");
+            eprintln!("Waiting for approval...");
+            let _ = Command::new("/usr/bin/open")
+                .arg(uri)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else {
+            eprintln!("Microsoft Graph sign-in:");
+            eprintln!("  Open: {uri}");
+            eprintln!("  Code: {code}");
+            eprintln!("Waiting for approval...");
+        }
+    } else {
+        eprintln!("{message}");
+    }
 
     let token_url = format!("{authority}/{tenant}/oauth2/v2.0/token");
     let deadline = Instant::now() + Duration::from_secs(expires_in);
@@ -878,7 +956,7 @@ fn login_device_code(authority: &str, tenant: &str, client_id: &str, scope: &str
                 interval = interval.saturating_add(5);
                 continue;
             }
-            "expired_token" => return Err("Device code expired. Run `teams auth login --device-code` again.".into()),
+            "expired_token" => return Err("Device code expired. Run `teams auth login` again.".into()),
             "authorization_declined" => return Err("Microsoft sign-in was declined.".into()),
             other => {
                 let desc = tok_val
@@ -901,8 +979,8 @@ pub fn login(
     let authority = authority_base()?;
     let (tenant, client_id, scope) = validate_login_params(tenant, client_id, scope)?;
 
-    let rec = if device_code {
-        login_device_code(&authority, &tenant, &client_id, &scope)?
+    let rec = if device_code || client_id.eq_ignore_ascii_case(DEFAULT_CLIENT_ID) {
+        login_device_code(&authority, &tenant, &client_id, &scope, !device_code)?
     } else {
         login_browser(&authority, &tenant, &client_id, &scope)?
     };
@@ -912,16 +990,36 @@ pub fn login(
     Ok(status_json(Some(&rec)))
 }
 
+fn refresh_scope(raw: &str) -> String {
+    if let Some(default_scope) = raw
+        .split_whitespace()
+        .find(|tok| tok.to_ascii_lowercase().ends_with("/.default"))
+    {
+        return format!("offline_access {default_scope}");
+    }
+    let mut tokens: Vec<&str> = raw.split_whitespace().collect();
+    if !tokens.contains(&"offline_access") {
+        tokens.insert(0, "offline_access");
+    }
+    tokens.join(" ")
+}
+
 fn refresh_record_locked(rec: &GraphTokenRecord) -> Result<GraphTokenRecord, LiveError> {
     let authority = authority_base().map_err(LiveError::bad)?;
     let token_url = format!("{authority}/{}/oauth2/v2.0/token", rec.tenant);
+    let req_scope = rec
+        .refresh_scope
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(refresh_scope)
+        .unwrap_or_else(|| refresh_scope(&rec.scope));
     let (status, val) = post_form_json(
         &token_url,
         &[
             ("client_id", &rec.client_id),
             ("grant_type", "refresh_token"),
             ("refresh_token", &rec.refresh_token),
-            ("scope", &rec.scope),
+            ("scope", &req_scope),
         ],
     )
     .map_err(LiveError::upstream)?;
@@ -946,7 +1044,7 @@ fn refresh_record_locked(rec: &GraphTokenRecord) -> Result<GraphTokenRecord, Liv
         &val,
         &rec.client_id,
         &rec.tenant,
-        &rec.scope,
+        &req_scope,
         Some(&rec.refresh_token),
         rec.account.as_deref(),
     )
@@ -986,6 +1084,33 @@ pub fn force_refresh_access_token(rejected_token: &str) -> Result<Option<String>
     }
     let refreshed = refresh_record_locked(&fresh)?;
     Ok(Some(refreshed.access_token))
+}
+
+pub fn scope_allows_shared_files(scope: &str) -> bool {
+    scope.split_whitespace().any(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "https://graph.microsoft.com/.default" | "https://graph.microsoft.us/.default"
+        ) {
+            return true;
+        }
+        let perm = lower
+            .strip_prefix("https://graph.microsoft.com/")
+            .or_else(|| lower.strip_prefix("https://graph.microsoft.us/"))
+            .unwrap_or(lower.as_str());
+        matches!(
+            perm,
+            "files.read.all" | "files.readwrite.all" | "sites.read.all" | "sites.readwrite.all"
+        )
+    })
+}
+
+pub fn has_shared_files_scope() -> bool {
+    match load_stored_record(false) {
+        Ok(Some(rec)) => scope_allows_shared_files(&rec.scope),
+        _ => false,
+    }
 }
 
 pub fn require_access_token() -> Result<String, LiveError> {
@@ -1053,5 +1178,52 @@ mod tests {
         let last = enc.len() - 1;
         enc[last] ^= 1;
         assert!(decrypt_record_blob(&enc, &key).is_err());
+    }
+
+    #[test]
+    fn default_scopes_include_shared_files_and_scope_helper_detects_variants() {
+        assert!(scope_allows_shared_files(DEFAULT_SCOPES));
+        assert!(!scope_allows_shared_files(
+            "offline_access openid User.Read Files.ReadWrite"
+        ));
+        assert!(!scope_allows_shared_files("offline_access .default"));
+        assert!(!scope_allows_shared_files(
+            "offline_access https://outlook.office.com/.default"
+        ));
+        assert!(scope_allows_shared_files("User.Read Files.Read.All"));
+        assert!(scope_allows_shared_files("User.Read Sites.Read.All"));
+        assert!(scope_allows_shared_files(
+            "User.Read HTTPS://GRAPH.MICROSOFT.COM/Files.ReadWrite.All"
+        ));
+        assert_eq!(
+            trusted_device_login_url("https://microsoft.com/devicelogin").as_deref(),
+            Some("https://microsoft.com/devicelogin")
+        );
+        assert!(trusted_device_login_url("https://microsoft.com/devicelogin?foo=1").is_none());
+        assert!(trusted_device_login_url("https://microsoft.com/devicelogin\r\n").is_none());
+        assert!(trusted_device_login_url("https://evil.example/devicelogin").is_none());
+        assert_eq!(
+            refresh_scope(
+                "email openid profile https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/.default"
+            ),
+            "offline_access https://graph.microsoft.com/.default"
+        );
+        assert_eq!(
+            refresh_scope("User.Read Files.ReadWrite"),
+            "offline_access User.Read Files.ReadWrite"
+        );
+        let tok_val = json!({
+            "access_token": "tok-1",
+            "refresh_token": "rt-1",
+            "expires_in": 3600,
+            "scope": "email openid profile https://graph.microsoft.com/Files.ReadWrite.All"
+        });
+        let rec =
+            parse_token_response(&tok_val, DEFAULT_CLIENT_ID, DEFAULT_TENANT, DEFAULT_SCOPES, None, None).unwrap();
+        assert_eq!(
+            rec.refresh_scope.as_deref(),
+            Some("offline_access https://graph.microsoft.com/.default")
+        );
+        assert!(scope_allows_shared_files(&rec.scope));
     }
 }

@@ -1426,16 +1426,18 @@ pub enum SkillAction {
 
 #[derive(Subcommand)]
 pub enum AuthAction {
-    #[command(about = "Sign in once via browser PKCE (or --device-code) and store refresh token in Keychain")]
+    #[command(
+        about = "Sign in once via Microsoft device code (or custom --client-id browser PKCE) and store refresh token in Keychain"
+    )]
     Login {
         #[arg(
             long,
-            help = "Use Microsoft device code flow instead of opening a local browser callback"
+            help = "Print the device code sign-in URL without opening a browser (headless / SSH)"
         )]
         device_code: bool,
         #[arg(long, help = "Entra ID tenant id or domain (default: organizations)")]
         tenant: Option<String>,
-        #[arg(long, help = "Override OAuth public client id (default: Microsoft Graph CLI)")]
+        #[arg(long, help = "Override OAuth public client id (default: Microsoft Teams)")]
         client_id: Option<String>,
         #[arg(long, help = "Override space-separated OAuth scopes")]
         scope: Option<String>,
@@ -5070,6 +5072,12 @@ fn run_auth(action: AuthAction, parent_json: bool) -> Result<i32, CliError> {
                 if let Some(scopes) = st["scopes"].as_array() {
                     let list: Vec<&str> = scopes.iter().filter_map(Value::as_str).collect();
                     println!("Scopes: {}", list.join(" "));
+                }
+                if st["sharedFilesAccess"].as_bool() == Some(false) {
+                    println!(
+                        "Note: Current token only covers your own OneDrive (missing Files.ReadWrite.All). \
+                         Run `teams auth login` once to enable shared OneDrive/SharePoint downloads."
+                    );
                 }
             } else {
                 println!("Microsoft Graph: not signed in");

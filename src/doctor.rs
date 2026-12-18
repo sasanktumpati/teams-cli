@@ -388,10 +388,25 @@ pub fn run_diagnostics() -> Value {
         )
     } else if graph_st["authenticated"].as_bool().unwrap_or(false) {
         let acct = graph_st["account"].as_str().unwrap_or("signed in");
-        CheckResult::pass(
-            "graph_auth",
-            format!("Microsoft Graph signed in as {acct} (auto-refresh enabled)"),
-        )
+        let has_shared = graph_st["sharedFilesAccess"].as_bool().unwrap_or(false);
+        if has_shared {
+            CheckResult::pass(
+                "graph_auth",
+                format!("Microsoft Graph signed in as {acct} (auto-refresh enabled)"),
+            )
+        } else {
+            CheckResult {
+                name: "graph_auth",
+                ok: true,
+                summary: format!(
+                    "Microsoft Graph signed in as {acct} (own drive only; missing Files.ReadWrite.All for shared OneDrive/SharePoint files)"
+                ),
+                hint: Some(
+                    "Run `teams auth login` once to add Files.ReadWrite.All so shared OneDrive/SharePoint files can be downloaded."
+                        .into(),
+                ),
+            }
+        }
     } else {
         CheckResult::pass(
             "graph_auth",

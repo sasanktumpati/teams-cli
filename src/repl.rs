@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -482,9 +482,10 @@ pub fn sanitize_session_name(raw: &str) -> String {
         .trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .skip_while(|c| *c == '-' || *c == '.')
         .take(64)
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    if cleaned.is_empty() {
         "default".to_string()
     } else {
         cleaned
@@ -529,7 +530,35 @@ fn session_path(session: &str) -> std::path::PathBuf {
     paths::repl_dir().join(format!("{name}.json"))
 }
 
-fn load_session(session: &str) -> SessionData {
+fn session_lock_path(session: &str) -> std::path::PathBuf {
+    let name = sanitize_session_name(session);
+    paths::repl_dir().join(format!(".{name}.lock"))
+}
+
+fn acquire_session_lock(session: &str, exclusive: bool) -> Option<File> {
+    let lock_path = session_lock_path(session);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (!meta.is_file() || (meta.permissions().mode() & 0o077 != 0))
+    {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || (meta.permissions().mode() & 0o077 != 0) {
+        return None;
+    }
+    let locked = if exclusive { file.lock() } else { file.lock_shared() };
+    locked.ok().map(|()| file)
+}
+
+fn load_session_unlocked(session: &str) -> SessionData {
     let path = session_path(session);
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return SessionData::default();
@@ -556,7 +585,12 @@ fn load_session(session: &str) -> SessionData {
     data
 }
 
-fn save_session(session: &str, data: &mut SessionData) -> Result<(), String> {
+fn load_session(session: &str) -> SessionData {
+    let _guard = acquire_session_lock(session, false);
+    load_session_unlocked(session)
+}
+
+fn save_session_unlocked(session: &str, data: &mut SessionData) -> Result<(), String> {
     data.vars.retain(|k, _| !is_reserved_binding_name(k));
     data.fns
         .retain(|k, src| !is_reserved_binding_name(k) && is_safe_fn_source(src));
@@ -585,12 +619,13 @@ fn save_session(session: &str, data: &mut SessionData) -> Result<(), String> {
 }
 
 pub fn reset_session(session: &str) -> Result<(), String> {
-    let mut data = load_session(session);
+    let _guard = acquire_session_lock(session, true);
+    let mut data = load_session_unlocked(session);
     data.vars.clear();
     data.fns.clear();
     data.outs.clear();
     data.next_out_id = 1;
-    save_session(session, &mut data)
+    save_session_unlocked(session, &mut data)
 }
 
 struct HostState {
@@ -3110,14 +3145,90 @@ fn format_caught_error<'js>(
     }
 }
 
-fn summarize_spilled_value(val: &Value, var_name: &str, bytes: usize) -> String {
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len(v: &Value) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, v);
+    counter.0
+}
+
+fn safe_display_key(k: &str) -> String {
+    let cleaned: String = k
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(48)
+        .collect();
+    if k.chars().count() > 48 {
+        format!("{cleaned}…")
+    } else {
+        cleaned
+    }
+}
+
+fn describe_value_brief(v: &Value, depth: usize) -> String {
+    match v {
+        Value::Array(a) => {
+            if let Some(Value::Object(first)) = a.first() {
+                let cap = if depth == 0 { 8 } else { 6 };
+                let keys: Vec<String> = first.keys().take(cap).map(|k| safe_display_key(k)).collect();
+                let ellipsis = if first.len() > cap { ", …" } else { "" };
+                format!("Array({}) [{{ {}{ellipsis} }}]", a.len(), keys.join(", "))
+            } else {
+                format!("Array({})", a.len())
+            }
+        }
+        Value::Object(o) => {
+            if o.is_empty() {
+                return "Object(0)".into();
+            }
+            if depth == 0 {
+                let cap = 6;
+                let inner: Vec<String> = o
+                    .iter()
+                    .take(cap)
+                    .map(|(k, v)| format!("{}: {}", safe_display_key(k), describe_value_brief(v, depth + 1)))
+                    .collect();
+                let ellipsis = if o.len() > cap { ", …" } else { "" };
+                format!("{{ {}{ellipsis} }}", inner.join(", "))
+            } else {
+                let cap = 5;
+                let keys: Vec<String> = o.keys().take(cap).map(|k| safe_display_key(k)).collect();
+                let ellipsis = if o.len() > cap { ", …" } else { "" };
+                format!("Object({}) {{ {}{ellipsis} }}", o.len(), keys.join(", "))
+            }
+        }
+        Value::String(s) => format!("String({})", s.chars().count()),
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+    }
+}
+
+fn summarize_spilled_value(val: &Value, var_name: &str, bytes: usize, session_name: &str) -> String {
     let kb = bytes as f64 / 1024.0;
+    let sess_flag = if session_name == "default" {
+        String::new()
+    } else {
+        format!(" --session {session_name}")
+    };
     let mut lines = Vec::new();
     match val {
         Value::Array(items) => {
             lines.push(format!("Spilled to {var_name} ({} items, {kb:.1} KB).", items.len()));
             if let Some(Value::Object(first)) = items.first() {
-                let keys: Vec<&str> = first.keys().map(String::as_str).take(12).collect();
+                let keys: Vec<String> = first.keys().take(12).map(|k| safe_display_key(k)).collect();
                 lines.push(format!("Item fields: [{}]", keys.join(", ")));
             }
             if !items.is_empty() {
@@ -3128,7 +3239,7 @@ fn summarize_spilled_value(val: &Value, var_name: &str, bytes: usize) -> String 
                 }
             }
             lines.push(format!(
-                "Next: teams repl 'return {var_name}.slice(0, 10)'  (or pass --full / --out result.json)"
+                "Next: teams repl{sess_flag} 'return {var_name}.slice(0, 10)'  (or pass --full / --out result.json)"
             ));
         }
         Value::Object(map) => {
@@ -3138,26 +3249,20 @@ fn summarize_spilled_value(val: &Value, var_name: &str, bytes: usize) -> String 
             ));
             let mut shape = Vec::new();
             for (k, v) in map.iter().take(16) {
-                let desc = match v {
-                    Value::Array(a) => {
-                        if let Some(Value::Object(first)) = a.first() {
-                            let keys: Vec<&str> = first.keys().map(String::as_str).take(8).collect();
-                            format!("{k}: Array({}) [{{ {} }}]", a.len(), keys.join(", "))
-                        } else {
-                            format!("{k}: Array({})", a.len())
-                        }
-                    }
-                    Value::Object(o) => format!("{k}: Object({})", o.len()),
-                    Value::String(s) => format!("{k}: String({})", s.len()),
-                    Value::Null => format!("{k}: null"),
-                    Value::Bool(b) => format!("{k}: {b}"),
-                    Value::Number(n) => format!("{k}: {n}"),
-                };
-                shape.push(desc);
+                let dk = safe_display_key(k);
+                let desc = describe_value_brief(v, 0);
+                let val_bytes = json_encoded_len(v);
+                if val_bytes >= 1024 {
+                    shape.push(format!("{dk}: {desc} ({:.1} KB)", val_bytes as f64 / 1024.0));
+                } else {
+                    shape.push(format!("{dk}: {desc}"));
+                }
             }
-            lines.push(format!("Shape: {{ {} }}", shape.join(", ")));
+            let ellipsis = if map.len() > 16 { ", …" } else { "" };
+            let shape_body = format!("{{ {}{ellipsis} }}", shape.join(", "));
+            lines.push(format!("Shape: {}", truncate_chars(&shape_body, 2000)));
             lines.push(format!(
-                "Next: teams repl 'return Object.keys({var_name})'  (or pass --full / --out result.json)"
+                "Next: teams repl{sess_flag} 'return Object.keys({var_name})'  (or pass --full / --out result.json)"
             ));
         }
         Value::String(s) => {
@@ -3167,7 +3272,7 @@ fn summarize_spilled_value(val: &Value, var_name: &str, bytes: usize) -> String 
             ));
             lines.push(format!("Preview: {}", truncate_chars(s, 300)));
             lines.push(format!(
-                "Next: teams repl 'return {var_name}.slice(0, 1000)'  (or pass --full / --out result.txt)"
+                "Next: teams repl{sess_flag} 'return {var_name}.slice(0, 1000)'  (or pass --full / --out result.txt)"
             ));
         }
         _ => {
@@ -3192,7 +3297,7 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
     let deadline = started + cfg.timeout;
     let session_name = sanitize_session_name(&cfg.session);
 
-    let mut session = if cfg.fresh {
+    let session = if cfg.fresh {
         SessionData::default()
     } else {
         let mut loaded = load_session(&session_name);
@@ -3204,6 +3309,7 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
         }
         loaded
     };
+    let initial_session = if cfg.fresh { None } else { Some(session.clone()) };
 
     let rt = Runtime::new().map_err(|e| format!("Failed initializing JS runtime: {e}"))?;
     rt.set_memory_limit(MEMORY_LIMIT_BYTES);
@@ -3329,7 +3435,7 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
             if !is_reserved_binding_name(name) {
                 declared_skip.push(name.clone());
                 persist_lines.push_str(&format!(
-                    "try {{ if (typeof {name} !== 'undefined') {{ globalThis[{q}] = {name}; __teams_persist_value({q}, {name}); }} }} catch (_) {{}}\n",
+                    "try {{ if (typeof {name} !== 'undefined') {{ globalThis[{q}] = {name}; __teams_persist_value({q}, {name}); }} else if ({q} in globalThis) {{ __teams_persist_value({q}, globalThis[{q}]); }} }} catch (_) {{ try {{ if ({q} in globalThis) __teams_persist_value({q}, globalThis[{q}]); }} catch (_) {{}} }}\n",
                     q = serde_json::to_string(name).unwrap()
                 ));
             }
@@ -3400,43 +3506,100 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
     let result = eval_result?;
     let mut h = host.borrow_mut();
 
-    if !cfg.fresh {
-        if let Some(st) = h.saved_vars.remove("state")
-            && st.is_object()
-        {
-            session.state = st;
-        }
-        for (k, v) in std::mem::take(&mut h.saved_vars) {
-            session.fns.remove(&k);
-            session.vars.insert(k, v);
-        }
-        for (k, src) in std::mem::take(&mut h.saved_fns) {
-            session.vars.remove(&k);
-            session.fns.insert(k, src);
-        }
-    }
-
     let mut spilled = None;
-    if !cfg.full
-        && !cfg.fresh
-        && let Some(ref val) = result
-    {
-        let encoded = serde_json::to_string_pretty(val).unwrap_or_default();
-        if encoded.len() > cfg.max_inline_bytes {
-            let var_name = format!("$out{}", session.next_out_id);
-            session.next_out_id += 1;
-            let summary = summarize_spilled_value(val, &var_name, encoded.len());
-            session.outs.push((var_name.clone(), val.clone()));
-            spilled = Some(SpillInfo {
-                var: var_name,
-                bytes: encoded.len(),
-                summary,
-            });
-        }
-    }
+    if let Some(initial) = initial_session {
+        let new_state = h.saved_vars.remove("state").filter(|st| st.is_object());
+        let saved_vars = std::mem::take(&mut h.saved_vars);
+        let saved_fns = std::mem::take(&mut h.saved_fns);
 
-    if !cfg.fresh {
-        save_session(&session_name, &mut session)?;
+        let state_changed = new_state.as_ref().is_some_and(|st| st != &initial.state);
+        let changed_vars: Vec<(String, Value)> = saved_vars
+            .iter()
+            .filter(|(k, v)| initial.vars.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let changed_fns: Vec<(String, String)> = saved_fns
+            .iter()
+            .filter(|(k, src)| initial.fns.get(*k) != Some(*src))
+            .map(|(k, src)| (k.clone(), src.clone()))
+            .collect();
+        let removed_keys: Vec<String> = initial
+            .vars
+            .keys()
+            .chain(initial.fns.keys())
+            .filter(|k| !saved_vars.contains_key(*k) && !saved_fns.contains_key(*k))
+            .cloned()
+            .collect();
+        let spill_bytes = if !cfg.full
+            && let Some(ref val) = result
+        {
+            let encoded = serde_json::to_string_pretty(val).unwrap_or_default();
+            (encoded.len() > cfg.max_inline_bytes).then_some(encoded.len())
+        } else {
+            None
+        };
+
+        let dirty = cfg.reset
+            || state_changed
+            || !changed_vars.is_empty()
+            || !changed_fns.is_empty()
+            || !removed_keys.is_empty()
+            || spill_bytes.is_some();
+
+        if dirty {
+            let _guard = acquire_session_lock(&session_name, true);
+            let mut target = load_session_unlocked(&session_name);
+            if cfg.reset {
+                target.vars.clear();
+                target.fns.clear();
+                target.outs.clear();
+                target.next_out_id = 1;
+            }
+            if state_changed && let Some(Value::Object(new_map)) = new_state {
+                if !target.state.is_object() {
+                    target.state = default_state_obj();
+                }
+                if let Value::Object(ref mut tgt_map) = target.state {
+                    let init_map = initial.state.as_object();
+                    for (k, v) in &new_map {
+                        if init_map.and_then(|m| m.get(k)) != Some(v) {
+                            tgt_map.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if let Some(im) = init_map {
+                        for k in im.keys() {
+                            if !new_map.contains_key(k) {
+                                tgt_map.remove(k);
+                            }
+                        }
+                    }
+                }
+            }
+            for k in removed_keys {
+                target.vars.remove(&k);
+                target.fns.remove(&k);
+            }
+            for (k, v) in changed_vars {
+                target.fns.remove(&k);
+                target.vars.insert(k, v);
+            }
+            for (k, src) in changed_fns {
+                target.vars.remove(&k);
+                target.fns.insert(k, src);
+            }
+            if let (Some(bytes), Some(val)) = (spill_bytes, result.as_ref()) {
+                let var_name = format!("$out{}", target.next_out_id);
+                target.next_out_id += 1;
+                let summary = summarize_spilled_value(val, &var_name, bytes, &session_name);
+                target.outs.push((var_name.clone(), val.clone()));
+                spilled = Some(SpillInfo {
+                    var: var_name,
+                    bytes,
+                    summary,
+                });
+            }
+            save_session_unlocked(&session_name, &mut target)?;
+        }
     }
 
     Ok(ReplOutcome {

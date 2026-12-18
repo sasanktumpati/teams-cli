@@ -267,6 +267,7 @@ interface AuthStatus {
   tenant: string;
   clientId: string;
   scopes: string[];
+  sharedFilesAccess: boolean;
   expiresAt: string | null;
   accessTokenValid: boolean;
   hasRefreshToken: boolean;

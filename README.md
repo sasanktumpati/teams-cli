@@ -162,11 +162,11 @@ An explicit limit also applies while streaming if the size is unknown. Disk spac
 
 ### Microsoft Graph file auth
 
-Sign in once to enable zero-friction SharePoint/OneDrive file uploads (`teams msg send --file`) and downloads (`teams file fetch`):
+Sign in once to enable zero-friction SharePoint/OneDrive file uploads (`teams msg send --file`) and shared-file downloads (`teams file fetch`). Uses Microsoft Teams' pre-authorized first-party client (`Files.ReadWrite.All`, `Sites.ReadWrite.All`) so no tenant admin consent is required:
 
 ```sh
-teams auth login                 # Opens browser; stores refresh token in macOS Keychain
-teams auth login --device-code   # Headless / SSH alternative
+teams auth login                 # Copies code to clipboard, opens browser, stores refresh token in Keychain
+teams auth login --device-code   # Headless / SSH mode (prints URL + code without opening browser)
 teams auth status
 teams auth logout
 ```

@@ -1,6 +1,6 @@
 [package]
 name = "teams-cli"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 rust-version = "1.95"
 description = "Durable local archive, CLI, and authenticated loopback HTTP API for the Microsoft Teams (v2) desktop cache on macOS"
@@ -29,22 +29,22 @@ aes = "0.9"
 base64 = "0.23"
 cbc = { version = "0.2", features = ["alloc"] }
 clap = { version = "4.6", features = ["derive"] }
-ctrlc = { version = "3.4", features = ["termination"] }
+ctrlc = { version = "3.5", features = ["termination"] }
 flate2 = "1.1"
 getrandom = "0.4"
 hex = "0.4"
-jiff = "1.0"
+jiff = "1.1"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 pulldown-cmark = { version = "0.13", default-features = false }
-regex = "1.11"
+regex = "1.13"
 rquickjs = "0.15"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha1 = "0.11"
 sha2 = "0.11"
 snap = "1.1"
-tempfile = "3.13"
+tempfile = "3.27"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
 url = "2.5"
 xz2 = "0.1"

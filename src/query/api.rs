@@ -2450,7 +2450,7 @@ pub fn chat_members(conn: &Connection, chat: &str) -> Result<Value, ApiError> {
     let mut mri_set: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push_mri = |m: String| {
-        if !m.is_empty() && seen.insert(m.clone()) {
+        if !m.is_empty() && m != row.id && !m.starts_with("19:") && !m.starts_with("48:") && seen.insert(m.clone()) {
             mri_set.push(m);
         }
     };

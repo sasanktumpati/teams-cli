@@ -35,6 +35,31 @@ pub(super) struct File {
     pub url: String,
 }
 
+fn parse_graph_error_detail(resp: ureq::http::Response<ureq::Body>) -> Option<String> {
+    let mut body = Vec::new();
+    let _ = resp.into_body().into_reader().take(16 * 1024).read_to_end(&mut body);
+    let val: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let err = val.get("error")?;
+    let code = err.get("code").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let msg = err.get("message").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(160)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let c = sanitize(code);
+    let m = sanitize(msg);
+    match (c.is_empty(), m.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(c),
+        (true, false) => Some(m),
+        (false, false) => Some(format!("{c}: {m}")),
+    }
+}
+
 fn endpoint(base: &str, link: &str) -> Result<String, FetchError> {
     if !supported(link) {
         return Err(FetchError(
@@ -85,10 +110,19 @@ pub(super) fn resolve(att: &ResolvedAttachment) -> Result<File, FetchError> {
     }
     if status == 403 {
         crate::trace::note("download.graph_lookup_failed");
-        return Err(FetchError(
-            "Microsoft Graph denied access to this file (HTTP 403). Check file permissions or run `teams auth login`."
-                .into(),
-        ));
+        let detail = parse_graph_error_detail(resp);
+        if !graph_auth::has_shared_files_scope() {
+            return Err(FetchError(
+                "Microsoft Graph denied access to this file (HTTP 403). Your current Graph token is missing \
+                 Files.Read.All / Files.ReadWrite.All (required for shared OneDrive/SharePoint files). \
+                 Run `teams auth login` once to grant shared-file access and retry."
+                    .into(),
+            ));
+        }
+        let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+        return Err(FetchError(format!(
+            "Microsoft Graph denied access to this file (HTTP 403){suffix}. Check file permissions or run `teams auth login`."
+        )));
     }
     if status == 404 {
         crate::trace::note("download.graph_lookup_failed");
