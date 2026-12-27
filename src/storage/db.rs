@@ -1,13 +1,37 @@
 use crate::paths;
-use rusqlite::{Connection, OpenFlags, Result};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Result};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub const RW_CACHE_KIB: i64 = -16_000;
 pub const RO_CACHE_KIB: i64 = -512;
 pub const BUSY_TIMEOUT_MS: i64 = 30_000;
 pub const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn enable_wal_with_retry(conn: &Connection) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+    let mut backoff_ms = 5u64;
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            Ok(()) => return Ok(()),
+            Err(e) if is_sqlite_busy(&e) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(100);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 pub const ACTIVITY_SQL: &str = "MAX(COALESCE(c.last_message_at, 0), COALESCE((SELECT MAX(x.arrived_at) FROM messages x WHERE x.conversation_id = c.id), 0))";
 pub const MESSAGE_COUNT_SQL: &str =
@@ -40,10 +64,10 @@ pub fn connect_rw(path: Option<&Path>) -> Result<Connection> {
     if is_new {
         let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
     }
+    conn.execute_batch(&format!("PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};"))?;
+    enable_wal_with_retry(&conn)?;
     conn.execute_batch(&format!(
-        "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = {RW_CACHE_KIB};
          PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES};"

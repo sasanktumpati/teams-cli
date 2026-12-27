@@ -209,6 +209,24 @@ fn intuitive_subcommand_aliases_work() {
     let (_td, h) = home();
     let read = teams_json(&h, &["msg", "read", "Launch crew", "-n", "2"]);
     assert_eq!(read["chat"]["name"], "Launch crew");
+    let via_flag = teams_json(&h, &["message", "list", "--chat", "Launch crew", "-n", "2"]);
+    assert_eq!(via_flag["chat"]["name"], "Launch crew");
+    assert_eq!(
+        teams(&h, &["message", "list", "Launch crew", "--chat", "Launch crew"]).code,
+        2
+    );
+    for flag in ["--search", "--query", "--filter"] {
+        let chats = teams_json(&h, &["chat", "list", flag, "Launch"]);
+        assert_eq!(chats["chats"].as_array().unwrap().len(), 1);
+        assert_eq!(chats["chats"][0]["name"], "Launch crew");
+        let people = teams_json(&h, &["people", flag, "Ada"]);
+        assert_eq!(people["people"].as_array().unwrap().len(), 1);
+        assert_eq!(people["people"][0]["name"], "Ada Lovelace");
+        let files = teams_json(&h, &["file", "list", flag, "deck"]);
+        assert!(files["attachments"].is_array());
+        let meetings = teams_json(&h, &["meetings", flag, "sync"]);
+        assert!(meetings["meetings"].is_array());
+    }
     assert_eq!(teams(&h, &["file", "download", "--help"]).code, 0);
     assert_eq!(teams(&h, &["presence", "check", "--help"]).code, 0);
     assert_eq!(teams(&h, &["presence", "ooo", "--help"]).code, 0);
@@ -231,6 +249,8 @@ fn doctor_check_failure_is_recorded_as_check_failed_not_runtime_error() {
         .expect("doctor row in stats");
     assert_eq!(row["outcomes"]["check_failed"], 1);
     assert!(row["outcomes"].get("runtime_error").is_none());
+    assert_eq!(row["usageErrors"], 0);
+    assert_eq!(stats["usageErrors"], 0);
 }
 
 #[test]

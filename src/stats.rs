@@ -278,7 +278,7 @@ fn report(db: &Connection, since: &str, errors: bool, raw: bool) -> rusqlite::Re
             let outcomes: std::collections::BTreeMap<String, i64> =
                 serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default();
             let misuse = failures
-                - ["live_error", "api_error", "runtime_error"]
+                - ["live_error", "api_error", "runtime_error", "check_failed", "nonzero"]
                     .iter()
                     .filter_map(|key| outcomes.get(*key))
                     .sum::<i64>();

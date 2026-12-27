@@ -345,6 +345,7 @@ pub enum Commands {
         person: Vec<String>,
         #[arg(
             long,
+            aliases = ["search", "query", "filter"],
             conflicts_with = "person",
             help = "Filter list by name, email, or job title substring"
         )]
@@ -401,7 +402,11 @@ pub enum Commands {
     Meetings {
         #[command(flatten)]
         time: TimeRangeArgs,
-        #[arg(long, help = "Filter by subject, organizer, location, or attendee substring")]
+        #[arg(
+            long,
+            aliases = ["search", "query", "filter"],
+            help = "Filter by subject, organizer, location, or attendee substring"
+        )]
         grep: Option<String>,
         #[arg(long, help = "Show cached AI meeting recaps, summaries, and action items")]
         recaps: bool,
@@ -587,7 +592,7 @@ pub enum Commands {
 
     #[command(hide = true)]
     Chats {
-        #[arg(long)]
+        #[arg(long, aliases = ["search", "query", "filter"])]
         grep: Option<String>,
         #[arg(long, value_parser = ["chat", "channel", "meeting", "team", "community", "system"])]
         kind: Option<String>,
@@ -604,7 +609,7 @@ pub enum Commands {
     #[command(hide = true, alias = "read")]
     Messages {
         chat: Option<String>,
-        #[arg(long = "chat", hide = true)]
+        #[arg(long = "chat", hide = true, conflicts_with = "chat")]
         chat_flag: Option<String>,
         #[arg(long)]
         around: Option<String>,
@@ -635,7 +640,7 @@ pub enum Commands {
     #[command(hide = true)]
     Attachments {
         query: Vec<String>,
-        #[arg(long)]
+        #[arg(long, aliases = ["search", "query", "filter"])]
         grep: Option<String>,
         #[arg(long)]
         chat: Option<String>,
@@ -691,7 +696,11 @@ pub enum Commands {
 pub enum ChatAction {
     #[command(about = "List chats, channels and meetings by recent activity")]
     List {
-        #[arg(long, help = "Filter chats by name fragment or exact conversation id")]
+        #[arg(
+            long,
+            aliases = ["search", "query", "filter"],
+            help = "Filter chats by name fragment or exact conversation id"
+        )]
         grep: Option<String>,
         #[arg(
             long,
@@ -853,6 +862,8 @@ pub enum MessageAction {
     List {
         #[arg(help = "Chat name fragment or conversation id")]
         chat: Option<String>,
+        #[arg(long = "chat", hide = true, conflicts_with = "chat")]
+        chat_flag: Option<String>,
         #[arg(long, help = "Message id (or chatId/msgId) to inspect with surrounding context")]
         around: Option<String>,
         #[arg(
@@ -1155,7 +1166,11 @@ pub enum FileAction {
     List {
         #[arg(help = "Filter by file name or URL substring")]
         query: Vec<String>,
-        #[arg(long, help = "Filter by file name or URL substring (alias for positional QUERY)")]
+        #[arg(
+            long,
+            aliases = ["search", "query", "filter"],
+            help = "Filter by file name or URL substring (alias for positional QUERY)"
+        )]
         grep: Option<String>,
         #[arg(long, help = "Limit to one chat (name fragment or id)")]
         chat: Option<String>,
@@ -2310,6 +2325,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             json,
         } => run_message(MessageAction::List {
             chat: chat.or(chat_flag),
+            chat_flag: None,
             around,
             context,
             thread,
@@ -3565,6 +3581,7 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
     match action {
         MessageAction::List {
             chat,
+            chat_flag,
             around,
             context,
             thread,
@@ -3578,6 +3595,7 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
             events,
             json,
         } => {
+            let chat = chat.or(chat_flag);
             maybe_sync_before_read(do_sync)?;
             if do_live {
                 let target_chat = chat.clone().or_else(|| {

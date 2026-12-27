@@ -394,6 +394,39 @@ fn concurrent_openers_take_one_pre_migration_backup() {
 }
 
 #[test]
+fn concurrent_connect_rw_transitions_delete_journal_to_wal_without_busy() {
+    let (_g, _td, home) = fresh_home();
+    for round in 0..8 {
+        let path = home.join(format!("wal-race-{round}.sqlite3"));
+        old_archive(&path, 3);
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM messages;")
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (b, p) = (barrier.clone(), path.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    archive::connect(Some(&p)).map(drop).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        holder.execute_batch("ROLLBACK;").unwrap();
+        drop(holder);
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        let conn = archive::connect(Some(&path)).unwrap();
+        let jm: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(jm.to_lowercase(), "wal");
+    }
+}
+
+#[test]
 fn refuses_archives_from_a_newer_teams_cli() {
     let (_g, _td, home) = fresh_home();
     let path = home.join("archive.sqlite3");
