@@ -124,11 +124,19 @@ fn https_default_port_host(url_str: &str) -> Option<String> {
     Some(parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase())
 }
 
+fn normalized_regional_query(url: &Url) -> Vec<(String, String)> {
+    url.query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("redirect"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
 fn is_same_regional_path(orig_url: &str, target_url: &str) -> bool {
     let (Ok(orig), Ok(next)) = (Url::parse(orig_url), Url::parse(target_url)) else {
         return false;
     };
-    orig.path().trim_end_matches('/') == next.path().trim_end_matches('/') && orig.query() == next.query()
+    orig.path().trim_end_matches('/') == next.path().trim_end_matches('/')
+        && normalized_regional_query(&orig) == normalized_regional_query(&next)
 }
 
 type CacheFingerprint = (u64, u64, i64, i64, u64);
@@ -564,5 +572,50 @@ mod tests {
         fs::set_permissions(&real_copy, fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink(&real_copy, &path).unwrap();
         assert!(cached_regional_url_at(&path, orig, 2_000).is_none());
+    }
+
+    #[test]
+    fn regional_redirect_cache_ignores_redirect_query_marker_but_rejects_other_query_changes() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("regional-endpoints.json");
+        let orig = "https://presence.teams.microsoft.com/v1/me/presence";
+
+        store_regional_redirect_at(
+            &path,
+            orig,
+            "https://noam.presence.teams.microsoft.com/v1/me/presence?error=denied",
+            1_000,
+        );
+        assert!(!path.exists());
+
+        store_regional_redirect_at(
+            &path,
+            "https://presence.teams.microsoft.com/v1/me/presence?x=1",
+            "https://noam.presence.teams.microsoft.com/v1/me/presence?redirect=true",
+            1_000,
+        );
+        assert!(!path.exists());
+
+        store_regional_redirect_at(
+            &path,
+            orig,
+            "https://noam.presence.teams.microsoft.com/v1/me/presence?redirect=true",
+            1_000,
+        );
+        assert_eq!(
+            cached_regional_url_at(&path, orig, 1_000).as_deref(),
+            Some("https://noam.presence.teams.microsoft.com/v1/me/presence")
+        );
+
+        store_regional_redirect_at(
+            &path,
+            "https://presence.teams.microsoft.com/v1/me/presence?x=1",
+            "https://emea.presence.teams.microsoft.com/v1/me/presence?x=1&Redirect=1",
+            2_000,
+        );
+        assert_eq!(
+            cached_regional_url_at(&path, orig, 2_000).as_deref(),
+            Some("https://emea.presence.teams.microsoft.com/v1/me/presence")
+        );
     }
 }
