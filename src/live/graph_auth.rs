@@ -476,7 +476,16 @@ fn post_form_json(url: &str, pairs: &[(&str, &str)]) -> Result<(u16, Value), Str
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Accept", "application/json")
         .send(body.as_bytes())
-        .map_err(|e| format!("OAuth request failed: {e}"))?;
+        .map_err(|e| {
+            crate::trace::network_error(&e);
+            let secrets: Vec<&str> = pairs
+                .iter()
+                .filter(|(k, _)| matches!(*k, "refresh_token" | "code" | "code_verifier" | "device_code"))
+                .map(|(_, v)| *v)
+                .collect();
+            let reason = transport::redact_secrets(&e.to_string(), &secrets);
+            format!("OAuth request failed: {reason}")
+        })?;
     let status = resp.status().as_u16();
     let mut raw = String::new();
     let _ = resp.into_body().into_reader().take(256 * 1024).read_to_string(&mut raw);
@@ -603,7 +612,7 @@ fn status_json(rec: Option<&GraphTokenRecord>) -> Value {
 }
 
 pub fn is_authenticated() -> bool {
-    load_stored_record(true).ok().flatten().is_some()
+    load_stored_record(false).ok().flatten().is_some()
 }
 
 pub fn status() -> Value {

@@ -237,3 +237,17 @@ fn unknown_size_still_enforces_limit_during_streaming() {
     assert!(err.0.contains("--max-bytes"), "{err}");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn dry_run_does_not_create_output_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested_dir = dir.path().join("does-not-exist-yet");
+    let dest = nested_dir.join("result.zip");
+    let (att, server) = serve(|mut socket| {
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n").unwrap();
+    });
+    let res = download(&att, dest.to_str(), DEFAULT_MAX_BYTES, true, transport::READ_TIMEOUT).unwrap();
+    server.join().unwrap();
+    assert_eq!(res["dryRun"], true);
+    assert!(!nested_dir.exists(), "dry-run must not create parent directories");
+}

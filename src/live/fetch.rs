@@ -592,16 +592,23 @@ fn check_disk_headroom(dir: &Path, needed_bytes: u64) -> Result<(), FetchError> 
     Ok(())
 }
 
-fn resolve_dest(out: Option<&str>, filename: &str, msg_id: Option<&str>) -> PathBuf {
+fn resolve_dest(out: Option<&str>, filename: &str, msg_id: Option<&str>, create_dirs: bool) -> PathBuf {
     let Some(out_s) = out else {
-        return disambiguate_dest(downloads_dir().join(filename), msg_id);
+        let dir = if create_dirs {
+            downloads_dir()
+        } else {
+            paths::home_path().join("downloads")
+        };
+        return disambiguate_dest(dir.join(filename), msg_id);
     };
     let p = paths::expanduser(out_s);
     if p.is_dir() || out_s.ends_with('/') {
-        let _ = fs::create_dir_all(&p);
+        if create_dirs {
+            let _ = fs::create_dir_all(&p);
+        }
         return disambiguate_dest(p.join(filename), msg_id);
     }
-    if let Some(parent) = p.parent() {
+    if create_dirs && let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
     p
@@ -774,7 +781,7 @@ fn fetch_one_resolved(att: &ResolvedAttachment, options: FetchOptions<'_>) -> Re
                      If expected, retry with --max-bytes {src_len}."
                 )));
             }
-            let dest = resolve_dest(out, &clean, att.message_id.as_deref());
+            let dest = resolve_dest(out, &clean, att.message_id.as_deref(), true);
             let parent = dest.parent().unwrap_or_else(|| Path::new("."));
             check_disk_headroom(parent, src_len)?;
             let copied_sz = paths::atomic_copy_file(&od_path, &dest, 0o600, ".teams-fetch-")
@@ -853,7 +860,7 @@ fn download_via_graph(
     let file = graph::resolve(att)?;
     if options.dry_run {
         let name = sanitize_filename(&file.name);
-        let dest = resolve_dest(options.out, &name, att.message_id.as_deref());
+        let dest = resolve_dest(options.out, &name, att.message_id.as_deref(), false);
         return Ok(json!({
             "dryRun": true,
             "path": dest.to_string_lossy(),
@@ -992,12 +999,25 @@ fn transfer(
                 .inspect(|resp| {
                     crate::trace::download_response(resp.status().as_u16(), hop, head, is_sharepoint(&parsed))
                 })
-                .inspect_err(|_| crate::trace::note("download.network_error"))
+                .inspect_err(|e| crate::trace::network_error_event("download.network_error", e))
                 .map_err(|e| {
                     if options.graph {
                         FetchError("Graph file transfer failed. Check the connection and retry with --graph.".into())
                     } else {
-                        FetchError(format!("Download failed: {e}"))
+                        let mut secrets: Vec<&str> = Vec::new();
+                        if !hdr.is_empty() {
+                            secrets.push(&hdr);
+                            for part in hdr.split(';') {
+                                if let Some((_, v)) = part.split_once('=') {
+                                    let trimmed = v.trim();
+                                    if trimmed.len() >= 6 {
+                                        secrets.push(trimmed);
+                                    }
+                                }
+                            }
+                        }
+                        let reason = transport::redact_secrets(&e.to_string(), &secrets);
+                        FetchError(format!("Download failed: {reason}"))
                     }
                 })
         };
@@ -1079,7 +1099,7 @@ fn transfer(
     }
     if dry_run {
         let filename = choose_filename(att, content_disp.as_deref(), &current_url, &content_type);
-        let dest = resolve_dest(out, &filename, att.message_id.as_deref());
+        let dest = resolve_dest(out, &filename, att.message_id.as_deref(), false);
         return Ok(json!({
             "dryRun": true,
             "path": dest.to_string_lossy(),
@@ -1105,7 +1125,7 @@ fn transfer(
         let timeout = e.kind() == std::io::ErrorKind::TimedOut
             || matches!(
                 e.get_ref().and_then(|err| err.downcast_ref::<ureq::Error>()),
-                Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+                Some(ureq::Error::Timeout(_))
             );
         crate::trace::read_failure(timeout, received, content_len);
         let reason = if timeout {
@@ -1132,7 +1152,7 @@ fn transfer(
     }
 
     let filename = choose_filename(att, content_disp.as_deref(), &current_url, &content_type);
-    let dest = resolve_dest(out, &filename, att.message_id.as_deref());
+    let dest = resolve_dest(out, &filename, att.message_id.as_deref(), true);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     check_disk_headroom(parent, content_len.unwrap_or(first.len() as u64))?;
     let mut rnd = [0u8; 6];

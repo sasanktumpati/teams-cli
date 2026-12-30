@@ -1231,10 +1231,19 @@ impl LiveService {
             return Err(LiveError::bad("Draft message text cannot be empty."));
         }
 
+        let draft_id_trimmed = req.draft_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let scope = resolve_scope(principal);
-        let (resolved, display_name, mentions) = archive.with_conn(|conn| {
+        let (resolved, display_name, mentions, existing_draft_conv) = archive.with_conn(|conn| {
             let (chat, _) = resolve::resolve_chat_scoped(conn, &req.target, Strictness::Strict, scope)?;
             policy::authorize_principal(principal, action, Some(&chat.id))?;
+            let existing_conv = draft_id_trimmed.and_then(|did| {
+                conn.and_then(|db| crate::query::views::draft_conversation_id(db, did))
+                    .or_else(|| {
+                        did.strip_prefix("-4.")
+                            .filter(|s| s.starts_with("19:") || *s == "48:notes")
+                            .map(String::from)
+                    })
+            });
             if chat.id.starts_with("48:") {
                 return Err(LiveError::bad(
                     "Drafts and scheduled messages are only supported in chats and channels (not '48:notes' or system feeds).",
@@ -1251,10 +1260,46 @@ impl LiveService {
                     mspecs.push(MentionSpec::person(p.mri, p.name));
                 }
             }
-            Ok((chat, disp, mspecs))
+            Ok((chat, disp, mspecs, existing_conv))
         })?;
 
-        let auth_check = policy::authorize(principal, action, Some(&resolved.id), self.daemon_writes_enabled);
+        if let Some(did) = draft_id_trimmed
+            && !principal.is_cli
+            && principal.allow_chats.is_some()
+        {
+            match existing_draft_conv.as_deref() {
+                Some(existing_cid) => {
+                    policy::authorize_principal(principal, action, Some(existing_cid))?;
+                    policy::authorize_principal(principal, Action::UpdateDraft, Some(existing_cid))?;
+                }
+                None => {
+                    return Err(LiveError::forbidden(
+                        "chat_not_allowed",
+                        format!(
+                            "Token '{}' has a --chats allowlist and draft {:?} could not be matched to an allowed conversation.",
+                            principal.name, did
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let auth_check = policy::authorize(principal, action, Some(&resolved.id), self.daemon_writes_enabled).and_then(
+            |()| match (draft_id_trimmed, existing_draft_conv.as_deref()) {
+                (Some(_), Some(existing_cid)) => {
+                    policy::authorize(principal, action, Some(existing_cid), self.daemon_writes_enabled)
+                }
+                (Some(did), None) if policy::global_allowlist().is_some() => Err(LiveError::forbidden(
+                    "chat_not_allowed",
+                    format!(
+                        "Draft {:?} could not be matched to an allowed conversation while {} is set.",
+                        did,
+                        policy::ALLOWLIST_ENV
+                    ),
+                )),
+                _ => Ok(()),
+            },
+        );
         let composed = compose::compose_message(&ComposeInput {
             text: req.text.clone(),
             format: req.format,
@@ -1389,7 +1434,21 @@ impl LiveService {
             Action::DeleteDraft,
             target_conv.as_deref(),
             self.daemon_writes_enabled,
-        );
+        )
+        .and_then(|()| {
+            if target_conv.is_none() && policy::global_allowlist().is_some() {
+                Err(LiveError::forbidden(
+                    "chat_not_allowed",
+                    format!(
+                        "Draft {:?} could not be matched to an allowed conversation while {} is set.",
+                        draft_id,
+                        policy::ALLOWLIST_ENV
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        });
 
         if req.dry_run {
             return Ok(json!({

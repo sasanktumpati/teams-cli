@@ -2612,3 +2612,106 @@ fn out_of_office_graph_routes_validation_and_presence_fields_work() {
         }
     }
 }
+
+#[test]
+fn save_draft_update_enforces_allow_chats_for_existing_draft_conversation() {
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+    let conn = teams_cli::storage::archive::connect(Some(&home.join("archive.sqlite3"))).unwrap();
+    let draft_raw = json!({
+        "id": "draft-in-group",
+        "innerThreadId": GROUP,
+        "draftType": "RegularDraft",
+        "message": { "id": "draft-in-group", "content": "<p>secret draft</p>" }
+    });
+    conn.execute(
+        "INSERT INTO record_versions (source, record_key, hash, data, captured_at) VALUES (?, ?, ?, ?, ?)",
+        rusqlite::params![
+            "streams-replychain-manager/drafts",
+            "draft-in-group",
+            "h-draft-1",
+            teams_cli::storage::archive::encode_record(&draft_raw),
+            1_795_000_000_000i64
+        ],
+    )
+    .unwrap();
+
+    let (base, seen, handle) = mock_upstream(1, |_req| (200, vec![], "{}".to_string()));
+    let endpoints = ServiceEndpoints {
+        chatsvc_base: base,
+        ..Default::default()
+    };
+    let live = LiveService::with_session(fake_session(), endpoints, true);
+    let dm_only = Principal {
+        id: "tok-dm".to_string(),
+        name: "dm-only".to_string(),
+        is_cli: false,
+        scopes: vec![Scope::Read, Scope::Send, Scope::Modify],
+        allow_chats: Some(vec![DM_BOB.to_string()]),
+    };
+
+    let err_cross = live
+        .save_draft(
+            ArchiveSource::Conn(&conn),
+            &dm_only,
+            teams_cli::live::service::messages::DraftRequest {
+                draft_id: Some("draft-in-group".to_string()),
+                target: DM_BOB.to_string(),
+                text: "attempt retarget".to_string(),
+                format: BodyFormat::Plain,
+                reply_to: None,
+                subject: None,
+                importance: Importance::Normal,
+                mentions: Vec::new(),
+                send_at: None,
+                idempotency_key: None,
+                dry_run: true,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_cross.code, "chat_not_allowed");
+
+    let err_unmatched = live
+        .save_draft(
+            ArchiveSource::Conn(&conn),
+            &dm_only,
+            teams_cli::live::service::messages::DraftRequest {
+                draft_id: Some("draft-unknown".to_string()),
+                target: DM_BOB.to_string(),
+                text: "attempt unknown".to_string(),
+                format: BodyFormat::Plain,
+                reply_to: None,
+                subject: None,
+                importance: Importance::Normal,
+                mentions: Vec::new(),
+                send_at: None,
+                idempotency_key: None,
+                dry_run: true,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_unmatched.code, "chat_not_allowed");
+
+    let ok = live
+        .save_draft(
+            ArchiveSource::Conn(&conn),
+            &dm_only,
+            teams_cli::live::service::messages::DraftRequest {
+                draft_id: Some(format!("-4.{DM_BOB}")),
+                target: DM_BOB.to_string(),
+                text: "allowed update".to_string(),
+                format: BodyFormat::Plain,
+                reply_to: None,
+                subject: None,
+                importance: Importance::Normal,
+                mentions: Vec::new(),
+                send_at: None,
+                idempotency_key: None,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(ok["updated"], true);
+    handle.join().unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}

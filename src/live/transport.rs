@@ -97,6 +97,29 @@ pub fn is_safe_regional_redirect(orig_url: &str, location: &str) -> Option<Strin
 
 const MAX_REGIONAL_REDIRECTS: usize = 2;
 pub const REGIONAL_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+const MAX_RESPONSE_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn is_transient_offline_or_timeout(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Timeout(_) | ureq::Error::HostNotFound => true,
+        ureq::Error::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::NetworkDown
+                | std::io::ErrorKind::HostUnreachable
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn parse_retry_after_secs(headers: &ureq::http::HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RegionalCacheFile {
@@ -277,6 +300,50 @@ pub fn validate_endpoint_url(url_str: &str) -> Result<(), LiveError> {
     Ok(())
 }
 
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "tempauth",
+    "sig",
+    "access_token",
+    "token",
+    "auth",
+    "code",
+    "client_secret",
+    "refresh_token",
+    "skypetoken",
+];
+
+fn redact_sensitive_query_params(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in SENSITIVE_QUERY_KEYS {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower = out[search_from..].to_ascii_lowercase();
+            let needle = format!("{key}=");
+            let Some(rel) = lower.find(&needle) else {
+                break;
+            };
+            let pos = search_from + rel;
+            let boundary_ok = pos == 0 || matches!(out.as_bytes()[pos - 1], b'?' | b'&' | b';' | b' ' | b'"' | b'\'');
+            let val_start = pos + needle.len();
+            if !boundary_ok {
+                search_from = val_start;
+                continue;
+            }
+            let val_end = out[val_start..]
+                .find(['&', ' ', '\t', '\r', '\n', '"', '\'', ')', '>', ']'])
+                .map(|off| val_start + off)
+                .unwrap_or(out.len());
+            if val_end > val_start && &out[val_start..val_end] != "[redacted]" {
+                out.replace_range(val_start..val_end, "[redacted]");
+                search_from = val_start + "[redacted]".len();
+            } else {
+                search_from = val_end;
+            }
+        }
+    }
+    out
+}
+
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_string();
     for s in secrets {
@@ -284,7 +351,7 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
             out = out.replace(s, "[redacted]");
         }
     }
-    out
+    redact_sensitive_query_params(&out)
 }
 
 #[derive(Debug, Clone)]
@@ -314,12 +381,8 @@ impl Transport {
         }
     }
 
-    fn get_agent(&self, timeout: Duration) -> std::borrow::Cow<'_, ureq::Agent> {
-        if timeout == WRITE_TIMEOUT {
-            std::borrow::Cow::Borrowed(self.shared_agent.get_or_init(|| agent(WRITE_TIMEOUT)))
-        } else {
-            std::borrow::Cow::Owned(agent(timeout))
-        }
+    pub fn shared_agent(&self) -> &ureq::Agent {
+        self.shared_agent.get_or_init(|| agent(WRITE_TIMEOUT))
     }
 
     pub fn request_bytes(
@@ -332,13 +395,23 @@ impl Transport {
         timeout: Duration,
     ) -> Result<HttpResponse, LiveError> {
         validate_endpoint_url(url)?;
-        let ag = self.get_agent(timeout);
+        let ag = self.shared_agent();
         let cache_path = paths::regional_endpoints_path_ro();
         let (mut current_url, mut used_cached_host) = match cached_regional_url_at(&cache_path, url, now_unix_secs()) {
             Some(cached) => (cached, true),
             None => (url.to_string(), false),
         };
+        let custom_timeout = timeout != WRITE_TIMEOUT;
         let send_without_body = |mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, has_ua: bool| {
+            if custom_timeout {
+                req = req
+                    .config()
+                    .timeout_send_request(Some(timeout))
+                    .timeout_send_body(Some(timeout))
+                    .timeout_recv_response(Some(timeout))
+                    .timeout_recv_body(Some(timeout))
+                    .build();
+            }
             if !has_ua {
                 req = req.header("User-Agent", cookies::USER_AGENT);
             }
@@ -349,6 +422,15 @@ impl Transport {
         };
         let send_with_body =
             |mut req: ureq::RequestBuilder<ureq::typestate::WithBody>, has_ua: bool, body_opt: Option<&[u8]>| {
+                if custom_timeout {
+                    req = req
+                        .config()
+                        .timeout_send_request(Some(timeout))
+                        .timeout_send_body(Some(timeout))
+                        .timeout_recv_response(Some(timeout))
+                        .timeout_recv_body(Some(timeout))
+                        .build();
+                }
                 if !has_ua {
                     req = req.header("User-Agent", cookies::USER_AGENT);
                 }
@@ -398,6 +480,19 @@ impl Transport {
                             "Authentication failed (HTTP {st}). Open Microsoft Teams to refresh your session, then try again."
                         )));
                     }
+                    if st == 429 {
+                        let retry_after = parse_retry_after_secs(r.headers());
+                        let hint = retry_after.map(|s| format!(" Retry in {s}s.")).unwrap_or_default();
+                        let mut err = LiveError::new(
+                            crate::live::error::LiveErrorKind::RateLimited,
+                            "rate_limited",
+                            format!("Microsoft service rate-limited the request (HTTP 429).{hint}"),
+                        );
+                        if let Some(secs) = retry_after {
+                            err = err.with_retry_after(secs);
+                        }
+                        return Err(err);
+                    }
                     if st >= 400 {
                         let mut err_body = String::new();
                         let _ = r.into_body().into_reader().take(512).read_to_string(&mut err_body);
@@ -411,16 +506,20 @@ impl Transport {
                     }
                     let mut buf = String::new();
                     if !matches!(st, 301 | 302 | 303 | 307 | 308) {
-                        let _ = r
-                            .into_body()
+                        r.into_body()
                             .into_reader()
-                            .take(2 * 1024 * 1024)
-                            .read_to_string(&mut buf);
+                            .take(MAX_RESPONSE_BODY_BYTES)
+                            .read_to_string(&mut buf)
+                            .map_err(|e| {
+                                crate::trace::io_network_error(&e);
+                                let reason = redact_secrets(&e.to_string(), secrets);
+                                LiveError::upstream(format!("Failed reading response body: {reason}"))
+                            })?;
                     }
                     (st, loc, buf)
                 }
                 Err(t) => {
-                    if used_cached_host {
+                    if used_cached_host && !is_transient_offline_or_timeout(&t) {
                         invalidate_regional_host_at(&cache_path, url);
                         if hop < MAX_REGIONAL_REDIRECTS && matches!(method, "GET" | "HEAD" | "PUT") {
                             current_url = url.to_string();
@@ -617,5 +716,99 @@ mod tests {
             cached_regional_url_at(&path, orig, 2_000).as_deref(),
             Some("https://emea.presence.teams.microsoft.com/v1/me/presence")
         );
+    }
+
+    #[test]
+    fn transient_offline_and_timeout_classification_preserves_cache_on_offline_only() {
+        assert!(is_transient_offline_or_timeout(&ureq::Error::HostNotFound));
+        assert!(is_transient_offline_or_timeout(&ureq::Error::Timeout(
+            ureq::Timeout::Connect
+        )));
+        assert!(is_transient_offline_or_timeout(&ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out"
+        ))));
+        assert!(is_transient_offline_or_timeout(&ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NetworkDown,
+            "offline"
+        ))));
+        assert!(is_transient_offline_or_timeout(&ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "offline"
+        ))));
+        assert!(!is_transient_offline_or_timeout(&ureq::Error::ConnectionFailed));
+        assert!(!is_transient_offline_or_timeout(&ureq::Error::Tls("cert mismatch")));
+        assert!(!is_transient_offline_or_timeout(&ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused"
+        ))));
+    }
+
+    #[test]
+    fn transport_handles_http_429_and_reuses_shared_agent_across_timeouts() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base = format!("http://{addr}");
+        let handle = std::thread::spawn(move || {
+            for (idx, req) in server.incoming_requests().take(3).enumerate() {
+                match idx {
+                    0 => {
+                        let resp = tiny_http::Response::from_string("slow down")
+                            .with_status_code(429)
+                            .with_header(tiny_http::Header::from_bytes("Retry-After", "42").unwrap());
+                        let _ = req.respond(resp);
+                    }
+                    1 => {
+                        let _ = req.respond(tiny_http::Response::from_string("{\"ok\":true}"));
+                    }
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(600));
+                        let _ = req.respond(tiny_http::Response::from_string("late"));
+                    }
+                }
+            }
+        });
+
+        let tr = Transport::new(ServiceEndpoints::default());
+        let ptr_before = tr.shared_agent() as *const ureq::Agent;
+        let err = tr
+            .request_bytes("GET", &format!("{base}/rl"), &[], None, &[], WRITE_TIMEOUT)
+            .unwrap_err();
+        assert_eq!(err.kind, crate::live::error::LiveErrorKind::RateLimited);
+        assert_eq!(err.code, "rate_limited");
+        assert_eq!(err.retry_after_secs, Some(42));
+        assert_eq!(err.http_status(), 429);
+
+        let ok = tr
+            .request_bytes("GET", &format!("{base}/ok"), &[], None, &[], READ_TIMEOUT)
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ptr_before, tr.shared_agent() as *const ureq::Agent);
+
+        let timeout_err = tr
+            .request_bytes(
+                "GET",
+                &format!("{base}/slow"),
+                &[],
+                None,
+                &[],
+                Duration::from_millis(150),
+            )
+            .unwrap_err();
+        assert_eq!(timeout_err.kind, crate::live::error::LiveErrorKind::Upstream);
+        assert_eq!(ptr_before, tr.shared_agent() as *const ureq::Agent);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn redact_secrets_strips_explicit_and_sensitive_query_values() {
+        let raw = "GET https://contoso.sharepoint.com/upload?tempauth=eyJsecret123&sig=abc999&keep=yes token=tok456";
+        let cleaned = redact_secrets(raw, &["explicit-cookie-secret"]);
+        assert!(!cleaned.contains("eyJsecret123"), "{cleaned}");
+        assert!(!cleaned.contains("abc999"), "{cleaned}");
+        assert!(!cleaned.contains("tok456"), "{cleaned}");
+        assert!(cleaned.contains("keep=yes"), "{cleaned}");
+        assert!(cleaned.contains("tempauth=[redacted]"), "{cleaned}");
+        assert!(cleaned.contains("sig=[redacted]"), "{cleaned}");
     }
 }

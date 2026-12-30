@@ -553,6 +553,71 @@ fn collect_missing_people_mris(conn: &Connection) -> Vec<String> {
     out
 }
 
+fn conversation_has_resolved_name(conn: &Connection, cid: &str) -> bool {
+    conn.query_row("SELECT name FROM conversations WHERE id = ?", [cid], |r| {
+        r.get::<_, Option<String>>(0)
+    })
+    .ok()
+    .flatten()
+    .is_some_and(|name| {
+        let trimmed = name.trim();
+        !trimmed.is_empty() && trimmed != cid && !identity::is_placeholder_name(trimmed)
+    })
+}
+
+fn conversation_newest_arrived_at(conn: &Connection, cid: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT MAX(arrived_at) FROM messages WHERE conversation_id = ?",
+        [cid],
+        |r| r.get(0),
+    )
+    .ok()
+    .flatten()
+}
+
+struct ArchiveReadContext {
+    by_mri: HashMap<String, String>,
+    by_oid: HashMap<String, String>,
+    team_names: HashMap<String, String>,
+    complete_people: HashSet<String>,
+    me_mri: Option<String>,
+    conv_has_resolved_name: bool,
+    archived_newest_ms: Option<i64>,
+}
+
+fn load_archive_read_context(
+    conn: &Connection,
+    target_conv_id: Option<&str>,
+    skip_thread_metadata: bool,
+    load_newest_arrived: bool,
+) -> ArchiveReadContext {
+    let conv_has_resolved_name = target_conv_id.is_some_and(|cid| {
+        skip_thread_metadata && (cid.starts_with("48:") || conversation_has_resolved_name(conn, cid))
+    });
+    let archived_newest_ms = if load_newest_arrived {
+        target_conv_id.and_then(|cid| conversation_newest_arrived_at(conn, cid))
+    } else {
+        None
+    };
+    let (by_mri, by_oid) = load_name_maps(conn);
+    let team_names = if conv_has_resolved_name {
+        HashMap::new()
+    } else {
+        load_team_names(conn)
+    };
+    let complete_people = load_complete_people_mris(conn);
+    let me_mri = archive::me_mri(conn);
+    ArchiveReadContext {
+        by_mri,
+        by_oid,
+        team_names,
+        complete_people,
+        me_mri,
+        conv_has_resolved_name,
+        archived_newest_ms,
+    }
+}
+
 impl LiveService {
     fn hydrate_mris_best_effort(
         &self,
@@ -611,26 +676,53 @@ impl LiveService {
             Some(s) => timeutil::parse_when(Some(s), false).map_err(LiveError::bad)?,
         };
         let scope = resolve_scope(principal);
-        let target_conv_id = match req.chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(c) => {
-                let resolved = archive_src
-                    .with_conn(|conn| Ok(resolve::resolve_chat_scoped(conn, c, Strictness::Strict, scope)?.0))?;
-                Some(resolved.id)
-            }
-            None => None,
-        };
+        let load_newest_arrived = req.skip_thread_metadata && since_ms.is_none();
+        let (target_conv_id, read_ctx_opt) = archive_src.with_conn(|conn| {
+            let cid = match req.chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(c) => Some(resolve::resolve_chat_scoped(conn, c, Strictness::Strict, scope)?.0.id),
+                None => None,
+            };
+            let ctx = conn
+                .map(|c| load_archive_read_context(c, cid.as_deref(), req.skip_thread_metadata, load_newest_arrived));
+            Ok((cid, ctx))
+        })?;
 
         let tok = self.session.skypetoken()?;
         let page_size = req.page_size.clamp(1, 200);
         let max_pages = req.max_pages.clamp(1, 500);
 
-        let _lock = sync::acquire_sync_lock(60.0)
-            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
-        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
-        let (by_mri, by_oid) = load_name_maps(&conn);
-        let team_names = load_team_names(&conn);
-        let complete_people = load_complete_people_mris(&conn);
-        let me_mri = archive::me_mri(&conn).or_else(|| {
+        let read_ctx = match read_ctx_opt {
+            Some(ctx) => ctx,
+            None => match archive::connect_readonly(None) {
+                Ok(ro) => load_archive_read_context(
+                    &ro,
+                    target_conv_id.as_deref(),
+                    req.skip_thread_metadata,
+                    load_newest_arrived,
+                ),
+                Err(_) => ArchiveReadContext {
+                    by_mri: HashMap::new(),
+                    by_oid: HashMap::new(),
+                    team_names: HashMap::new(),
+                    complete_people: HashSet::new(),
+                    me_mri: None,
+                    conv_has_resolved_name: target_conv_id
+                        .as_deref()
+                        .is_some_and(|cid| req.skip_thread_metadata && cid.starts_with("48:")),
+                    archived_newest_ms: None,
+                },
+            },
+        };
+        let ArchiveReadContext {
+            by_mri,
+            by_oid,
+            team_names,
+            complete_people,
+            me_mri: archived_me_mri,
+            conv_has_resolved_name,
+            archived_newest_ms,
+        } = read_ctx;
+        let me_mri = archived_me_mri.or_else(|| {
             (!tok.skype_id.is_empty()).then(|| {
                 if tok.skype_id.starts_with("8:") {
                     tok.skype_id.clone()
@@ -657,25 +749,17 @@ impl LiveService {
 
         let mut skipped_thread_metadata = false;
         if let Some(ref cid) = target_conv_id {
-            let conv_already_known = req.skip_thread_metadata
-                && conn
-                    .query_row(
-                        "SELECT 1 FROM conversations WHERE id = ? AND name IS NOT NULL AND trim(name) != ''",
-                        [cid],
-                        |_| Ok(()),
-                    )
-                    .is_ok();
-            if conv_already_known {
+            if conv_has_resolved_name {
                 skipped_thread_metadata = true;
             } else {
-                let extra_members = match chatsvc::get_thread_members(&self.transport, &tok, cid) {
+                let extra_members = match self.track_upstream(chatsvc::get_thread_members(&self.transport, &tok, cid)) {
                     Ok(mv) => {
                         extract_member_people(&mv, &mut people);
                         extract_member_mris(&mv)
                     }
                     Err(_) => Vec::new(),
                 };
-                if let Ok(thread_val) = chatsvc::get_thread(&self.transport, &tok, cid) {
+                if let Ok(thread_val) = self.track_upstream(chatsvc::get_thread(&self.transport, &tok, cid)) {
                     extract_member_people(&thread_val, &mut people);
                     if let Some(conv) = parse_chatsvc_conversation(
                         &thread_val,
@@ -762,6 +846,7 @@ impl LiveService {
                 let mut conv_oldest: Option<i64> = None;
                 let mut conv_newest: Option<i64> = None;
                 let mut conv_complete = false;
+                let mut stopped_at_boundary = false;
                 let mut pages_for_conv = 0usize;
                 let mut conv_skipped = false;
 
@@ -798,6 +883,7 @@ impl LiveService {
                         .cloned()
                         .unwrap_or_default();
                     let mut reached_since = false;
+                    let mut reached_archive = false;
                     for raw_msg in &batch {
                         if let Some((msg, rec)) = parse_chatsvc_message(raw_msg, cid, &name_of) {
                             if !msg.sender_mri.is_empty()
@@ -814,6 +900,12 @@ impl LiveService {
                                 {
                                     reached_since = true;
                                 }
+                                if load_newest_arrived
+                                    && let Some(hi) = archived_newest_ms
+                                    && t <= hi
+                                {
+                                    reached_archive = true;
+                                }
                             }
                             if !conversations.contains_key(&msg.conversation_id) {
                                 let (cname, fb) = derive_name(&msg.conversation_id, &[], &name_of, me_mri.as_deref());
@@ -821,11 +913,7 @@ impl LiveService {
                                     msg.conversation_id.clone(),
                                     Conversation {
                                         id: msg.conversation_id.clone(),
-                                        kind: if msg.conversation_id.starts_with("48:") {
-                                            "system".to_string()
-                                        } else {
-                                            "chat".to_string()
-                                        },
+                                        kind: kind_from_chatsvc(&msg.conversation_id, "", ""),
                                         name: cname,
                                         name_is_fallback: fb || skipped_thread_metadata,
                                         topic: String::new(),
@@ -844,9 +932,11 @@ impl LiveService {
                             records.push(rec);
                         }
                     }
-                    if reached_since || batch.is_empty() {
+                    if reached_since || reached_archive || batch.is_empty() {
                         if batch.is_empty() {
                             conv_complete = true;
+                        } else {
+                            stopped_at_boundary = true;
                         }
                         break;
                     }
@@ -868,7 +958,7 @@ impl LiveService {
                 if conv_skipped {
                     continue;
                 }
-                if !conv_complete && pages_for_conv >= max_pages {
+                if !conv_complete && !stopped_at_boundary && pages_for_conv >= max_pages {
                     truncated = true;
                 }
                 state_updates.push((cid.clone(), conv_oldest, conv_newest, conv_complete));
@@ -885,12 +975,15 @@ impl LiveService {
             stats: BTreeMap::new(),
             records,
         };
+        let _lock = sync::acquire_sync_lock(60.0)
+            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
+        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
         let now = timeutil::now_ms();
         let merged = archive::apply_snapshot(&conn, &snap, Some(now)).map_err(|e| LiveError::internal(e.0))?;
         for (cid, oldest, newest, complete) in state_updates {
             update_backfill_state(&conn, &cid, oldest, newest, complete, now);
         }
-        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+        let _ = db::wal_checkpoint(&conn, "PASSIVE");
 
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
@@ -948,11 +1041,14 @@ impl LiveService {
             sender_mri: String::new(),
         };
         let raw_msg = self.track_upstream(chatsvc::get_message(&self.transport, &tok, &target))?;
-        let _lock = sync::acquire_sync_lock(30.0)
-            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
-        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
-        let (by_mri, by_oid) = load_name_maps(&conn);
-        let complete_people = load_complete_people_mris(&conn);
+        let (by_mri, by_oid, complete_people) = match archive::connect_readonly(None) {
+            Ok(ro) => {
+                let (m, o) = load_name_maps(&ro);
+                let cp = load_complete_people_mris(&ro);
+                (m, o, cp)
+            }
+            Err(_) => (HashMap::new(), HashMap::new(), HashSet::new()),
+        };
         let name_of = |mri: &str| -> String {
             by_mri
                 .get(mri)
@@ -981,8 +1077,11 @@ impl LiveService {
             stats: BTreeMap::new(),
             records,
         };
+        let _lock = sync::acquire_sync_lock(30.0)
+            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
+        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
         let _ = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
-        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+        let _ = db::wal_checkpoint(&conn, "PASSIVE");
         Ok(true)
     }
 
@@ -990,14 +1089,22 @@ impl LiveService {
         policy::authorize_principal(principal, Action::Backfill, None)?;
         let tok = self.session.skypetoken()?;
         let thread_val = self.track_upstream(chatsvc::get_thread(&self.transport, &tok, conv_id))?;
-        let members_val = chatsvc::get_thread_members(&self.transport, &tok, conv_id).ok();
-        let _lock = sync::acquire_sync_lock(30.0)
-            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
-        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
-        let (by_mri, by_oid) = load_name_maps(&conn);
-        let team_names = load_team_names(&conn);
-        let complete_people = load_complete_people_mris(&conn);
-        let me_mri = archive::me_mri(&conn);
+        let members_val = self
+            .track_upstream(chatsvc::get_thread_members(&self.transport, &tok, conv_id))
+            .ok();
+        let (by_mri, by_oid, team_names, complete_people, me_mri) = match archive::connect_readonly(None) {
+            Ok(ro) => {
+                let (m, o) = load_name_maps(&ro);
+                (
+                    m,
+                    o,
+                    load_team_names(&ro),
+                    load_complete_people_mris(&ro),
+                    archive::me_mri(&ro),
+                )
+            }
+            Err(_) => (HashMap::new(), HashMap::new(), HashMap::new(), HashSet::new(), None),
+        };
         let name_of = |mri: &str| -> String {
             by_mri
                 .get(mri)
@@ -1052,8 +1159,11 @@ impl LiveService {
             stats: BTreeMap::new(),
             records,
         };
+        let _lock = sync::acquire_sync_lock(30.0)
+            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
+        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
         let _ = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
-        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+        let _ = db::wal_checkpoint(&conn, "PASSIVE");
         Ok(json!({
             "ok": true,
             "chatId": conv_id,
@@ -1071,47 +1181,49 @@ impl LiveService {
         policy::authorize_principal(principal, Action::Backfill, None)?;
         let tok = self.session.skypetoken()?;
         let bearer = self.session.bearer_token()?;
-        let _lock = sync::acquire_sync_lock(60.0)
-            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
-        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
 
         let mut email_queries: Vec<String> = Vec::new();
         let mut mri_queries: Vec<String> = Vec::new();
         let mut seen_emails: HashSet<String> = HashSet::new();
         let mut seen_mris: HashSet<String> = HashSet::new();
 
-        for raw in queries {
-            let q = raw.trim();
-            if q.is_empty() {
-                continue;
+        {
+            let ro_conn = archive::connect_readonly(None).ok();
+            for raw in queries {
+                let q = raw.trim();
+                if q.is_empty() {
+                    continue;
+                }
+                if q.contains('@') && !q.starts_with("19:") && !q.starts_with("8:") {
+                    let lc = q.to_ascii_lowercase();
+                    if seen_emails.insert(lc.clone()) {
+                        email_queries.push(lc);
+                    }
+                } else if q.starts_with("8:") || q.starts_with("28:") {
+                    if seen_mris.insert(q.to_string()) {
+                        mri_queries.push(q.to_string());
+                    }
+                } else if identity::is_uuid(q) {
+                    let mri = format!("8:orgid:{}", q.to_ascii_lowercase());
+                    if seen_mris.insert(mri.clone()) {
+                        mri_queries.push(mri);
+                    }
+                } else if let Ok((p, _)) =
+                    resolve::resolve_person_scoped(ro_conn.as_ref(), q, Strictness::Loose, resolve_scope(principal))
+                    && p.mri.starts_with("8:")
+                    && seen_mris.insert(p.mri.clone())
+                {
+                    mri_queries.push(p.mri);
+                }
             }
-            if q.contains('@') && !q.starts_with("19:") && !q.starts_with("8:") {
-                let lc = q.to_ascii_lowercase();
-                if seen_emails.insert(lc.clone()) {
-                    email_queries.push(lc);
-                }
-            } else if q.starts_with("8:") || q.starts_with("28:") {
-                if seen_mris.insert(q.to_string()) {
-                    mri_queries.push(q.to_string());
-                }
-            } else if identity::is_uuid(q) {
-                let mri = format!("8:orgid:{}", q.to_ascii_lowercase());
-                if seen_mris.insert(mri.clone()) {
-                    mri_queries.push(mri);
-                }
-            } else if let Ok((p, _)) =
-                resolve::resolve_person_scoped(Some(&conn), q, Strictness::Loose, resolve_scope(principal))
-                && p.mri.starts_with("8:")
-                && seen_mris.insert(p.mri.clone())
-            {
-                mri_queries.push(p.mri);
-            }
-        }
 
-        if missing_only || (email_queries.is_empty() && mri_queries.is_empty() && queries.is_empty()) {
-            for mri in collect_missing_people_mris(&conn) {
-                if seen_mris.insert(mri.clone()) {
-                    mri_queries.push(mri);
+            if (missing_only || (email_queries.is_empty() && mri_queries.is_empty() && queries.is_empty()))
+                && let Some(ref ro) = ro_conn
+            {
+                for mri in collect_missing_people_mris(ro) {
+                    if seen_mris.insert(mri.clone()) {
+                        mri_queries.push(mri);
+                    }
                 }
             }
         }
@@ -1164,8 +1276,11 @@ impl LiveService {
                 stats: BTreeMap::new(),
                 records,
             };
+            let _lock = sync::acquire_sync_lock(60.0)
+                .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
+            let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
             let _ = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
-            let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+            let _ = db::wal_checkpoint(&conn, "PASSIVE");
         }
         Ok(json!({
             "ok": true,
@@ -1219,9 +1334,6 @@ impl LiveService {
             &end_iso,
         ))?;
 
-        let _lock = sync::acquire_sync_lock(60.0)
-            .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
-        let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
         let mut records = Vec::with_capacity(events.len());
         for (idx, ev) in events.iter().enumerate() {
             let key = ev
@@ -1236,20 +1348,28 @@ impl LiveService {
             });
         }
         let events_fetched = records.len();
-        let snap = Snapshot {
-            me_mri: None,
-            people: HashMap::new(),
-            conversations: HashMap::new(),
-            messages: Vec::new(),
-            stats: BTreeMap::new(),
-            records,
+        let record_versions_new = if records.is_empty() {
+            0
+        } else {
+            let snap = Snapshot {
+                me_mri: None,
+                people: HashMap::new(),
+                conversations: HashMap::new(),
+                messages: Vec::new(),
+                stats: BTreeMap::new(),
+                records,
+            };
+            let _lock = sync::acquire_sync_lock(60.0)
+                .map_err(|e| LiveError::new(crate::live::error::LiveErrorKind::Conflict, "sync_busy", e.0))?;
+            let conn = archive::connect(None).map_err(|e| LiveError::internal(e.0))?;
+            let merged = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
+            let _ = db::wal_checkpoint(&conn, "PASSIVE");
+            merged.get("record_versions_new").copied().unwrap_or(0)
         };
-        let merged = archive::apply_snapshot(&conn, &snap, None).map_err(|e| LiveError::internal(e.0))?;
-        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
         Ok(json!({
             "ok": true,
             "eventsFetched": events_fetched,
-            "recordVersionsNew": merged.get("record_versions_new").copied().unwrap_or(0),
+            "recordVersionsNew": record_versions_new,
             "start": start_iso,
             "end": end_iso,
         }))

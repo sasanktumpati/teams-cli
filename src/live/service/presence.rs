@@ -446,7 +446,7 @@ impl LiveService {
 
     pub fn get_out_of_office(&self, principal: &Principal) -> Result<Value, LiveError> {
         policy::authorize(principal, Action::GetOutOfOffice, None, self.daemon_writes_enabled)?;
-        let raw = self.track_upstream(presence_client::get_automatic_replies())?;
+        let raw = self.track_upstream(presence_client::get_automatic_replies(&self.transport))?;
         Ok(format_ooo_setting(&raw))
     }
 
@@ -472,7 +472,8 @@ impl LiveService {
             auth_check?;
             self.check_write_rate_limit(principal, action)?;
             let payload = json!({ "status": "disabled" });
-            let (http_status, raw) = self.track_upstream(presence_client::set_automatic_replies(&payload))?;
+            let (http_status, raw) =
+                self.track_upstream(presence_client::set_automatic_replies(&self.transport, &payload))?;
             policy::append_audit_entry(principal, action, None, None, None);
             let setting = raw.get("automaticRepliesSetting").unwrap_or(&raw);
             return Ok(json!({
@@ -581,7 +582,8 @@ impl LiveService {
 
         auth_check?;
         self.check_write_rate_limit(principal, action)?;
-        let (http_status, raw) = self.track_upstream(presence_client::set_automatic_replies(&setting))?;
+        let (http_status, raw) =
+            self.track_upstream(presence_client::set_automatic_replies(&self.transport, &setting))?;
         let hash = policy::content_sha256_hex(internal_msg);
         policy::append_audit_entry(principal, action, None, None, Some(&hash));
         let applied_setting = raw.get("automaticRepliesSetting").unwrap_or(&raw);

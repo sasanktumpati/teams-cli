@@ -99,6 +99,23 @@ pub(crate) fn note(event: &'static str) {
     record(event, || json!({}));
 }
 
+fn io_error_kind(io_err: &io::Error) -> &'static str {
+    if let Some(ureq_err) = io_err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()) {
+        return network_error_kind(ureq_err);
+    }
+    match io_err.kind() {
+        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown => "connect",
+        _ => "io",
+    }
+}
+
 fn network_error_kind(err: &ureq::Error) -> &'static str {
     match err {
         ureq::Error::Timeout(_) => "timeout",
@@ -106,23 +123,22 @@ fn network_error_kind(err: &ureq::Error) -> &'static str {
         ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_) => "connect",
         ureq::Error::Tls(_) | ureq::Error::Pem(_) | ureq::Error::Rustls(_) | ureq::Error::TlsRequired => "tls",
         ureq::Error::Protocol(_) | ureq::Error::Http(_) | ureq::Error::LargeResponseHeader(_, _) => "protocol",
-        ureq::Error::Io(io_err) => match io_err.kind() {
-            io::ErrorKind::TimedOut => "timeout",
-            io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::NetworkDown => "connect",
-            _ => "io",
-        },
+        ureq::Error::Io(io_err) => io_error_kind(io_err),
         _ => "other",
     }
 }
 
-pub(crate) fn network_error(err: &ureq::Error) {
+pub(crate) fn network_error_event(event: &'static str, err: &ureq::Error) {
     let kind = network_error_kind(err);
+    record(event, || json!({"kind": kind}));
+}
+
+pub(crate) fn network_error(err: &ureq::Error) {
+    network_error_event("live.network_error", err);
+}
+
+pub(crate) fn io_network_error(err: &io::Error) {
+    let kind = io_error_kind(err);
     record("live.network_error", || json!({"kind": kind}));
 }
 
@@ -269,6 +285,14 @@ mod tests {
         assert_eq!(
             network_error_kind(&ureq::Error::BadUri("https://secret.example/token=abc".into())),
             "other"
+        );
+        assert_eq!(
+            io_error_kind(&io::Error::other(ureq::Error::Timeout(ureq::Timeout::RecvBody))),
+            "timeout"
+        );
+        assert_eq!(
+            io_error_kind(&io::Error::new(io::ErrorKind::NetworkDown, "secret.example")),
+            "connect"
         );
     }
 }

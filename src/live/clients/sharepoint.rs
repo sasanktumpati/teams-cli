@@ -60,8 +60,42 @@ fn personal_segment_from_email(email: &str) -> String {
         .collect()
 }
 
+fn cookie_secrets<'a>(cookie_header: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    if !cookie_header.is_empty() {
+        out.push(cookie_header);
+        for part in cookie_header.split(';') {
+            if let Some((_, val)) = part.split_once('=') {
+                let v = val.trim();
+                if v.len() >= 6 {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    for s in extra {
+        if !s.is_empty() {
+            out.push(*s);
+        }
+    }
+    out
+}
+
+fn upload_url_secrets(upload_url: &str) -> Vec<String> {
+    let mut out = vec![upload_url.to_string()];
+    if let Ok(parsed) = url::Url::parse(upload_url) {
+        for (_, v) in parsed.query_pairs() {
+            if v.len() >= 6 {
+                out.push(v.into_owned());
+            }
+        }
+    }
+    out
+}
+
 fn fetch_digest(transport: &Transport, site_url: &str, cookie_header: &str) -> Result<String, LiveError> {
     let url = format!("{}/_api/contextinfo", site_url.trim_end_matches('/'));
+    let secrets = cookie_secrets(cookie_header, &[]);
     let resp = transport.request_bytes(
         "POST",
         &url,
@@ -70,7 +104,7 @@ fn fetch_digest(transport: &Transport, site_url: &str, cookie_header: &str) -> R
             ("Accept", "application/json;odata=nometadata"),
         ],
         Some(b""),
-        &[cookie_header],
+        &secrets,
         WRITE_TIMEOUT,
     )?;
     resp.json()
@@ -85,6 +119,7 @@ fn resolve_personal_site_and_folder(
     cookie_header: &str,
 ) -> Result<(String, String), LiveError> {
     let url = format!("{}/_api/web/currentuser", base_url.trim_end_matches('/'));
+    let secrets = cookie_secrets(cookie_header, &[]);
     let resp = transport.request_bytes(
         "GET",
         &url,
@@ -93,7 +128,7 @@ fn resolve_personal_site_and_folder(
             ("Accept", "application/json;odata=nometadata"),
         ],
         None,
-        &[cookie_header],
+        &secrets,
         WRITE_TIMEOUT,
     )?;
     let email = resp
@@ -158,6 +193,7 @@ fn create_share_link(
         }
     });
     let serialized = crate::json_codec::to_string(&body);
+    let secrets = cookie_secrets(cookie_header, &[digest]);
     let Ok(resp) = transport.request_bytes(
         "POST",
         &url,
@@ -168,7 +204,7 @@ fn create_share_link(
             ("X-RequestDigest", digest),
         ],
         Some(serialized.as_bytes()),
-        &[cookie_header],
+        &secrets,
         WRITE_TIMEOUT,
     ) else {
         return (None, None);
@@ -276,6 +312,7 @@ pub fn upload_file_reader<R: Read>(
         if buf.is_empty() {
             return Err(LiveError::bad(format!("File '{filename}' is empty.")));
         }
+        let secrets = cookie_secrets(cookie_header, &[&digest]);
         let resp = transport.request_bytes(
             "POST",
             &add_url,
@@ -285,11 +322,12 @@ pub fn upload_file_reader<R: Read>(
                 ("X-RequestDigest", &digest),
             ],
             Some(&buf),
-            &[cookie_header],
+            &secrets,
             WRITE_TIMEOUT,
         )?;
         (resp.json().unwrap_or(Value::Null), buf.len() as u64)
     } else {
+        let stub_secrets = cookie_secrets(cookie_header, &[&digest]);
         let stub_resp = transport.request_bytes(
             "POST",
             &add_url,
@@ -299,7 +337,7 @@ pub fn upload_file_reader<R: Read>(
                 ("X-RequestDigest", &digest),
             ],
             Some(b""),
-            &[cookie_header],
+            &stub_secrets,
             WRITE_TIMEOUT,
         )?;
         let stub_json = stub_resp.json().unwrap_or(Value::Null);
@@ -327,6 +365,7 @@ pub fn upload_file_reader<R: Read>(
 
         let cancel_upload = |digest_now: &str| {
             let cancel_url = format!("{file_base}/CancelUpload(uploadId=guid'{upload_id}')");
+            let secrets = cookie_secrets(cookie_header, &[digest_now]);
             let _ = transport.request_bytes(
                 "POST",
                 &cancel_url,
@@ -336,7 +375,7 @@ pub fn upload_file_reader<R: Read>(
                     ("X-RequestDigest", digest_now),
                 ],
                 Some(b""),
-                &[cookie_header],
+                &secrets,
                 WRITE_TIMEOUT,
             );
         };
@@ -368,6 +407,7 @@ pub fn upload_file_reader<R: Read>(
                 if started {
                     let finish_url =
                         format!("{file_base}/FinishUpload(uploadId=guid'{upload_id}',fileOffset={offset})");
+                    let secrets = cookie_secrets(cookie_header, &[&digest]);
                     let resp = transport.request_bytes(
                         "POST",
                         &finish_url,
@@ -377,7 +417,7 @@ pub fn upload_file_reader<R: Read>(
                             ("X-RequestDigest", &digest),
                         ],
                         Some(b""),
-                        &[cookie_header],
+                        &secrets,
                         CHUNK_TIMEOUT,
                     )?;
                     final_json = Some(resp.json().unwrap_or(Value::Null));
@@ -393,6 +433,7 @@ pub fn upload_file_reader<R: Read>(
             } else {
                 format!("{file_base}/ContinueUpload(uploadId=guid'{upload_id}',fileOffset={offset})")
             };
+            let chunk_secrets = cookie_secrets(cookie_header, &[&digest]);
             let resp = match transport.request_bytes(
                 "POST",
                 &chunk_url,
@@ -402,7 +443,7 @@ pub fn upload_file_reader<R: Read>(
                     ("X-RequestDigest", &digest),
                 ],
                 Some(chunk),
-                &[cookie_header],
+                &chunk_secrets,
                 CHUNK_TIMEOUT,
             ) {
                 Ok(r) => r,
@@ -783,6 +824,8 @@ pub fn upload_file_graph_reader<R: Read>(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| LiveError::upstream("Microsoft Graph did not return an uploadUrl."))?;
         validate_graph_upload_url(&upload_url, &graph_base)?;
+        let owned_upload_secrets = upload_url_secrets(&upload_url);
+        let upload_secret_refs: Vec<&str> = owned_upload_secrets.iter().map(String::as_str).collect();
 
         let mut buf = vec![0u8; GRAPH_CHUNK_SIZE_BYTES];
         let mut offset: u64 = 0;
@@ -794,12 +837,13 @@ pub fn upload_file_graph_reader<R: Read>(
             let n = match read_chunk_exact(&mut limited, &mut buf[..cap]) {
                 Ok(n) => n,
                 Err(e) => {
-                    let _ = transport.request_bytes("DELETE", &upload_url, &[], None, &[&upload_url], WRITE_TIMEOUT);
+                    let _ =
+                        transport.request_bytes("DELETE", &upload_url, &[], None, &upload_secret_refs, WRITE_TIMEOUT);
                     return Err(e);
                 }
             };
             if n == 0 {
-                let _ = transport.request_bytes("DELETE", &upload_url, &[], None, &[&upload_url], WRITE_TIMEOUT);
+                let _ = transport.request_bytes("DELETE", &upload_url, &[], None, &upload_secret_refs, WRITE_TIMEOUT);
                 return Err(LiveError::bad(format!("Unexpected EOF while uploading '{filename}'.")));
             }
             let end = offset + (n as u64) - 1;
@@ -813,12 +857,13 @@ pub fn upload_file_graph_reader<R: Read>(
                     ("Accept", "application/json"),
                 ],
                 Some(&buf[..n]),
-                &[&upload_url],
+                &upload_secret_refs,
                 CHUNK_TIMEOUT,
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = transport.request_bytes("DELETE", &upload_url, &[], None, &[&upload_url], WRITE_TIMEOUT);
+                    let _ =
+                        transport.request_bytes("DELETE", &upload_url, &[], None, &upload_secret_refs, WRITE_TIMEOUT);
                     return Err(map_graph_auth_err(e));
                 }
             };

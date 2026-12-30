@@ -130,11 +130,16 @@ fn parse_graph_error_detail(body: &[u8]) -> Option<String> {
     }
 }
 
-fn graph_mailbox_request(method: &str, suffix: &str, payload: Option<&Value>) -> Result<(u16, Value), LiveError> {
+fn graph_mailbox_request(
+    transport: &Transport,
+    method: &str,
+    suffix: &str,
+    payload: Option<&Value>,
+) -> Result<(u16, Value), LiveError> {
     let base = graph_auth::graph_api_base()?;
     let url = format!("{}/v1.0/me/mailboxSettings{suffix}", base.trim_end_matches('/'));
     let mut token = graph_auth::require_access_token()?;
-    let ag = transport::agent(transport::WRITE_TIMEOUT);
+    let ag = transport.shared_agent();
     let body_bytes = match payload {
         Some(v) => Some(
             serde_json::to_vec(v).map_err(|e| LiveError::internal(format!("Failed serializing Graph payload: {e}")))?,
@@ -171,6 +176,19 @@ fn graph_mailbox_request(method: &str, suffix: &str, payload: Option<&Value>) ->
                 token = fresh;
                 continue;
             }
+        }
+        if status == 429 {
+            let retry_after = transport::parse_retry_after_secs(resp.headers());
+            let hint = retry_after.map(|s| format!(" Retry in {s}s.")).unwrap_or_default();
+            let mut err = LiveError::new(
+                crate::live::error::LiveErrorKind::RateLimited,
+                "rate_limited",
+                format!("Microsoft Graph rate-limited mailbox settings request (HTTP 429).{hint}"),
+            );
+            if let Some(secs) = retry_after {
+                err = err.with_retry_after(secs);
+            }
+            return Err(err);
         }
         let mut raw = Vec::new();
         let _ = resp.into_body().into_reader().take(512 * 1024).read_to_end(&mut raw);
@@ -214,12 +232,12 @@ fn graph_mailbox_request(method: &str, suffix: &str, payload: Option<&Value>) ->
     }
 }
 
-pub fn get_automatic_replies() -> Result<Value, LiveError> {
-    let (_, val) = graph_mailbox_request("GET", "/automaticRepliesSetting", None)?;
+pub fn get_automatic_replies(transport: &Transport) -> Result<Value, LiveError> {
+    let (_, val) = graph_mailbox_request(transport, "GET", "/automaticRepliesSetting", None)?;
     Ok(val)
 }
 
-pub fn set_automatic_replies(setting: &Value) -> Result<(u16, Value), LiveError> {
+pub fn set_automatic_replies(transport: &Transport, setting: &Value) -> Result<(u16, Value), LiveError> {
     let payload = json!({ "automaticRepliesSetting": setting });
-    graph_mailbox_request("PATCH", "", Some(&payload))
+    graph_mailbox_request(transport, "PATCH", "", Some(&payload))
 }
