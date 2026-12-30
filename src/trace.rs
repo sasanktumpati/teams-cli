@@ -99,6 +99,33 @@ pub(crate) fn note(event: &'static str) {
     record(event, || json!({}));
 }
 
+fn network_error_kind(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::Timeout(_) => "timeout",
+        ureq::Error::HostNotFound => "dns",
+        ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_) => "connect",
+        ureq::Error::Tls(_) | ureq::Error::Pem(_) | ureq::Error::Rustls(_) | ureq::Error::TlsRequired => "tls",
+        ureq::Error::Protocol(_) | ureq::Error::Http(_) | ureq::Error::LargeResponseHeader(_, _) => "protocol",
+        ureq::Error::Io(io_err) => match io_err.kind() {
+            io::ErrorKind::TimedOut => "timeout",
+            io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown => "connect",
+            _ => "io",
+        },
+        _ => "other",
+    }
+}
+
+pub(crate) fn network_error(err: &ureq::Error) {
+    let kind = network_error_kind(err);
+    record("live.network_error", || json!({"kind": kind}));
+}
+
 pub(crate) fn response(event: &'static str, status: u16) {
     record(event, || json!({"status": status}));
 }
@@ -210,5 +237,38 @@ mod tests {
         std::os::unix::fs::symlink(&old, path).unwrap();
         assert!(append(temp.path(), b"{}".to_vec()).is_err());
         assert_eq!(old.metadata().unwrap().len(), LIMIT);
+    }
+
+    #[test]
+    fn classifies_network_errors_without_leaking_details() {
+        assert_eq!(network_error_kind(&ureq::Error::HostNotFound), "dns");
+        assert_eq!(network_error_kind(&ureq::Error::ConnectionFailed), "connect");
+        assert_eq!(
+            network_error_kind(&ureq::Error::Timeout(ureq::Timeout::Connect)),
+            "timeout"
+        );
+        assert_eq!(network_error_kind(&ureq::Error::Tls("handshake")), "tls");
+        assert_eq!(
+            network_error_kind(&ureq::Error::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "secret-host.example"
+            ))),
+            "connect"
+        );
+        assert_eq!(
+            network_error_kind(&ureq::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "secret-host.example"
+            ))),
+            "timeout"
+        );
+        assert_eq!(
+            network_error_kind(&ureq::Error::Io(io::Error::other("secret-host.example"))),
+            "io"
+        );
+        assert_eq!(
+            network_error_kind(&ureq::Error::BadUri("https://secret.example/token=abc".into())),
+            "other"
+        );
     }
 }

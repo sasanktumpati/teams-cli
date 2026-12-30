@@ -29,6 +29,7 @@ pub struct BackfillRequest {
     pub max_pages: usize,
     pub page_size: usize,
     pub conversations_only: bool,
+    pub skip_thread_metadata: bool,
 }
 
 fn str_any(obj: &Map<String, Value>, keys: &[&str]) -> String {
@@ -654,36 +655,49 @@ impl LiveService {
         let mut candidate_mris: Vec<String> = Vec::new();
         let mut candidate_seen: HashSet<String> = HashSet::new();
 
+        let mut skipped_thread_metadata = false;
         if let Some(ref cid) = target_conv_id {
-            let extra_members = match chatsvc::get_thread_members(&self.transport, &tok, cid) {
-                Ok(mv) => {
-                    extract_member_people(&mv, &mut people);
-                    extract_member_mris(&mv)
-                }
-                Err(_) => Vec::new(),
-            };
-            if let Ok(thread_val) = chatsvc::get_thread(&self.transport, &tok, cid) {
-                extract_member_people(&thread_val, &mut people);
-                if let Some(conv) = parse_chatsvc_conversation(
-                    &thread_val,
-                    Some(cid),
-                    &extra_members,
-                    &team_names,
-                    &name_of,
-                    me_mri.as_deref(),
-                ) {
-                    for m in &conv.members {
-                        if !complete_people.contains(m) && candidate_seen.insert(m.clone()) {
-                            candidate_mris.push(m.clone());
-                        }
+            let conv_already_known = req.skip_thread_metadata
+                && conn
+                    .query_row(
+                        "SELECT 1 FROM conversations WHERE id = ? AND name IS NOT NULL AND trim(name) != ''",
+                        [cid],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+            if conv_already_known {
+                skipped_thread_metadata = true;
+            } else {
+                let extra_members = match chatsvc::get_thread_members(&self.transport, &tok, cid) {
+                    Ok(mv) => {
+                        extract_member_people(&mv, &mut people);
+                        extract_member_mris(&mv)
                     }
-                    records.push(RawRecord {
-                        source: "conversation".to_string(),
-                        key: conv.id.clone(),
-                        data: thread_val,
-                    });
-                    conversations.insert(conv.id.clone(), conv);
-                    conversations_fetched += 1;
+                    Err(_) => Vec::new(),
+                };
+                if let Ok(thread_val) = chatsvc::get_thread(&self.transport, &tok, cid) {
+                    extract_member_people(&thread_val, &mut people);
+                    if let Some(conv) = parse_chatsvc_conversation(
+                        &thread_val,
+                        Some(cid),
+                        &extra_members,
+                        &team_names,
+                        &name_of,
+                        me_mri.as_deref(),
+                    ) {
+                        for m in &conv.members {
+                            if !complete_people.contains(m) && candidate_seen.insert(m.clone()) {
+                                candidate_mris.push(m.clone());
+                            }
+                        }
+                        records.push(RawRecord {
+                            source: "conversation".to_string(),
+                            key: conv.id.clone(),
+                            data: thread_val,
+                        });
+                        conversations.insert(conv.id.clone(), conv);
+                        conversations_fetched += 1;
+                    }
                 }
             }
             conv_ids_to_fetch.push(cid.clone());
@@ -813,7 +827,7 @@ impl LiveService {
                                             "chat".to_string()
                                         },
                                         name: cname,
-                                        name_is_fallback: fb,
+                                        name_is_fallback: fb || skipped_thread_metadata,
                                         topic: String::new(),
                                         team_id: None,
                                         members: Vec::new(),
@@ -821,6 +835,10 @@ impl LiveService {
                                         raw: Value::Object(Map::new()),
                                     },
                                 );
+                            } else if let Some(conv) = conversations.get_mut(&msg.conversation_id)
+                                && msg.arrived_at > conv.last_message_at
+                            {
+                                conv.last_message_at = msg.arrived_at;
                             }
                             messages.push(msg);
                             records.push(rec);

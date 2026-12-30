@@ -229,7 +229,12 @@ impl Invocation {
                 "INSERT INTO recent(day,caller,outcome,argv) VALUES(?,?,?,?)",
                 params![day, self.caller, outcome, argv],
             )?;
-            tx.execute("DELETE FROM recent WHERE id <= (SELECT max(id)-100 FROM recent)", [])?;
+            let prune_sql = if outcome == "ok" {
+                "DELETE FROM recent WHERE outcome = 'ok' AND id NOT IN (SELECT id FROM recent WHERE outcome = 'ok' ORDER BY id DESC LIMIT 100)"
+            } else {
+                "DELETE FROM recent WHERE outcome != 'ok' AND id NOT IN (SELECT id FROM recent WHERE outcome != 'ok' ORDER BY id DESC LIMIT 100)"
+            };
+            tx.execute(prune_sql, [])?;
         }
         tx.commit()
     }
@@ -308,7 +313,7 @@ fn report(db: &Connection, since: &str, errors: bool, raw: bool) -> rusqlite::Re
     if raw {
         let mut recent = db.prepare(
             "SELECT day,caller,outcome,argv FROM recent
-            WHERE day>=?1 AND (?2=0 OR outcome!='ok') ORDER BY id DESC",
+            WHERE day>=?1 AND (?2=0 OR outcome!='ok') ORDER BY id DESC LIMIT 100",
         )?;
         let history = recent
             .query_map(params![since, errors], |r| {

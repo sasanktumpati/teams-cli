@@ -312,6 +312,7 @@ fn chatsvc_backfill_paginates_preserves_departed_names_and_works_over_http() {
                 max_pages: 5,
                 page_size: 200,
                 conversations_only: false,
+                skip_thread_metadata: false,
             },
         )
         .unwrap();
@@ -353,6 +354,100 @@ fn chatsvc_backfill_paginates_preserves_departed_names_and_works_over_http() {
 
     handle.shutdown();
     drop(server_handle);
+}
+
+#[test]
+fn chatsvc_backfill_skip_thread_metadata_avoids_redundant_thread_fetches_for_known_chat() {
+    let _g = env_lock();
+    let (_td, home) = home_with_archive();
+
+    let mock_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mock_addr = mock_server.server_addr().to_ip().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+    let requested_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let urls_clone = Arc::clone(&requested_urls);
+
+    let server_handle = thread::spawn(move || {
+        for req in mock_server.incoming_requests().take(1) {
+            let url = req.url().to_string();
+            urls_clone.lock().unwrap().push(url);
+            let body = json!({
+                "messages": [
+                    {
+                        "id": "1795000000901",
+                        "conversationid": GROUP,
+                        "from": format!("https://teams.microsoft.com/v1/users/{BOB}"),
+                        "imdisplayname": "Bob Builder",
+                        "messagetype": "RichText/Html",
+                        "content": "<p>fast live read</p>",
+                        "originalarrivaltime": "2026-11-03T10:00:00.000Z",
+                        "version": "1795000000901",
+                        "properties": {}
+                    }
+                ],
+                "_metadata": {}
+            })
+            .to_string();
+            let _ = req.respond(
+                tiny_http::Response::from_string(body)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
+    });
+
+    let session = TeamsSession {
+        skypetoken: Some(SkypeToken {
+            token: "test-token".to_string(),
+            region: "amer".to_string(),
+            expires_at: 4_000_000_000.0,
+            skype_id: ME.to_string(),
+            display_name: "Me Myself".to_string(),
+        }),
+        bearer: None,
+        sharepoint: None,
+        loaded_at: Instant::now(),
+        expired_skypetoken_seen: false,
+    };
+    let endpoints = ServiceEndpoints {
+        chatsvc_base: mock_base,
+        ..Default::default()
+    };
+    let live = LiveService::with_session(Arc::new(SessionCache::with_static_session(session)), endpoints, false);
+
+    let conn = archive::connect(Some(&home.join("archive.sqlite3"))).unwrap();
+    let res = live
+        .backfill(
+            ArchiveSource::Conn(&conn),
+            &Principal::cli(),
+            BackfillRequest {
+                chat: Some("Launch crew".to_string()),
+                all: false,
+                since: None,
+                max_pages: 2,
+                page_size: 200,
+                conversations_only: false,
+                skip_thread_metadata: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["messagesFetched"], 1);
+    assert_eq!(res["messagesNew"], 1);
+    assert_eq!(res["conversationsFetched"], 0);
+
+    server_handle.join().unwrap();
+    let seen = requested_urls.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("/messages"), "{seen:?}");
+    assert!(!seen.iter().any(|u| u.contains("/threads/")), "{seen:?}");
+
+    let (name, kind): (String, String) = conn
+        .query_row("SELECT name, kind FROM conversations WHERE id = ?", [GROUP], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(name, "Launch crew");
+    assert_eq!(kind, "chat");
 }
 
 #[test]

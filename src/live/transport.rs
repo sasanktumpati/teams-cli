@@ -428,7 +428,7 @@ impl Transport {
                             continue;
                         }
                     }
-                    crate::trace::note("live.network_error");
+                    crate::trace::network_error(&t);
                     let reason = redact_secrets(&t.to_string(), secrets);
                     return Err(LiveError::upstream(format!("Request failed: {reason}")));
                 }

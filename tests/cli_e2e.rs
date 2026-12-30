@@ -282,6 +282,31 @@ fn raw_stats_rotate_without_losing_counts_and_reject_symlinks() {
 }
 
 #[test]
+fn raw_stats_retain_recent_errors_across_many_ok_calls() {
+    let td = tempfile::tempdir().unwrap();
+    let h = td.path();
+    let db_path = h.join("stats.sqlite3");
+    assert_eq!(teams(h, &["stats", "on", "--raw"]).code, 0);
+    assert_eq!(teams(h, &["search", "--typo-flag"]).code, 2);
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<100)
+         INSERT INTO recent(day,caller,outcome,argv)
+         SELECT '2099-01-01','agent','ok',json_array('teams','docs',i) FROM rows;",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(teams(h, &["docs"]).code, 0);
+    let all_recent = teams_json(h, &["stats", "--raw"]);
+    assert_eq!(all_recent["recent"].as_array().unwrap().len(), 100);
+    let err_recent = teams_json(h, &["stats", "--errors", "--raw"]);
+    let errs = err_recent["recent"].as_array().unwrap();
+    assert_eq!(errs.len(), 1, "{err_recent}");
+    assert_eq!(errs[0]["outcome"], "unknown_flag");
+    assert_eq!(errs[0]["argv"][2], "--typo-flag");
+}
+
+#[test]
 fn docs_lists_every_command_and_flag() {
     let td = tempfile::tempdir().unwrap();
     let o = teams(td.path(), &["docs"]);

@@ -836,6 +836,7 @@ pub fn dispatch(
                     max_pages: b.max_pages.unwrap_or(DEFAULT_BACKFILL_MAX_PAGES),
                     page_size: b.page_size.unwrap_or(DEFAULT_BACKFILL_PAGE_SIZE),
                     conversations_only: b.conversations_only,
+                    skip_thread_metadata: false,
                 },
             )
         }

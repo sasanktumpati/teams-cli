@@ -3308,6 +3308,7 @@ fn run_chat(action: ChatAction) -> Result<i32, CliError> {
                     max_pages,
                     page_size,
                     conversations_only,
+                    skip_thread_metadata: false,
                 },
             )?;
             if json {
@@ -3616,6 +3617,7 @@ fn run_message(action: MessageAction) -> Result<i32, CliError> {
                             max_pages: 2,
                             page_size: DEFAULT_BACKFILL_PAGE_SIZE,
                             conversations_only: false,
+                            skip_thread_metadata: true,
                         },
                     )?;
                 }

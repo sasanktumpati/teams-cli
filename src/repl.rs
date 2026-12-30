@@ -972,6 +972,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                                 max_pages: 5,
                                 page_size: DEFAULT_BACKFILL_PAGE_SIZE,
                                 conversations_only: false,
+                                skip_thread_metadata: true,
                             },
                         )
                         .map_err(|e| e.to_string())?;
@@ -1295,6 +1296,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                         max_pages,
                         page_size,
                         conversations_only,
+                        skip_thread_metadata: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;

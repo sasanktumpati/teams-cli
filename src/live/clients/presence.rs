@@ -159,7 +159,7 @@ fn graph_mailbox_request(method: &str, suffix: &str, payload: Option<&Value>) ->
             _ => return Err(LiveError::bad(format!("Unsupported Graph HTTP method '{method}'."))),
         };
         let resp = res.map_err(|e| {
-            crate::trace::note("live.network_error");
+            crate::trace::network_error(&e);
             let reason = transport::redact_secrets(&e.to_string(), &[&token]);
             LiveError::upstream(format!("Microsoft Graph request failed: {reason}"))
         })?;
