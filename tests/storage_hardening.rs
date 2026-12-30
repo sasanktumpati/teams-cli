@@ -741,3 +741,231 @@ fn status_does_not_treat_migration_backup_as_scheduled_backup() {
         "migration snapshot must not satisfy scheduled backup check: {problems:?}"
     );
 }
+
+#[test]
+fn wal_checkpoint_bounded_does_not_block_under_active_reader() {
+    let td = tempfile::tempdir().unwrap();
+    let db_path = td.path().join("archive.sqlite3");
+    let rw = archive::connect(Some(&db_path)).unwrap();
+    archive::apply_snapshot(&rw, &snapshot(many_msgs(50, 0), vec![], vec![]), Some(1_000)).unwrap();
+
+    let ro = db::connect_ro(Some(&db_path)).unwrap();
+    ro.execute_batch("BEGIN;").unwrap();
+    let _cnt: i64 = ro.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
+
+    archive::apply_snapshot(&rw, &snapshot(many_msgs(50, 100), vec![], vec![]), Some(2_000)).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let _ = db::wal_checkpoint_bounded(&rw, Some(1)).unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "bounded checkpoint must not stall on active reader"
+    );
+    let timeout_after: i64 = rw.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+    assert_eq!(timeout_after, db::BUSY_TIMEOUT_MS);
+
+    ro.execute_batch("COMMIT;").unwrap();
+    drop(ro);
+
+    let (busy, _, _) = db::wal_checkpoint_bounded(&rw, Some(1)).unwrap();
+    assert_eq!(busy, 0);
+}
+
+#[test]
+fn sender_mri_variants_uses_loose_scan_and_matches_exact_variants() {
+    let (_td, conn) = fresh_archive();
+    assert!(
+        db::sender_mri_variants(&conn, "11111111-1111-1111-1111-111111111111")
+            .unwrap()
+            .is_empty()
+    );
+
+    let oid = "11111111-1111-1111-1111-111111111111";
+    let m1 = msg(GROUP, "1", &format!("8:orgid:{oid}"), "<p>a</p>", 100, "Ada");
+    let m2 = msg(GROUP, "2", &format!("8:live:{oid}"), "<p>b</p>", 200, "Ada");
+    let m3 = msg(GROUP, "3", BOB, "<p>c</p>", 300, "Bob");
+    let m4 = msg(GROUP, "4", "", "<p>d</p>", 400, "");
+    archive::apply_snapshot(&conn, &snapshot(vec![m1, m2, m3, m4], vec![], vec![]), Some(1_000)).unwrap();
+
+    let mut got = db::sender_mri_variants(&conn, oid).unwrap();
+    got.sort();
+    assert_eq!(got, vec![format!("8:live:{oid}"), format!("8:orgid:{oid}")]);
+}
+
+#[test]
+fn require_data_and_status_counts_match_exact_rows() {
+    let _g = env_lock();
+    let td = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+    }
+    let conn = archive::connect(Some(&td.path().join("archive.sqlite3"))).unwrap();
+
+    assert_eq!(
+        teams_cli::query::api::require_data(&conn).unwrap_err().code,
+        "empty_archive"
+    );
+
+    let now = timeutil::now_ms();
+    conn.execute(
+        "INSERT INTO sync_runs (started_at, finished_at, status) VALUES (?, ?, 'error')",
+        params![now - 10_000, now - 9_000],
+    )
+    .unwrap();
+    assert_eq!(
+        teams_cli::query::api::require_data(&conn).unwrap_err().code,
+        "empty_archive"
+    );
+
+    let m1 = msg(GROUP, "1", ADA, "<p>old</p>", 1_700_000_001_000, "Ada");
+    let mut ev = msg(GROUP, "2", ADA, "", 1_700_000_002_000, "Ada");
+    ev.kind = "event".to_string();
+    ev.message_type = "ThreadActivity/AddMember".to_string();
+    ev.text = "Ada added Bob".to_string();
+    archive::apply_snapshot(&conn, &snapshot(vec![m1, ev], vec![], vec![]), Some(1_000)).unwrap();
+
+    let st_no_ok = teams_cli::query::api::status(&conn).unwrap();
+    assert_eq!(st_no_ok["counts"]["messages"], 1);
+    assert_eq!(st_no_ok["counts"]["events"], 1);
+    assert_eq!(st_no_ok["counts"]["preservedAfterTeamsDropped"], 0);
+    assert!(st_no_ok["range"]["oldest"].is_string());
+    assert_eq!(st_no_ok["range"]["oldest"], st_no_ok["range"]["newest"]);
+
+    let m2 = msg(GROUP, "3", BOB, "<p>new</p>", 1_700_000_005_000, "Bob");
+    archive::apply_snapshot(&conn, &snapshot(vec![m2], vec![], vec![]), Some(5_000)).unwrap();
+    conn.execute(
+        "INSERT INTO sync_runs (started_at, finished_at, status) VALUES (?, ?, 'ok')",
+        params![3_000, 5_000],
+    )
+    .unwrap();
+    assert!(teams_cli::query::api::require_data(&conn).is_ok());
+
+    let st_ok = teams_cli::query::api::status(&conn).unwrap();
+    assert_eq!(st_ok["counts"]["messages"], 2);
+    assert_eq!(st_ok["counts"]["events"], 1);
+    assert_eq!(st_ok["counts"]["preservedAfterTeamsDropped"], 1);
+    assert_ne!(st_ok["range"]["oldest"], st_ok["range"]["newest"]);
+}
+
+#[test]
+fn inbox_windowed_batched_summary_matches_unwindowed_semantics() {
+    let (_td, conn) = fresh_archive();
+    let now = timeutil::now_ms();
+    let c_me_last = "19:me-last@thread.v2";
+    let c_other_last = "19:other-last@thread.v2";
+    let c_empty_sender = "19:empty-sender@thread.v2";
+
+    let mut snap = snapshot(
+        vec![
+            msg(c_me_last, "1", BOB, "<p>hey</p>", now - 5_000, "Bob"),
+            msg(c_me_last, "2", ME, "<p>replied</p>", now - 2_000, "Me"),
+            msg(c_other_last, "3", ME, "<p>ping</p>", now - 6_000, "Me"),
+            msg(c_other_last, "4", BOB, "<p>pong</p>", now - 1_000, "Bob"),
+            msg(c_empty_sender, "5", BOB, "<p>earlier</p>", now - 4_000, "Bob"),
+            msg(c_empty_sender, "6", "", "<p>anon</p>", now - 1_000, ""),
+        ],
+        vec![
+            conv(c_me_last, "chat", "Me Last"),
+            conv(c_other_last, "chat", "Other Last"),
+            conv(c_empty_sender, "chat", "Empty Sender"),
+        ],
+        vec![],
+    );
+    snap.me_mri = Some(ME.to_string());
+    archive::apply_snapshot(&conn, &snap, Some(now)).unwrap();
+    conn.execute(
+        "UPDATE conversations SET read_horizon = ?, is_read = NULL, last_from_me = NULL",
+        [now - 10_000],
+    )
+    .unwrap();
+
+    let windowed = teams_cli::query::views::inbox(&conn, Some("7d"), 20).unwrap();
+    let full = teams_cli::query::views::inbox(&conn, None, 20).unwrap();
+
+    let unread_ids = |v: &serde_json::Value| -> Vec<String> {
+        let mut ids: Vec<String> = v["unreadChats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["chatId"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let expected = vec![c_empty_sender.to_string(), c_other_last.to_string()];
+    assert_eq!(unread_ids(&windowed), expected);
+    assert_eq!(unread_ids(&full), expected);
+    assert_eq!(windowed["counts"]["unreadChats"], 2);
+    assert_eq!(full["counts"]["unreadChats"], 2);
+}
+
+#[test]
+fn doctor_preserves_check_order_and_flags_unpopulated_archive() {
+    let _g = env_lock();
+    let td = tempfile::tempdir().unwrap();
+    let missing_src = td.path().join("no-teams");
+    unsafe {
+        std::env::set_var("TEAMS_CLI_HOME", td.path());
+        std::env::set_var("TEAMS_CLI_SOURCE", &missing_src);
+        std::env::set_var("TEAMS_CLI_PORT", "1");
+    }
+    let _conn = archive::connect(Some(&td.path().join("archive.sqlite3"))).unwrap();
+    let report = teams_cli::doctor::run_diagnostics();
+    unsafe {
+        std::env::remove_var("TEAMS_CLI_SOURCE");
+        std::env::remove_var("TEAMS_CLI_PORT");
+    }
+    let names: Vec<&str> = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "teams_cache",
+            "archive",
+            "disk_space",
+            "sync",
+            "backups",
+            "daemon_agent",
+            "local_api",
+            "archive_data",
+            "live_cookies",
+            "graph_auth",
+            "auto_update",
+        ]
+    );
+    let archive_data = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "archive_data")
+        .unwrap();
+    assert_eq!(archive_data["ok"], false);
+}
+
+#[test]
+fn list_backups_sorts_by_mtime_ascending() {
+    let td = tempfile::tempdir().unwrap();
+    let older = td.path().join("archive-20261124-010000.sqlite3.xz");
+    let newer = td.path().join("archive-20261124-020000.sqlite3.xz");
+    fs::write(&older, b"a").unwrap();
+    fs::write(&newer, b"b").unwrap();
+    let now = SystemTime::now();
+    fs::File::options()
+        .write(true)
+        .open(&older)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(600))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&newer)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(60))
+        .unwrap();
+    let listed = backups::list_backups(Some(td.path()));
+    assert_eq!(listed, vec![older, newer]);
+}

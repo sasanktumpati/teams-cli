@@ -835,9 +835,7 @@ fn me_variants(conn: &Connection, me: Option<&str>) -> Result<Vec<String>, ApiEr
     };
     let mut out = vec![me_s.to_string()];
     if let Some(oid) = identity::valid_oid(me_s) {
-        let mut stmt = conn.prepare("SELECT DISTINCT sender_mri FROM messages WHERE sender_mri LIKE ? ESCAPE '\\'")?;
-        for r in stmt.query_map([format!("%:{}", db::like_escape(&oid))], |r| r.get::<_, String>(0))? {
-            let m = r?;
+        for m in db::sender_mri_variants(conn, &oid)? {
             if !out.contains(&m) {
                 out.push(m);
             }
@@ -875,38 +873,9 @@ fn inbox_message_summary(
              FROM messages WHERE conversation_id = ? AND kind = 'message' \
              ORDER BY arrived_at DESC, pk DESC LIMIT 1",
         )?;
-        let mut mine_stmt = if !me_mris.is_empty() {
-            let qs = vec!["?"; me_mris.len()].join(",");
-            Some(conn.prepare(&format!(
-                "SELECT arrived_at FROM messages \
-                 WHERE conversation_id = ? AND kind = 'message' AND sender_mri IN ({qs}) \
-                 ORDER BY arrived_at DESC LIMIT 1"
-            ))?)
-        } else {
-            None
-        };
-        let other_sql = if !me_mris.is_empty() {
-            let qs = vec!["?"; me_mris.len()].join(",");
-            format!(
-                "SELECT arrived_at FROM messages \
-                 WHERE conversation_id = ? AND kind = 'message' \
-                   AND sender_mri != '' AND sender_mri IS NOT NULL AND sender_mri NOT IN ({qs}) \
-                 ORDER BY arrived_at DESC LIMIT 1"
-            )
-        } else {
-            "SELECT arrived_at FROM messages \
-             WHERE conversation_id = ? AND kind = 'message' \
-               AND sender_mri != '' AND sender_mri IS NOT NULL \
-             ORDER BY arrived_at DESC LIMIT 1"
-                .to_string()
-        };
-        let mut other_stmt = conn.prepare(&other_sql)?;
         let me_set: HashSet<&str> = me_mris.iter().map(String::as_str).collect();
-        let mut me_params: Vec<SqlVal> = Vec::with_capacity(1 + me_mris.len());
-        me_params.push(SqlVal::Null);
-        for m in me_mris {
-            me_params.push(SqlVal::Text(m.clone()));
-        }
+        let mut need_mine: Vec<&str> = Vec::new();
+        let mut need_other: Vec<&str> = Vec::new();
 
         for cid in ids {
             let mut rows = latest_stmt.query([cid])?;
@@ -921,27 +890,17 @@ fn inbox_message_summary(
 
             let is_me = smri.as_deref().is_some_and(|s| me_set.contains(s));
             let is_other = smri.as_deref().is_some_and(|s| !s.is_empty() && !me_set.contains(s));
-            me_params[0] = SqlVal::Text(cid.clone());
 
             if is_me {
                 mine_at.insert(cid.clone(), arr);
-            } else if let Some(ref mut mstmt) = mine_stmt {
-                let mut mrows = mstmt.query(params_from_iter(me_params.iter()))?;
-                if let Some(mrow) = mrows.next()?
-                    && let Some(mts) = mrow.get::<_, Option<i64>>(0)?
-                {
-                    mine_at.insert(cid.clone(), mts);
-                }
-            }
-
-            if is_other {
-                other_at.insert(cid.clone(), arr);
             } else {
-                let mut orows = other_stmt.query(params_from_iter(me_params.iter()))?;
-                if let Some(orow) = orows.next()?
-                    && let Some(ots) = orow.get::<_, Option<i64>>(0)?
-                {
-                    other_at.insert(cid.clone(), ots);
+                if !me_mris.is_empty() {
+                    need_mine.push(cid.as_str());
+                }
+                if is_other {
+                    other_at.insert(cid.clone(), arr);
+                } else {
+                    need_other.push(cid.as_str());
                 }
             }
 
@@ -960,6 +919,83 @@ fn inbox_message_summary(
                 },
             );
         }
+
+        if !need_mine.is_empty() {
+            let me_qs = vec!["?"; me_mris.len()].join(",");
+            if need_mine.len() <= db::LOOKUP_CHUNK {
+                let cid_qs = vec!["?"; need_mine.len()].join(",");
+                let sql = format!(
+                    "SELECT conversation_id, MAX(arrived_at) FROM messages \
+                     WHERE sender_mri IN ({me_qs}) AND kind = 'message' AND conversation_id IN ({cid_qs}) \
+                     GROUP BY conversation_id"
+                );
+                let mut params: Vec<SqlVal> = Vec::with_capacity(me_mris.len() + need_mine.len());
+                params.extend(me_mris.iter().cloned().map(SqlVal::Text));
+                params.extend(need_mine.iter().map(|c| SqlVal::Text((*c).to_string())));
+                let mut stmt = conn.prepare(&sql)?;
+                for r in stmt.query_map(params_from_iter(params), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })? {
+                    let (cid, mts) = r?;
+                    if let Some(t) = mts {
+                        mine_at.insert(cid, t);
+                    }
+                }
+            } else {
+                let wanted: HashSet<&str> = need_mine.iter().copied().collect();
+                let sql = format!(
+                    "SELECT conversation_id, MAX(arrived_at) FROM messages \
+                     WHERE sender_mri IN ({me_qs}) AND kind = 'message' \
+                     GROUP BY conversation_id"
+                );
+                let params: Vec<SqlVal> = me_mris.iter().cloned().map(SqlVal::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                for r in stmt.query_map(params_from_iter(params), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })? {
+                    let (cid, mts) = r?;
+                    if wanted.contains(cid.as_str())
+                        && let Some(t) = mts
+                    {
+                        mine_at.insert(cid, t);
+                    }
+                }
+            }
+        }
+
+        if !need_other.is_empty() {
+            let other_sql = if !me_mris.is_empty() {
+                let qs = vec!["?"; me_mris.len()].join(",");
+                format!(
+                    "SELECT arrived_at FROM messages \
+                     WHERE conversation_id = ? AND kind = 'message' \
+                       AND sender_mri != '' AND sender_mri IS NOT NULL AND +sender_mri NOT IN ({qs}) \
+                     ORDER BY arrived_at DESC LIMIT 1"
+                )
+            } else {
+                "SELECT arrived_at FROM messages \
+                 WHERE conversation_id = ? AND kind = 'message' \
+                   AND sender_mri != '' AND sender_mri IS NOT NULL \
+                 ORDER BY arrived_at DESC LIMIT 1"
+                    .to_string()
+            };
+            let mut other_stmt = conn.prepare(&other_sql)?;
+            let mut me_params: Vec<SqlVal> = Vec::with_capacity(1 + me_mris.len());
+            me_params.push(SqlVal::Null);
+            for m in me_mris {
+                me_params.push(SqlVal::Text(m.clone()));
+            }
+            for cid in need_other {
+                me_params[0] = SqlVal::Text(cid.to_string());
+                let mut orows = other_stmt.query(params_from_iter(me_params.iter()))?;
+                if let Some(orow) = orows.next()?
+                    && let Some(ots) = orow.get::<_, Option<i64>>(0)?
+                {
+                    other_at.insert(cid.to_string(), ots);
+                }
+            }
+        }
+
         return Ok((last, mine_at, other_at));
     }
 

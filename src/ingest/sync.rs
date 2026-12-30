@@ -230,13 +230,20 @@ fn sync_snapshot_into_archive(
     full_sync_at_ms: i64,
     attempts: usize,
     wait_secs: u64,
+    initial_fp: Option<&str>,
 ) -> Result<FullSyncOutput, String> {
     let attempts = attempts.max(1);
     for attempt in 1..=attempts {
         if let Some(e) = cache_missing_error(source) {
             return Err(e.to_string());
         }
-        let before = source_fingerprint(source);
+        let before = if attempt == 1
+            && let Some(fp) = initial_fp
+        {
+            fp.to_string()
+        } else {
+            source_fingerprint(source)
+        };
         let files_meta = leveldb_data_files_meta(source).map(|(m, _)| m).unwrap_or_default();
         let check = || -> Result<(), SourceError> {
             if source_fingerprint(source) != before {
@@ -322,19 +329,28 @@ enum IncrementalOutcome {
     FallbackToFull,
 }
 
+const INCREMENTAL_COPY_ATTEMPTS: usize = 4;
+
 fn try_incremental_sync(
     conn: &rusqlite::Connection,
     source: &Path,
     state: &IncrementalState,
+    initial_fp: Option<&str>,
 ) -> Result<IncrementalOutcome, String> {
     if state.last_seq == 0 {
         return Ok(IncrementalOutcome::FallbackToFull);
     }
-    for attempt in 1..=2usize {
+    for attempt in 1..=INCREMENTAL_COPY_ATTEMPTS {
         if cache_missing_error(source).is_some() {
             return Ok(IncrementalOutcome::FallbackToFull);
         }
-        let before = source_fingerprint(source);
+        let before = if attempt == 1
+            && let Some(fp) = initial_fp
+        {
+            fp.to_string()
+        } else {
+            source_fingerprint(source)
+        };
         let Ok((cur_files, listed)) = leveldb_data_files_meta(source) else {
             return Ok(IncrementalOutcome::FallbackToFull);
         };
@@ -354,10 +370,11 @@ fn try_incremental_sync(
 
         if changed.is_empty() {
             if source_fingerprint(source) != before {
-                if attempt == 2 {
+                if attempt == INCREMENTAL_COPY_ATTEMPTS {
                     return Ok(IncrementalOutcome::FallbackToFull);
                 }
-                thread::sleep(Duration::from_millis(250));
+                let backoff_ms = 150u64 << (attempt - 1).min(3);
+                thread::sleep(Duration::from_millis(backoff_ms));
                 continue;
             }
             let mut next_state = state.clone();
@@ -390,10 +407,11 @@ fn try_incremental_sync(
             Ok(IncrementalOpen::Ready(c)) => *c,
             Ok(IncrementalOpen::NeedsFullSync(_)) => return Ok(IncrementalOutcome::FallbackToFull),
             Err(_) => {
-                if attempt == 2 {
+                if attempt == INCREMENTAL_COPY_ATTEMPTS {
                     return Ok(IncrementalOutcome::FallbackToFull);
                 }
-                thread::sleep(Duration::from_millis(500));
+                let backoff_ms = 150u64 << (attempt - 1).min(3);
+                thread::sleep(Duration::from_millis(backoff_ms));
                 continue;
             }
         };
@@ -433,7 +451,7 @@ fn has_meaningful_delta(merged: &BTreeMap<String, i64>) -> bool {
 }
 
 pub fn run_sync(source: Option<&Path>, notify: bool, force: bool) -> Result<Value, String> {
-    run_sync_with_retries(source, notify, force, 4, 3)
+    run_sync_with_retries(source, notify, force, 5, 1)
 }
 
 pub fn run_sync_with_retries(
@@ -483,15 +501,17 @@ pub fn run_sync_with_retries(
         None
     };
 
+    let mut tried_incremental = false;
     if let Some(inc_state) = inc_state {
+        tried_incremental = true;
         let t0 = Instant::now();
-        match try_incremental_sync(&conn, &src, &inc_state) {
+        match try_incremental_sync(&conn, &src, &inc_state, Some(&fp)) {
             Ok(IncrementalOutcome::NoChanges { used_fp, next_state }) => {
                 save_incremental_state(&conn, &next_state)?;
                 archive::set_meta(&conn, "source_fingerprint", &used_fp).map_err(|e| e.to_string())?;
                 archive::set_meta(&conn, "last_checked_at", &timeutil::now_ms().to_string())
                     .map_err(|e| e.to_string())?;
-                let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+                let _ = db::wal_checkpoint(&conn, "PASSIVE");
                 let mut stats = Map::new();
                 stats.insert(
                     "skipped".to_string(),
@@ -533,7 +553,7 @@ pub fn run_sync_with_retries(
                     stats.insert("incremental".to_string(), json!(true));
                     stats.insert("duration_ms".to_string(), json!(t0.elapsed().as_millis() as i64));
                 }
-                let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+                let _ = db::wal_checkpoint(&conn, "PASSIVE");
                 maybe_backup(&conn, &mut stats, notify);
                 if notify {
                     notify_if_cache_stale(&conn);
@@ -547,8 +567,9 @@ pub fn run_sync_with_retries(
     let full_started_at = timeutil::now_ms();
     let run_id = archive::start_run(&conn, &src_str).map_err(|e| e.to_string())?;
     let t0 = Instant::now();
+    let full_initial_fp = (!tried_incremental).then_some(fp.as_str());
     let res = (|| -> Result<Map<String, Value>, String> {
-        let out = sync_snapshot_into_archive(&conn, &src, full_started_at, attempts, wait_secs)?;
+        let out = sync_snapshot_into_archive(&conn, &src, full_started_at, attempts, wait_secs, full_initial_fp)?;
         db::optimize(&conn);
         let mut stats = Map::new();
         for (k, v) in out.applied.merged {
@@ -574,7 +595,7 @@ pub fn run_sync_with_retries(
         archive::set_meta(&conn, "source_fingerprint", &out.used_fp).map_err(|e| e.to_string())?;
         archive::set_meta(&conn, "last_checked_at", &timeutil::now_ms().to_string()).map_err(|e| e.to_string())?;
         let _ = archive::prune_old_sync_runs(&conn, 90, 100);
-        let _ = db::wal_checkpoint(&conn, "TRUNCATE");
+        let _ = db::wal_checkpoint_bounded(&conn, Some(db::WAL_AUTOCHECKPOINT_PAGES));
         Ok(stats)
     })();
 

@@ -711,3 +711,106 @@ fn daemon_returns_503_migrating_instead_of_upgrading_in_worker() {
     assert_eq!(ver, 7);
     h.shutdown();
 }
+
+fn open_sse_stream(addr: SocketAddr, token: &str) -> TcpStream {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = format!(
+        "GET /v1/events?pollMs=100 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.windows(13).any(|w| w == b": connected\n\n") {
+        let n = s.read(&mut byte).unwrap();
+        assert!(
+            n > 0,
+            "SSE closed before connected banner: {}",
+            String::from_utf8_lossy(&seen)
+        );
+        seen.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&seen);
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    s
+}
+
+#[test]
+fn sse_events_disconnects_when_token_is_revoked() {
+    let _g = env_lock();
+    let (td, home) = home_with_archive();
+    let h = daemon::start(0, None, false).unwrap();
+
+    let (out, _) = teams_token(&home, &["create", "sse-rev", "--json"]);
+    let secret = serde_json::from_str::<Value>(&out).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut stream = open_sse_stream(h.addr(), &secret);
+    let _ = teams_token(&home, &["revoke", "sse-rev", "--json"]);
+
+    {
+        let conn = teams_cli::storage::archive::connect(Some(&home.join("archive.sqlite3"))).unwrap();
+        let now = teams_cli::timeutil::now_ms();
+        let m = msg(GROUP, "9999000000001", ADA, "<p>after revoke</p>", now, "Ada Lovelace");
+        teams_cli::storage::archive::apply_snapshot(&conn, &snapshot(vec![m], vec![], vec![]), Some(now)).unwrap();
+    }
+
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut rest = String::new();
+    stream
+        .read_to_string(&mut rest)
+        .expect("revoked SSE stream must close promptly");
+    assert!(
+        !rest.contains("after revoke"),
+        "revoked SSE stream must not emit post-revocation events: {rest:?}"
+    );
+
+    h.shutdown();
+    drop(td);
+}
+
+#[test]
+fn sse_events_disconnects_when_token_expires() {
+    let _g = env_lock();
+    let (td, home) = home_with_archive();
+    let h = daemon::start(0, None, false).unwrap();
+
+    let (out, _) = teams_token(&home, &["create", "sse-exp", "--expires", "30m", "--json"]);
+    let secret = serde_json::from_str::<Value>(&out).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut stream = open_sse_stream(h.addr(), &secret);
+
+    let store_path = home.join("api.tokens.json");
+    let mut store_val: Value = serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+    for tok in store_val["tokens"].as_array_mut().unwrap() {
+        if tok["name"] == "sse-exp" {
+            tok["expires_at_ms"] = json!(1_000);
+        }
+    }
+    std::fs::write(&store_path, serde_json::to_string_pretty(&store_val).unwrap()).unwrap();
+
+    {
+        let conn = teams_cli::storage::archive::connect(Some(&home.join("archive.sqlite3"))).unwrap();
+        let now = teams_cli::timeutil::now_ms();
+        let m = msg(GROUP, "9999000000002", ADA, "<p>after expiry</p>", now, "Ada Lovelace");
+        teams_cli::storage::archive::apply_snapshot(&conn, &snapshot(vec![m], vec![], vec![]), Some(now)).unwrap();
+    }
+
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut rest = String::new();
+    stream
+        .read_to_string(&mut rest)
+        .expect("expired SSE stream must close promptly");
+    assert!(
+        !rest.contains("after expiry"),
+        "expired SSE stream must not emit post-expiry events: {rest:?}"
+    );
+
+    h.shutdown();
+    drop(td);
+}

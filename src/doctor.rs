@@ -1,7 +1,6 @@
 use crate::daemon;
 use crate::launchd;
 use crate::paths;
-use crate::query::api;
 use crate::storage::{archive, backups, migrations};
 use serde_json::{Value, json};
 use std::fs;
@@ -75,61 +74,60 @@ fn probe_http(port: u16, path: &str, token: Option<&str>) -> Result<(u16, Option
     Ok((code, server))
 }
 
-fn listening_pids(port: u16) -> Vec<String> {
-    let Ok(out) = std::process::Command::new("lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
-        .output()
-    else {
-        return Vec::new();
+fn pid_listens_on_port(pid: &str, port: u16) -> bool {
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("lsof");
+    cmd.args(["-nP", "-a", "-p", pid, &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"]);
+    let Ok(out) = paths::run_command_with_timeout(&mut cmd, Duration::from_secs(3)) else {
+        return false;
     };
     if !out.status.success() {
-        return Vec::new();
+        return false;
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.strip_prefix('p').map(str::trim).filter(|s| !s.is_empty()))
-        .map(String::from)
-        .collect()
+        .any(|p| p == pid)
 }
 
-pub fn run_diagnostics() -> Value {
-    let mut checks = Vec::new();
-
+fn check_teams_cache() -> CheckResult {
     let src = paths::source_dir();
     let ldb = src.join(format!("{}.leveldb", paths::ORIGIN));
-    checks.push(if !ldb.is_dir() {
-        CheckResult::fail(
+    if !ldb.is_dir() {
+        return CheckResult::fail(
             "teams_cache",
             format!("not found at {}", ldb.display()),
             "Ensure Microsoft Teams (v2) is installed and signed in, or grant terminal/agent App Data access in macOS Privacy & Security.",
-        )
-    } else {
-        let ldb_clone = ldb.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = std::thread::spawn(move || {
-            let res = fs::read_dir(&ldb_clone)
-                .map(|rd| rd.count())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
-        match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(count)) => CheckResult::pass(
-                "teams_cache",
-                format!("readable ({count} entries in {})", ldb.display()),
-            ),
-            Ok(Err(e)) => CheckResult::fail(
-                "teams_cache",
-                format!("cannot read {}: {e}", ldb.display()),
-                "Approve macOS 'access data from other apps' permission for your terminal and LaunchAgent.",
-            ),
-            Err(_) => CheckResult::fail(
-                "teams_cache",
-                format!("timed out reading {} (waiting on macOS privacy prompt)", ldb.display()),
-                "Approve the macOS 'access data from other apps' prompt or grant access in System Settings -> Privacy & Security.",
-            ),
-        }
+        );
+    }
+    let ldb_clone = ldb.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::spawn(move || {
+        let res = fs::read_dir(&ldb_clone).map(|rd| rd.count()).map_err(|e| e.to_string());
+        let _ = tx.send(res);
     });
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(count)) => CheckResult::pass(
+            "teams_cache",
+            format!("readable ({count} entries in {})", ldb.display()),
+        ),
+        Ok(Err(e)) => CheckResult::fail(
+            "teams_cache",
+            format!("cannot read {}: {e}", ldb.display()),
+            "Approve macOS 'access data from other apps' permission for your terminal and LaunchAgent.",
+        ),
+        Err(_) => CheckResult::fail(
+            "teams_cache",
+            format!("timed out reading {} (waiting on macOS privacy prompt)", ldb.display()),
+            "Approve the macOS 'access data from other apps' prompt or grant access in System Settings -> Privacy & Security.",
+        ),
+    }
+}
 
+fn check_archive_group() -> (Vec<CheckResult>, Option<CheckResult>) {
+    let mut checks = Vec::new();
     let ap = paths::archive_path();
     let mut opened_conn = None;
     checks.push(if !ap.is_file() {
@@ -188,9 +186,11 @@ pub fn run_diagnostics() -> Value {
         )
     });
 
+    let mut archive_data_fail = None;
     if let Some(ref conn) = opened_conn {
         let last_ok = archive::last_run(conn, true);
         let last_any = archive::last_run(conn, false);
+        let has_completed_sync = last_ok.is_some();
         checks.push(match (last_ok, last_any) {
             (None, _) => CheckResult::fail(
                 "sync",
@@ -265,12 +265,24 @@ pub fn run_diagnostics() -> Value {
                 "Run `teams archive backup` to create an initial verified backup.",
             )
         });
+
+        if !has_completed_sync {
+            archive_data_fail = Some(CheckResult::fail(
+                "archive_data",
+                "archive has no completed sync runs",
+                "Run `teams sync` to populate it.",
+            ));
+        }
     }
 
+    (checks, archive_data_fail)
+}
+
+fn check_daemon_and_api() -> (CheckResult, CheckResult) {
     let agent = launchd::status();
     let loaded = agent["loaded"].as_bool().unwrap_or(false);
     let exe_match = agent["executableMatches"].as_bool();
-    checks.push(if !loaded {
+    let agent_check = if !loaded {
         CheckResult::fail(
             "daemon_agent",
             "launchd agent is not loaded",
@@ -291,16 +303,15 @@ pub fn run_diagnostics() -> Value {
             "daemon_agent",
             format!("running (pid {}, binary matches)", agent["pid"].as_str().unwrap_or("?")),
         )
-    });
+    };
 
     let port = paths::port();
     let daemon_pid = agent["pid"].as_str().map(String::from);
     let api_check = match probe_http(port, "/health", None) {
         Ok((200, server)) => {
             let server_ok = server.as_deref().is_some_and(|s| s.starts_with("teams-cli/"));
-            let pids = listening_pids(port);
-            let owner_ok = daemon_pid.as_deref().is_some_and(|dp| pids.iter().any(|p| p == dp));
-            if !server_ok || !owner_ok {
+            let owner_ok = server_ok && daemon_pid.as_deref().is_some_and(|dp| pid_listens_on_port(dp, port));
+            if !owner_ok {
                 CheckResult::fail(
                     "local_api",
                     format!(
@@ -351,36 +362,13 @@ pub fn run_diagnostics() -> Value {
             "Run `teams daemon install` (or `teams daemon run` in a terminal).",
         ),
     };
-    checks.push(api_check);
 
-    if let Some(ref conn) = opened_conn
-        && api::require_data(conn).is_err()
-    {
-        checks.push(CheckResult::fail(
-            "archive_data",
-            "archive has no completed sync runs",
-            "Run `teams sync` to populate it.",
-        ));
-    }
+    (agent_check, api_check)
+}
 
-    let cookie_db = crate::live::cookies::cookies_path();
-    checks.push(if cookie_db.is_file() {
-        CheckResult::pass(
-            "live_cookies",
-            format!("Teams cookie store present at {}", cookie_db.display()),
-        )
-    } else {
-        CheckResult::pass(
-            "live_cookies",
-            format!(
-                "not present at {} (archive reads still work offline)",
-                cookie_db.display()
-            ),
-        )
-    });
-
+fn check_graph_auth() -> CheckResult {
     let graph_st = crate::live::graph_auth::status();
-    checks.push(if let Some(err) = graph_st["error"].as_str() {
+    if let Some(err) = graph_st["error"].as_str() {
         CheckResult::fail(
             "graph_auth",
             format!("Microsoft Graph auth error: {err}"),
@@ -412,7 +400,75 @@ pub fn run_diagnostics() -> Value {
             "graph_auth",
             "not configured (optional; run `teams auth login` for Graph file uploads and downloads)",
         )
+    }
+}
+
+pub fn run_diagnostics() -> Value {
+    let (cache_check, (archive_checks, archive_data_fail), (agent_check, api_check), graph_check) =
+        std::thread::scope(|s| {
+            let h_cache = s.spawn(check_teams_cache);
+            let h_daemon = s.spawn(check_daemon_and_api);
+            let h_graph = s.spawn(check_graph_auth);
+            let archive_res = check_archive_group();
+            (
+                h_cache.join().unwrap_or_else(|_| {
+                    CheckResult::fail(
+                        "teams_cache",
+                        "internal error checking Teams cache",
+                        "Re-run `teams doctor`.",
+                    )
+                }),
+                archive_res,
+                h_daemon.join().unwrap_or_else(|_| {
+                    (
+                        CheckResult::fail(
+                            "daemon_agent",
+                            "internal error checking launchd agent",
+                            "Re-run `teams doctor`.",
+                        ),
+                        CheckResult::fail(
+                            "local_api",
+                            "internal error checking local API",
+                            "Re-run `teams doctor`.",
+                        ),
+                    )
+                }),
+                h_graph.join().unwrap_or_else(|_| {
+                    CheckResult::fail(
+                        "graph_auth",
+                        "internal error checking Graph auth",
+                        "Re-run `teams doctor`.",
+                    )
+                }),
+            )
+        });
+
+    let mut checks = Vec::with_capacity(11);
+    checks.push(cache_check);
+    checks.extend(archive_checks);
+    checks.push(agent_check);
+    checks.push(api_check);
+    if let Some(fail) = archive_data_fail {
+        checks.push(fail);
+    }
+
+    let cookie_db = crate::live::cookies::cookies_path();
+    checks.push(if cookie_db.is_file() {
+        CheckResult::pass(
+            "live_cookies",
+            format!("Teams cookie store present at {}", cookie_db.display()),
+        )
+    } else {
+        CheckResult::pass(
+            "live_cookies",
+            format!(
+                "not present at {} (archive reads still work offline)",
+                cookie_db.display()
+            ),
+        )
     });
+
+    checks.push(graph_check);
 
     let au = crate::update::auto_update_status();
     checks.push(if let Some(err) = au["lastError"].as_str() {
@@ -436,4 +492,16 @@ pub fn run_diagnostics() -> Value {
         "schemaVersion": archive::SCHEMA_VERSION,
         "checks": checks.iter().map(CheckResult::to_json).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_listens_on_port_rejects_non_numeric_pids() {
+        assert!(!pid_listens_on_port("", 47613));
+        assert!(!pid_listens_on_port("123;rm", 47613));
+        assert!(!pid_listens_on_port("-1", 47613));
+    }
 }

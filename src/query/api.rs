@@ -2328,9 +2328,8 @@ pub fn person(conn: &Connection, person_q: &str, limit: usize) -> Result<Value, 
     let mut mris = HashSet::new();
     mris.insert(best.id.clone());
     if let Some(poid) = identity::valid_oid(&best.id) {
-        let mut stmt = conn.prepare("SELECT DISTINCT sender_mri FROM messages WHERE sender_mri LIKE ? ESCAPE '\\'")?;
-        for r in stmt.query_map([format!("%:{}", db::like_escape(&poid))], |r| r.get::<_, String>(0))? {
-            mris.insert(r?);
+        for m in db::sender_mri_variants(conn, &poid)? {
+            mris.insert(m);
         }
     }
     let mri_list: Vec<String> = mris.iter().cloned().collect();
@@ -2789,18 +2788,31 @@ pub fn status(conn: &Connection) -> Result<Value, ApiError> {
     };
     let last = archive::last_run(conn, false);
     let ok = archive::last_run(conn, true);
-    let preserved = if let Some(ref ok_r) = ok {
+    let (msg_count, event_count, preserved): (i64, i64, i64) = if let Some(ref ok_r) = ok {
         let cutoff = archive::get_meta(conn, "last_full_sync_started_at")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(ok_r.started_at);
         conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE kind = 'message' AND last_seen_at < ?",
+            "SELECT \
+                COALESCE(SUM(CASE WHEN kind = 'message' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN kind = 'event' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN kind = 'message' AND last_seen_at < ? THEN 1 ELSE 0 END), 0) \
+             FROM messages",
             [cutoff],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .unwrap_or(0)
+        .unwrap_or((0, 0, 0))
     } else {
-        0
+        conn.query_row(
+            "SELECT \
+                COALESCE(SUM(CASE WHEN kind = 'message' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN kind = 'event' THEN 1 ELSE 0 END), 0), \
+                0 \
+             FROM messages",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or((0, 0, 0))
     };
     let db_path = paths::archive_path();
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
@@ -2871,7 +2883,9 @@ pub fn status(conn: &Connection) -> Result<Value, ApiError> {
     }
 
     let (oldest, newest): (Option<i64>, Option<i64>) = conn.query_row(
-        "SELECT MIN(arrived_at), MAX(arrived_at) FROM messages WHERE kind = 'message'",
+        "SELECT \
+            (SELECT MIN(arrived_at) FROM messages WHERE kind = 'message'), \
+            (SELECT MAX(arrived_at) FROM messages WHERE kind = 'message')",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -2886,8 +2900,8 @@ pub fn status(conn: &Connection) -> Result<Value, ApiError> {
             "diskFreeBytes": free,
         },
         "counts": {
-            "messages": one("SELECT COUNT(*) FROM messages WHERE kind = 'message'"),
-            "events": one("SELECT COUNT(*) FROM messages WHERE kind = 'event'"),
+            "messages": msg_count,
+            "events": event_count,
             "chats": one("SELECT COUNT(*) FROM conversations WHERE kind != 'system'"),
             "people": one("SELECT COUNT(*) FROM people"),
             "revisions": one("SELECT COUNT(*) FROM message_revisions"),
@@ -2928,12 +2942,14 @@ pub fn open_archive_readonly() -> Result<Connection, archive::ArchiveError> {
 }
 
 pub fn require_data(conn: &Connection) -> Result<(), ApiError> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sync_runs WHERE status IN ('ok', 'warning')",
-        [],
-        |r| r.get(0),
-    )?;
-    if n == 0 {
+    let has_run: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sync_runs WHERE status IN ('ok', 'warning') ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if has_run.is_none() {
         return Err(ApiError::with_status(
             "empty_archive",
             "The archive is empty. Run `teams sync` first.",

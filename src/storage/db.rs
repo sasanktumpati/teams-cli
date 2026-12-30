@@ -7,9 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const RW_CACHE_KIB: i64 = -16_000;
-pub const RO_CACHE_KIB: i64 = -512;
+pub const RO_CACHE_KIB: i64 = -4_000;
 pub const BUSY_TIMEOUT_MS: i64 = 30_000;
 pub const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+const BOUNDED_TRUNCATE_BUSY_MS: i64 = 100;
 
 fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
@@ -125,6 +126,39 @@ pub fn wal_checkpoint(conn: &Connection, mode: &str) -> Result<(i64, i64, i64)> 
     conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     })
+}
+
+pub fn wal_checkpoint_bounded(conn: &Connection, truncate_if_pages_at_least: Option<i64>) -> Result<(i64, i64, i64)> {
+    let passive = wal_checkpoint(conn, "PASSIVE")?;
+    if let Some(min_pages) = truncate_if_pages_at_least
+        && passive.0 == 0
+        && passive.1 >= min_pages
+        && passive.2 == passive.1
+    {
+        let _ = conn.execute_batch(&format!("PRAGMA busy_timeout = {BOUNDED_TRUNCATE_BUSY_MS};"));
+        let trunc = wal_checkpoint(conn, "TRUNCATE");
+        let _ = conn.execute_batch(&format!("PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};"));
+        if let Ok(res) = trunc
+            && res.0 == 0
+        {
+            return Ok(res);
+        }
+    }
+    Ok(passive)
+}
+
+pub fn sender_mri_variants(conn: &Connection, oid: &str) -> Result<Vec<String>> {
+    let pat = format!("%:{}", like_escape(oid));
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE senders(s) AS ( \
+             SELECT MIN(sender_mri) FROM messages WHERE sender_mri IS NOT NULL AND sender_mri != '' \
+             UNION ALL \
+             SELECT (SELECT MIN(sender_mri) FROM messages WHERE sender_mri > s) FROM senders WHERE s IS NOT NULL \
+         ) \
+         SELECT s FROM senders WHERE s LIKE ? ESCAPE '\\'",
+    )?;
+    stmt.query_map([pat], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>>>()
 }
 
 pub fn like_escape(s: &str) -> String {

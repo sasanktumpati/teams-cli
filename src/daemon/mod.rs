@@ -515,10 +515,13 @@ fn api_err_to_live(e: ApiError) -> LiveError {
     le
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_sse_events(
     req: HttpRequest,
     q: &HashMap<String, String>,
     pool: &Arc<ReadConnPool>,
+    token: &Arc<ApiToken>,
+    token_digest: [u8; 32],
     principal: &Principal,
     stop: &Arc<AtomicBool>,
 ) {
@@ -616,20 +619,27 @@ fn handle_sse_events(
     };
 
     let pool_bg = Arc::clone(pool);
+    let token_bg = Arc::clone(token);
     let stop_bg = Arc::clone(stop);
     let spawn_res = thread::Builder::new()
         .name("teams-sse".to_string())
         .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
+            let token_still_active = || {
+                matches!(
+                    token_bg.verify_digest(&token_digest),
+                    Ok(Some(ref p)) if p.has_scope(Scope::Read)
+                )
+            };
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut sent = 0usize;
             let mut last_write = Instant::now();
-            if stream.write_all(b": connected\n\n").is_err() || stream.flush().is_err() {
+            if !token_still_active() || stream.write_all(b": connected\n\n").is_err() || stream.flush().is_err() {
                 ACTIVE_SSE_CLIENTS.fetch_sub(1, Ordering::SeqCst);
                 return;
             }
             loop {
-                if stop_bg.load(Ordering::SeqCst) {
+                if stop_bg.load(Ordering::SeqCst) || !token_still_active() {
                     break;
                 }
                 let batch = match pool_bg.acquire() {
@@ -640,6 +650,9 @@ fn handle_sse_events(
                     }
                     Err(_) => Vec::new(),
                 };
+                if !batch.is_empty() && !token_still_active() {
+                    break;
+                }
                 let mut closed = false;
                 for ev in batch {
                     let frame = format!(
@@ -665,7 +678,8 @@ fn handle_sse_events(
                     break;
                 }
                 if last_write.elapsed() >= Duration::from_secs(15) {
-                    if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                    if !token_still_active() || stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err()
+                    {
                         break;
                     }
                     last_write = Instant::now();
@@ -692,7 +706,7 @@ fn handle(
     bound_port: Option<u16>,
     pool: &Arc<ReadConnPool>,
     syncer: Option<&Arc<SyncCoordinator>>,
-    token: &ApiToken,
+    token: &Arc<ApiToken>,
     live: &LiveService,
     write_sem: &WriteSemaphore,
     stop: &Arc<AtomicBool>,
@@ -720,7 +734,8 @@ fn handle(
         send_unauthorized(req);
         return;
     };
-    let principal = match token.verify(candidate) {
+    let token_digest = ApiToken::digest(candidate);
+    let principal = match token.verify_digest(&token_digest) {
         Ok(Some(p)) => p,
         Ok(None) => {
             send_unauthorized(req);
@@ -735,7 +750,7 @@ fn handle(
     };
 
     if method == "GET" && path == "/v1/events" {
-        handle_sse_events(req, &q, pool, &principal, stop);
+        handle_sse_events(req, &q, pool, token, token_digest, &principal, stop);
         return;
     }
 

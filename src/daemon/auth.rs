@@ -463,14 +463,17 @@ impl ApiToken {
         Ok(Arc::clone(&cache.named))
     }
 
-    pub(crate) fn verify(&self, candidate: &str) -> Result<Option<Principal>, String> {
-        let given = sha256_bytes(candidate);
+    pub(crate) fn digest(candidate: &str) -> [u8; 32] {
+        sha256_bytes(candidate)
+    }
+
+    pub(crate) fn verify_digest(&self, given: &[u8; 32]) -> Result<Option<Principal>, String> {
         let named = self.refresh_if_needed()?;
         let now_ms = timeutil::now_ms();
         let mut matched_idx: Option<usize> = None;
         for (i, entry) in named.iter().enumerate() {
             let active = !entry.expires_at_ms.is_some_and(|exp| exp <= now_ms);
-            let eq = ct_eq_32(&given, &entry.digest);
+            let eq = ct_eq_32(given, &entry.digest);
             if active && eq {
                 matched_idx = Some(i);
             }

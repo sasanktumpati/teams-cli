@@ -167,7 +167,7 @@ fn mtime_secs(p: &Path) -> f64 {
 
 pub fn list_backups(dir: Option<&Path>) -> Vec<PathBuf> {
     let d = dir.map(|p| p.to_path_buf()).unwrap_or_else(paths::backups_dir);
-    let mut found = Vec::new();
+    let mut found: Vec<(f64, PathBuf)> = Vec::new();
     if let Ok(rd) = fs::read_dir(&d) {
         for entry in rd.flatten() {
             let p = entry.path();
@@ -175,12 +175,13 @@ pub fn list_backups(dir: Option<&Path>) -> Vec<PathBuf> {
                 && name.starts_with("archive-")
                 && is_backup_name(name)
             {
-                found.push(p);
+                let mt = mtime_secs(&p);
+                found.push((mt, p));
             }
         }
     }
-    found.sort_by(|a, b| mtime_secs(a).total_cmp(&mtime_secs(b)));
-    found
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 pub fn compress_old_backups_with_warnings(dir: Option<&Path>) -> (usize, Vec<String>) {
