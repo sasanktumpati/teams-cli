@@ -561,6 +561,8 @@ interface ChangesOpts {
   until?: TimeSpec;
   chat?: ChatRef;
   what?: "all" | "edited" | "deleted";
+  edited?: boolean;
+  deleted?: boolean;
   limit?: number;
 }
 
@@ -673,14 +675,14 @@ declare function message(msgId: string, opts?: { chat?: ChatRef; live?: boolean 
 declare function search(query?: string | SearchOpts, opts?: SearchOpts): SearchResponse;
 declare function threads(chat: ChatRef, opts?: ThreadsOpts): ThreadsResponse;
 declare function members(chat: ChatRef, opts?: { live?: boolean }): MembersResponse;
-declare function people(query?: string | { query?: string; limit?: number; bots?: boolean; includeBots?: boolean }, opts?: { limit?: number; bots?: boolean; includeBots?: boolean }): PeopleResponse;
+declare function people(query?: string | { query?: string; grep?: string; limit?: number; bots?: boolean; includeBots?: boolean }, opts?: { limit?: number; bots?: boolean; includeBots?: boolean }): PeopleResponse;
 declare function person(nameOrEmail: string, opts?: { limit?: number }): PersonDetail;
 declare function files(opts?: string | FilesOpts): FilesResponse;
 declare function mentions(opts?: MentionsOpts): MentionsResponse;
 declare function changes(opts?: ChangesOpts): ChangesResponse;
 declare function calls(opts?: { since?: TimeSpec; until?: TimeSpec; with?: string; person?: string; missed?: boolean; missedOnly?: boolean; limit?: number }): CallsResponse;
-declare function meetings(opts?: string | { since?: TimeSpec; until?: TimeSpec; query?: string; limit?: number }): MeetingsResponse;
-declare function recaps(opts?: string | { since?: TimeSpec; until?: TimeSpec; query?: string; limit?: number }): RecapsResponse;
+declare function meetings(opts?: string | { since?: TimeSpec; until?: TimeSpec; query?: string; grep?: string; limit?: number }): MeetingsResponse;
+declare function recaps(opts?: string | { since?: TimeSpec; until?: TimeSpec; query?: string; grep?: string; limit?: number }): RecapsResponse;
 declare function saved(opts?: { includeUnsaved?: boolean; limit?: number }): SavedResponse;
 declare function pinned(opts?: string | { chat?: ChatRef; limit?: number }): PinnedResponse;
 declare function drafts(opts?: string | { chat?: ChatRef; scheduled?: boolean; scheduledOnly?: boolean; limit?: number }): DraftsResponse;

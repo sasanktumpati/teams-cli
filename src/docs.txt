@@ -64,7 +64,7 @@ Commands
   teams chat list [--grep Q] [--kind KIND] [--all] [--member PERSON] [-n|--limit N=40] [--json]
   teams chat members CHAT [--live] [--json]
   teams chat backfill [CHAT] [--all] [--since T] [--max-pages N=20] [--page-size N=200] [--conversations-only] [--json]
-  teams chat export CHAT [--since T] [--until T] [--from PERSON] [--thread ID] [--events] [--history] [--out PATH]
+  teams chat export CHAT [--since T] [--until T] [--from PERSON] [--thread ID] [--events] [--history] [-o|--out PATH]
   teams chat new PERSON... [--topic TOPIC] [--dry-run] [--yes] [--json]
   teams chat rename CHAT TOPIC [--dry-run] [--yes] [--json]
   teams chat add-member CHAT PERSON [--dry-run] [--yes] [--json]
@@ -86,22 +86,22 @@ Commands
   teams message|msg draft list [--chat CHAT] [--scheduled] [-n|--limit N=50] [--json] | create TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--idempotency-key KEY] [--dry-run] [--yes] [--json] | update DRAFT_ID TARGET [TEXT...] [--at TIME] [--stdin] [--reply-to ID] [--subject S] [--important|--urgent] [--markdown|--html] [--mention PERSON]... [--dry-run] [--yes] [--json] | delete DRAFT_ID [--dry-run] [--json]
   teams message|msg forward MSG TO_CHAT [--from-chat CHAT] [--comment TEXT] [--markdown] [--idempotency-key KEY] [--dry-run] [--yes] [--json]
   teams file list [QUERY...] [--grep Q] [--chat CHAT] [--kind file|image|link] [--type EXT] [--since T] [--until T] [--from PERSON] [-n|--limit N=50] [--sync] [--json]
-  teams file fetch [TARGET...] [--chat CHAT] [--message MSG_ID] [--index N] [--all] [--out PATH] [--force-download] [--graph] [--dry-run] [--max-bytes BYTES] [--json]
+  teams file fetch [TARGET...] [--chat CHAT] [--message MSG_ID] [--index N] [--all] [-o|--out PATH] [--force-download] [--graph] [--dry-run] [--max-bytes BYTES] [--json]
   teams people [PERSON...] [--grep Q] [--bots] [--live] [-n|--limit N] [--json]
   teams presence [get|me [PERSON...]] | set available|busy|dnd|brb|away|offline|reset [--for T] | message set TEXT... [--for T] | message clear | location office|remote|time-off|clear [--for T] | ooo [get] | ooo set TEXT... [--external TEXT] [--audience all|contacts-only|none] [--start T] [--end T|--for T] | ooo off [--dry-run] [--json]
   teams calls [--since T] [--until T] [--with PERSON] [--missed] [-n|--limit N=50] [--json]
   teams meetings [--since T] [--until T] [--grep Q] [--recaps|--live] [-n|--limit N=50] [--json]
   teams sync [--source DIR] [--force] [--json]
   teams status [--json]
-  teams stats [--since 7d|today|DATE] [--errors] [--raw] [--json] | on [--raw] | off | reset
-    Local only, off by default. Auto-detects agent markers/TTY; TEAMS_CLI_CALLER=agent|human overrides. Raw args may hold private text.
-  teams repl [CODE_OR_FILE] [-e|--eval CODE] [-f|--file FILE] [--session NAME] [--fresh] [--reset] [--timeout DUR=30s] [--out PATH] [--full] [--types] [--dry-run] [--yes] [--raw] [--json]
+  teams stats [--since 7d|2w|today|yesterday|all|DATE] [--errors] [--raw] [--json] | on [--raw] | off | reset
+    Local only, off by default. Auto-detects agent markers/TTY; TEAMS_CLI_CALLER=agent|human overrides. `--raw` retains up to 100 recent ok and 100 error argvs (may hold private text).
+  teams repl [CODE_OR_FILE] [-e|--eval CODE] [-f|--file FILE] [--session NAME] [--fresh] [--reset] [--timeout DUR=30s] [-o|--out PATH] [--full] [--types] [--dry-run] [--yes] [--raw] [--json]
     Sandboxed QuickJS code mode exposing all archive reads, live reads/files, and guarded writes. Variables, functions, `state`, and spilled `$outN` persist per session; wraps output in `<teams-data>` unless `--raw`/`--json`. Run `teams repl --types`, `types('Message')`, `shape(val)`, or `help('writes')`.
   teams skill [get|list [--json]|install [--target T]... [--project] [--auto] [--copy] [--replace] [--json]|refresh [--json]] (or `teams --skill`)
   teams openapi [--port PORT] (print OpenAPI 3.1.0 JSON for the HTTP API; also served at GET /openapi.json)
   teams doctor [--json]
   teams daemon install [--interval SEC=60] [--port PORT] [--allow-writes] | uninstall | restart | status | logs [--lines N=50] [--follow] | run [--port PORT] [--interval SEC=60] [--no-sync] [--allow-writes] [--log-stderr]
-  teams archive backup [--out PATH] | restore BACKUP [--yes] [--no-safety-backup] [--json] | verify [FILE] [--no-backups] [--json] | reindex | repair-people [--json] | migrations [--json]
+  teams archive backup [-o|--out PATH] | restore BACKUP [--yes] [--no-safety-backup] [--json] | verify [FILE] [--no-backups] [--json] | reindex | repair-people [--json] | migrations [--json]
   teams token create NAME [--scope S,...] [--chats CHAT,...] [--expires T] [--json] | list [--include-expired] [--json] | revoke TARGET [--json] | prune [--json]
   teams auth [status [--json]] | login [--device-code] [--tenant ID] [--client-id ID] [--scope SCOPES] [--json] | logout [--json]
   teams update [--check] [--version TAG] [--force] [--auto on|off|status] [--json]

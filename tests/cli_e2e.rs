@@ -1215,3 +1215,172 @@ fn dynamic_completions_work_across_all_shells() {
     let status_pos = teams(&h, &["__complete", "--shell", "fish", "--", "status", ""]);
     assert_eq!(status_pos.out.trim(), ":nofiles");
 }
+
+#[test]
+fn new_cli_aliases_for_export_lists_subcommands_and_filters() {
+    let (td, h) = home();
+
+    for (flag, fname) in [("-o", "a.md"), ("--output", "b.md"), ("--file", "c.md")] {
+        let dest = td.path().join(fname);
+        let o = teams(&h, &["chat", "export", "Launch crew", flag, dest.to_str().unwrap()]);
+        assert_eq!((o.code, o.out.as_str()), (0, ""), "{flag}: {}", o.err);
+        assert!(std::fs::read_to_string(&dest).unwrap().starts_with("# Launch crew"));
+        assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let files_top = teams_json(&h, &["files"]);
+    assert!(files_top["attachments"].is_array());
+    assert_eq!(teams(&h, &["download", "--graph", "--help"]).code, 0);
+    assert_eq!(teams(&h, &["file", "fetch", "--help"]).code, 0);
+    assert_eq!(teams(&h, &["chat", "create", "--help"]).code, 0);
+    assert_eq!(teams(&h, &["msg", "del", "--help"]).code, 0);
+
+    let person_top = teams_json(&h, &["person", "Ada"]);
+    assert_eq!(person_top["person"]["id"], ADA);
+
+    let chats = teams_json(
+        &h,
+        &[
+            "chat",
+            "ls",
+            "--type",
+            "chat",
+            "--with",
+            "bob@corp.test",
+            "--include-system",
+        ],
+    );
+    let chat_ids: Vec<&str> = chats["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(chat_ids, vec![DM_BOB]);
+
+    let msgs = teams_json(
+        &h,
+        &[
+            "msg",
+            "ls",
+            "Launch crew",
+            "--sender",
+            "Ada",
+            "--after",
+            "2000-01-01",
+            "--before",
+            "2099-01-01",
+            "--include-events",
+            "--include-history",
+        ],
+    );
+    assert_eq!(msgs["chat"]["name"], "Launch crew");
+    assert!(!msgs["messages"].as_array().unwrap().is_empty());
+
+    let shown_get = teams_json(&h, &["msg", "get", MID]);
+    let shown_view = teams_json(&h, &["msg", "view", MID]);
+    assert_eq!(shown_get["message"]["id"], MID);
+    assert_eq!(shown_view["message"]["id"], MID);
+
+    let drafts = teams_json(&h, &["msg", "drafts", "list"]);
+    assert!(drafts["drafts"].is_array());
+
+    let calls = teams_json(&h, &["calls", "--person", "bob", "--missed"]);
+    assert_eq!(calls["calls"][0]["id"], "c2");
+
+    let bk_path = td.path().join("short-out.sqlite3");
+    let bk = teams(&h, &["archive", "backup", "-o", bk_path.to_str().unwrap()]);
+    assert_eq!(bk.code, 0, "{}", bk.err);
+    assert!(bk_path.is_file());
+}
+
+#[test]
+fn stats_since_variants_error_pruning_secret_filters_and_raw_warning() {
+    let td = tempfile::tempdir().unwrap();
+    let h = td.path();
+    let db_path = h.join("stats.sqlite3");
+    assert_eq!(teams(h, &["stats", "on", "--raw"]).code, 0);
+
+    assert_eq!(teams(h, &["docs"]).code, 0);
+    let today = teams_json(h, &["stats", "--since", "today"]);
+    let one_day = teams_json(h, &["stats", "--since", "1d"]);
+    let trimmed = teams_json(h, &["stats", "--since", " TODAY "]);
+    let yesterday = teams_json(h, &["stats", "--since", "yesterday"]);
+    let two_weeks = teams_json(h, &["stats", "--since", "2w"]);
+    let all = teams_json(h, &["stats", "--since", "all"]);
+    assert_eq!(today["calls"], 1);
+    assert_eq!(one_day["calls"], today["calls"]);
+    assert_eq!(trimmed["calls"], today["calls"]);
+    assert_eq!(yesterday["calls"], 1);
+    assert_eq!(two_weeks["calls"], 1);
+    assert_eq!(all["calls"], 1);
+    assert_eq!(teams(h, &["stats", "--since", "0w"]).code, 2);
+
+    let secrets = [
+        "tc_0123456789abcdef0123456789abcdef",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig",
+        "apikey=superval",
+        "api_key=superval",
+        "-----BEGIN PRIVATE KEY-----",
+        "bearer\tsecretval",
+    ];
+    for s in secrets {
+        assert_eq!(teams(h, &["docs", s]).code, 2);
+    }
+    let after_secrets = teams_json(h, &["stats", "--errors", "--raw"]);
+    assert_eq!(after_secrets["recent"].as_array().unwrap().len(), 0, "{after_secrets}");
+    let raw_bytes = std::fs::read(&db_path).unwrap();
+    for needle in [
+        "tc_0123456789abcdef",
+        "eyJhbGciOiJub25lIn0",
+        "superval",
+        "BEGIN PRIVATE KEY",
+        "secretval",
+    ] {
+        assert!(
+            !raw_bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+            "secret needle leaked into stats.sqlite3: {needle}"
+        );
+    }
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<100)
+         INSERT INTO recent(day,caller,outcome,argv)
+         SELECT '2099-01-01','agent','unknown_flag',json_array('teams','err',i) FROM rows;",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(teams(h, &["search", "--newest-bad-flag"]).code, 2);
+    let err_only = teams_json(h, &["stats", "--errors", "--raw"]);
+    let errs = err_only["recent"].as_array().unwrap();
+    assert_eq!(errs.len(), 100);
+    assert_eq!(errs[0]["argv"][2], "--newest-bad-flag");
+    assert_eq!(errs[99]["argv"][2], 2);
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let ok_count: i64 = db
+        .query_row("SELECT count(*) FROM recent WHERE outcome = 'ok'", [], |r| r.get(0))
+        .unwrap();
+    drop(db);
+    assert_eq!(ok_count, 1);
+
+    let warn_on = teams(h, &["stats", "on"]);
+    assert_eq!(warn_on.code, 0);
+    assert!(
+        warn_on.out.contains("teams stats reset"),
+        "expected reset warning when switching raw -> on: {}",
+        warn_on.out
+    );
+    let warn_off = teams(h, &["stats", "off"]);
+    assert_eq!(warn_off.code, 0);
+    assert!(
+        warn_off.out.contains("teams stats reset"),
+        "expected reset warning when switching to off with stored recent rows: {}",
+        warn_off.out
+    );
+    assert_eq!(teams(h, &["stats", "reset"]).code, 0);
+    let clean_on = teams(h, &["stats", "on"]);
+    assert_eq!(clean_on.code, 0);
+    assert!(!clean_on.out.contains("Previously saved raw arguments"));
+}

@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -189,11 +189,107 @@ fn is_reserved_binding_name(name: &str) -> bool {
     )
 }
 
+fn skip_balanced(toks: &[Tok], start: usize, open: char, close: char) -> Option<usize> {
+    if toks.get(start)?.kind != TokKind::Punct(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::Punct(c) if c == open => depth += 1,
+            TokKind::Punct(c) if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn is_safe_fn_source(src: &str) -> bool {
     let t = src.trim();
-    !t.is_empty()
-        && t.len() <= 64 * 1024
-        && (t.starts_with("function") || t.starts_with("async function") || t.starts_with('(') || t.contains("=>"))
+    if t.is_empty() || t.len() > 64 * 1024 {
+        return false;
+    }
+    let toks = tokenize_js(t);
+    if toks.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if matches!(&toks[i].kind, TokKind::Ident(w) if w == "async") {
+        i += 1;
+        if i >= toks.len() {
+            return false;
+        }
+    }
+    if matches!(&toks[i].kind, TokKind::Ident(w) if w == "function") {
+        i += 1;
+        if matches!(toks.get(i).map(|tok| &tok.kind), Some(TokKind::Ident(_))) {
+            i += 1;
+        }
+        let Some(after_params) = skip_balanced(&toks, i, '(', ')') else {
+            return false;
+        };
+        let Some(after_body) = skip_balanced(&toks, after_params, '{', '}') else {
+            return false;
+        };
+        return after_body == toks.len();
+    }
+    let after_params = if matches!(&toks[i].kind, TokKind::Ident(w) if !is_js_keyword(w)) {
+        i + 1
+    } else if let Some(next) = skip_balanced(&toks, i, '(', ')') {
+        next
+    } else {
+        return false;
+    };
+    if toks.get(after_params).map(|tok| &tok.kind) != Some(&TokKind::Arrow) {
+        return false;
+    }
+    let body_start = after_params + 1;
+    if body_start >= toks.len() {
+        return false;
+    }
+    if toks[body_start].kind == TokKind::Punct('{') {
+        return skip_balanced(&toks, body_start, '{', '}') == Some(toks.len());
+    }
+    let mut brace = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    for tok in &toks[body_start..] {
+        match tok.kind {
+            TokKind::Punct('{') => brace += 1,
+            TokKind::Punct('}') => {
+                if brace == 0 {
+                    return false;
+                }
+                brace -= 1;
+            }
+            TokKind::Punct('(') => paren += 1,
+            TokKind::Punct(')') => {
+                if paren == 0 {
+                    return false;
+                }
+                paren -= 1;
+            }
+            TokKind::Punct('[') => bracket += 1,
+            TokKind::Punct(']') => {
+                if bracket == 0 {
+                    return false;
+                }
+                bracket -= 1;
+            }
+            TokKind::Punct(',') | TokKind::Punct(';') if brace == 0 && paren == 0 && bracket == 0 => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    brace == 0 && paren == 0 && bracket == 0
 }
 
 fn strip_internal_fields(val: &mut Value) {
@@ -213,42 +309,49 @@ fn strip_internal_fields(val: &mut Value) {
     }
 }
 
+fn canonicalize_deepest_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                let resolved = fs::canonicalize(&cur)
+                    .map_err(|e| format!("Invalid fetchFile `out` path '{}': {e}", cur.display()))?;
+                let mut out = resolved;
+                for seg in tail.into_iter().rev() {
+                    out.push(seg);
+                }
+                return Ok(out);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return Err(format!("Invalid fetchFile `out` path '{}'.", path.display()));
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    return Err(format!("Invalid fetchFile `out` path '{}'.", path.display()));
+                };
+                cur = parent.to_path_buf();
+            }
+            Err(e) => return Err(format!("Invalid fetchFile `out` path '{}': {e}", cur.display())),
+        }
+    }
+}
+
 fn confine_download_out(raw_out: &str) -> Result<String, String> {
     let trimmed = raw_out.trim();
     if trimmed.is_empty() {
         return Err("fetchFile `out` path cannot be empty.".into());
     }
     let dl_dir = fetch::downloads_dir();
-    let dl_canon = fs::canonicalize(&dl_dir).unwrap_or_else(|_| dl_dir.clone());
+    let dl_canon = fs::canonicalize(&dl_dir).map_err(|e| format!("Failed resolving downloads dir: {e}"))?;
     let candidate = Path::new(trimmed);
-    let resolved = if candidate.is_absolute() || trimmed.starts_with("~/") {
+    let full = if candidate.is_absolute() || trimmed.starts_with("~/") {
         let expanded = paths::expanduser(trimmed);
         if expanded.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err("fetchFile `out` cannot contain '..'.".into());
         }
-        let check_target = if expanded.exists() {
-            fs::canonicalize(&expanded).map_err(|e| format!("Invalid fetchFile `out` path: {e}"))?
-        } else if let Some(parent) = expanded.parent()
-            && parent.exists()
-        {
-            fs::canonicalize(parent)
-                .map_err(|e| format!("Invalid fetchFile `out` parent: {e}"))?
-                .join(
-                    expanded
-                        .file_name()
-                        .ok_or_else(|| "Invalid fetchFile `out` filename.".to_string())?,
-                )
-        } else {
-            expanded
-        };
-        if !check_target.starts_with(&dl_canon) && !check_target.starts_with(&dl_dir) {
-            return Err(format!(
-                "In REPL mode, fetchFile `out` must stay inside {} (got '{}').",
-                dl_dir.display(),
-                raw_out
-            ));
-        }
-        check_target
+        expanded
     } else {
         if candidate
             .components()
@@ -258,6 +361,14 @@ fn confine_download_out(raw_out: &str) -> Result<String, String> {
         }
         dl_dir.join(candidate)
     };
+    let resolved = canonicalize_deepest_ancestor(&full)?;
+    if !resolved.starts_with(&dl_canon) {
+        return Err(format!(
+            "In REPL mode, fetchFile `out` must stay inside {} (got '{}').",
+            dl_dir.display(),
+            raw_out
+        ));
+    }
     Ok(resolved.to_string_lossy().into_owned())
 }
 
@@ -951,14 +1062,9 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 if let Some(c) = chat {
                     let chat_str = c.to_string();
                     let since_owned = since.map(str::to_string);
-                    let conn_opt = host.archive_raw().ok().map(|_| ());
-                    let _ = conn_opt;
+                    host.drop_archive();
                     let principal = host.principal.clone();
-                    let archive_conn = if paths::archive_path().exists() {
-                        api::open_archive_readonly().ok()
-                    } else {
-                        None
-                    };
+                    let archive_conn = host.open_optional_archive_conn();
                     let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
                     let live = host.live();
                     let _ = live
@@ -977,7 +1083,6 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                         )
                         .map_err(|e| e.to_string())?;
                     drop(archive_conn);
-                    host.drop_archive();
                 } else {
                     return Err("messages(..., { live: true }) requires a chat.".into());
                 }
@@ -1040,16 +1145,14 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             .map_err(|e| e.message)
         }
         "message" => {
+            validate_opts("message", obj, &["id", "msg", "messageId", "chat", "live"])?;
             let msg = opt_str(obj, &["id", "msg", "messageId"])
                 .ok_or_else(|| "message(msgId, opts?) requires a message ID.".to_string())?;
             let chat = opt_str(obj, &["chat"]);
             let do_live = opt_bool(obj, &["live"], false);
             if do_live {
-                let archive_conn = if paths::archive_path().exists() {
-                    api::open_archive_readonly().ok()
-                } else {
-                    None
-                };
+                host.drop_archive();
+                let archive_conn = host.open_optional_archive_conn();
                 let resolved = resolve::resolve_message_scoped(
                     archive_conn.as_ref(),
                     chat,
@@ -1068,7 +1171,6 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                         resolved.thread_root.as_deref(),
                     )
                     .map_err(|e| e.to_string())?;
-                host.drop_archive();
             }
             let conn = host.archive()?;
             api::show_message(conn, chat, msg).map_err(|e| e.message)
@@ -1131,6 +1233,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             .map_err(|e| e.message)
         }
         "threads" => {
+            validate_opts("threads", obj, &["chat", "id", "since", "until", "limit", "n"])?;
             let chat = opt_str(obj, &["chat", "id"])
                 .ok_or_else(|| "threads(chat, opts?) requires a chat name or ID.".to_string())?;
             let since = opt_str(obj, &["since"]);
@@ -1140,15 +1243,13 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             api::list_threads(conn, chat, since, until, limit).map_err(|e| e.message)
         }
         "members" => {
+            validate_opts("members", obj, &["chat", "id", "live"])?;
             let chat = opt_str(obj, &["chat", "id"])
                 .ok_or_else(|| "members(chat, opts?) requires a chat name or ID.".to_string())?;
             let do_live = opt_bool(obj, &["live"], false);
             if do_live {
-                let archive_conn = if paths::archive_path().exists() {
-                    api::open_archive_readonly().ok()
-                } else {
-                    None
-                };
+                host.drop_archive();
+                let archive_conn = host.open_optional_archive_conn();
                 let resolved = resolve::resolve_chat(archive_conn.as_ref(), chat, Strictness::Loose)
                     .map_err(|e| e.to_string())?
                     .0;
@@ -1158,12 +1259,16 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 let _ = live
                     .hydrate_thread_metadata(&principal, &resolved.id)
                     .map_err(|e| e.to_string())?;
-                host.drop_archive();
             }
             let conn = host.archive()?;
             api::chat_members(conn, chat).map_err(|e| e.message)
         }
         "people" => {
+            validate_opts(
+                "people",
+                obj,
+                &["query", "grep", "q", "limit", "n", "includeBots", "bots"],
+            )?;
             let query = opt_str(obj, &["query", "grep", "q"]);
             let limit = opt_usize(obj, &["limit", "n"], 50);
             let include_bots = opt_bool(obj, &["includeBots", "bots"], false);
@@ -1171,6 +1276,7 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             api::people(conn, query, limit, include_bots).map_err(|e| e.message)
         }
         "person" => {
+            validate_opts("person", obj, &["person", "query", "name", "id", "limit", "n"])?;
             let target = opt_str(obj, &["person", "query", "name", "id"])
                 .ok_or_else(|| "person(nameOrEmail, opts?) requires a person name, email, or MRI.".to_string())?;
             let limit = opt_usize(obj, &["limit", "n"], 20);
@@ -1198,6 +1304,11 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             api::attachments(conn, query, chat, sender, kind, file_type, since, until, limit).map_err(|e| e.message)
         }
         "mentions" => {
+            validate_opts(
+                "mentions",
+                obj,
+                &["since", "until", "chat", "unreadOnly", "unread", "limit", "n"],
+            )?;
             let since = opt_str(obj, &["since"]);
             let until = opt_str(obj, &["until"]);
             let chat = opt_str(obj, &["chat"]);
@@ -1207,15 +1318,40 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             views::mentions(conn, since, until, chat, unread_only, limit).map_err(|e| e.message)
         }
         "changes" => {
+            validate_opts(
+                "changes",
+                obj,
+                &["since", "until", "chat", "what", "edited", "deleted", "limit", "n"],
+            )?;
             let since = opt_str(obj, &["since"]).or(Some("7d"));
             let until = opt_str(obj, &["until"]);
             let chat = opt_str(obj, &["chat"]);
-            let what = opt_str(obj, &["what"]).unwrap_or("all");
+            let edited = opt_bool_strict(obj, &["edited"], false)?;
+            let deleted = opt_bool_strict(obj, &["deleted"], false)?;
+            if edited && deleted {
+                return Err("Specify only one of edited: true or deleted: true.".into());
+            }
+            let what_opt = opt_str(obj, &["what"]);
+            if what_opt.is_some() && (edited || deleted) {
+                return Err("Specify either `what` or `edited`/`deleted`, not both.".into());
+            }
+            let what = if edited {
+                "edited"
+            } else if deleted {
+                "deleted"
+            } else {
+                what_opt.unwrap_or("all")
+            };
             let limit = opt_usize(obj, &["limit", "n"], 50);
             let conn = host.archive()?;
             api::changes(conn, since, until, chat, what, limit).map_err(|e| e.message)
         }
         "calls" => {
+            validate_opts(
+                "calls",
+                obj,
+                &["since", "until", "person", "with", "missedOnly", "missed", "limit", "n"],
+            )?;
             let since = opt_str(obj, &["since"]);
             let until = opt_str(obj, &["until"]);
             let person = opt_str(obj, &["person", "with"]);
@@ -1225,34 +1361,39 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             views::calls(conn, since, until, person, missed_only, limit).map_err(|e| e.message)
         }
         "meetings" => {
+            validate_opts("meetings", obj, &["since", "until", "query", "grep", "q", "limit", "n"])?;
             let since = opt_str(obj, &["since"]);
             let until = opt_str(obj, &["until"]);
-            let query = opt_str(obj, &["query", "q"]);
+            let query = opt_str(obj, &["query", "grep", "q"]);
             let limit = opt_usize(obj, &["limit", "n"], 50);
             let conn = host.archive()?;
             views::meetings(conn, since, until, query, limit).map_err(|e| e.message)
         }
         "recaps" => {
+            validate_opts("recaps", obj, &["since", "until", "query", "grep", "q", "limit", "n"])?;
             let since = opt_str(obj, &["since"]);
             let until = opt_str(obj, &["until"]);
-            let query = opt_str(obj, &["query", "q"]);
+            let query = opt_str(obj, &["query", "grep", "q"]);
             let limit = opt_usize(obj, &["limit", "n"], 50);
             let conn = host.archive()?;
             views::recaps(conn, since, until, query, limit).map_err(|e| e.message)
         }
         "saved" => {
+            validate_opts("saved", obj, &["includeUnsaved", "limit", "n"])?;
             let include_unsaved = opt_bool(obj, &["includeUnsaved"], false);
             let limit = opt_usize(obj, &["limit", "n"], 50);
             let conn = host.archive()?;
             views::saved(conn, include_unsaved, limit).map_err(|e| e.message)
         }
         "pinned" => {
+            validate_opts("pinned", obj, &["chat", "limit", "n"])?;
             let chat = opt_str(obj, &["chat"]);
             let limit = opt_usize(obj, &["limit", "n"], 50);
             let conn = host.archive()?;
             views::pinned(conn, chat, limit).map_err(|e| e.message)
         }
         "drafts" => {
+            validate_opts("drafts", obj, &["chat", "scheduledOnly", "scheduled", "limit", "n"])?;
             let chat = opt_str(obj, &["chat"]);
             let scheduled_only = opt_bool(obj, &["scheduledOnly", "scheduled"], false);
             let limit = opt_usize(obj, &["limit", "n"], 50);
@@ -1260,28 +1401,32 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             views::drafts(conn, chat, scheduled_only, limit).map_err(|e| e.message)
         }
         "reminders" => {
+            validate_opts("reminders", obj, &["limit", "n"])?;
             let limit = opt_usize(obj, &["limit", "n"], 50);
             let conn = host.archive()?;
             views::reminders(conn, limit).map_err(|e| e.message)
         }
         "sync" => {
+            validate_opts("sync", obj, &["force"])?;
+            host.drop_archive();
             let force = opt_bool(obj, &["force"], false);
             let stats = sync::run_sync(None, false, force)?;
-            host.drop_archive();
             Ok(stats)
         }
         "backfill" => {
+            validate_opts(
+                "backfill",
+                obj,
+                &["chat", "all", "since", "maxPages", "pageSize", "conversationsOnly"],
+            )?;
             let chat = opt_str(obj, &["chat"]).map(str::to_string);
             let all = opt_bool(obj, &["all"], false);
             let since = opt_str(obj, &["since"]).map(str::to_string);
             let max_pages = opt_usize(obj, &["maxPages"], DEFAULT_BACKFILL_MAX_PAGES);
             let page_size = opt_usize(obj, &["pageSize"], DEFAULT_BACKFILL_PAGE_SIZE);
             let conversations_only = opt_bool(obj, &["conversationsOnly"], false);
-            let archive_conn = if paths::archive_path().exists() {
-                api::open_archive_readonly().ok()
-            } else {
-                None
-            };
+            host.drop_archive();
+            let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
             let principal = host.principal.clone();
             let live = host.live();
@@ -1301,7 +1446,6 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 )
                 .map_err(|e| e.to_string())?;
             drop(archive_conn);
-            host.drop_archive();
             Ok(r)
         }
         "presence" => {
@@ -1332,12 +1476,14 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
         "authStatus" => Ok(crate::live::graph_auth::status()),
         "doctor" => Ok(doctor::run_diagnostics()),
         "stats" => {
+            validate_opts("stats", obj, &["since", "errors", "raw"])?;
             let since = opt_str(obj, &["since"]);
             let errors = opt_bool(obj, &["errors"], false);
             let raw = opt_bool(obj, &["raw"], false);
             stats::summary_json(since, errors, raw)
         }
         "records" => {
+            validate_opts("records", obj, &["source", "key", "since", "allVersions", "limit", "n"])?;
             let source = opt_str(obj, &["source"]);
             let conn = host.archive()?;
             if let Some(src) = source {
@@ -1351,6 +1497,22 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             }
         }
         "exportChat" => {
+            validate_opts(
+                "exportChat",
+                obj,
+                &[
+                    "chat",
+                    "id",
+                    "since",
+                    "until",
+                    "sender",
+                    "from",
+                    "includeEvents",
+                    "events",
+                    "history",
+                    "thread",
+                ],
+            )?;
             let chat = opt_str(obj, &["chat", "id"])
                 .ok_or_else(|| "exportChat(chat, opts?) requires a chat name or ID.".to_string())?;
             let since = opt_str(obj, &["since"]);
@@ -1365,12 +1527,18 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             Ok(Value::String(md))
         }
         "hydrate" => {
+            validate_opts(
+                "hydrate",
+                obj,
+                &["chat", "id", "people", "missingOnly", "calendar", "since", "until"],
+            )?;
             let chat = opt_str(obj, &["chat", "id"]);
             let people = opt_str_list(obj, &["people"]);
             let calendar = opt_bool(obj, &["calendar"], false);
             let missing_only = opt_bool(obj, &["missingOnly"], false);
             let since = opt_str(obj, &["since"]);
             let until = opt_str(obj, &["until"]);
+            host.drop_archive();
             let principal = host.principal.clone();
             let mut out = Map::new();
             if let Some(chat_q) = chat {
@@ -1404,7 +1572,6 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                     "hydrate(opts) requires at least one of chat, people, missingOnly: true, or calendar: true.".into(),
                 );
             }
-            host.drop_archive();
             Ok(Value::Object(out))
         }
         "fetchFile" => {
@@ -1430,14 +1597,15 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             let target = opt_str(obj, &["target", "url", "query"]);
             let chat = opt_str(obj, &["chat"]);
             let message = opt_str(obj, &["message", "messageId"]);
-            if let Some(t) = target
-                && message.is_none()
-                && (t.starts_with("http://") || t.starts_with("https://"))
-                && !cookies::is_trusted_url(t)
-            {
-                return Err(format!(
-                    "Refusing direct untrusted URL '{t}' in REPL fetchFile. Pass a Microsoft Teams/SharePoint/OneDrive URL or resolve by archive message/chat."
-                ));
+            if let Some(t) = target {
+                let trimmed = t.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if (lower.starts_with("http://") || lower.starts_with("https://")) && !cookies::is_trusted_url(trimmed)
+                {
+                    return Err(format!(
+                        "Refusing direct untrusted URL '{trimmed}' in REPL fetchFile. Pass a Microsoft Teams/SharePoint/OneDrive URL or resolve by archive message/chat."
+                    ));
+                }
             }
             let index = match obj.get("index") {
                 None | Some(Value::Null) => None,
@@ -1457,6 +1625,18 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
             let dry_run = host.low_impact_dry_run(obj)?;
             let max_bytes = opt_u64_strict(obj, &["maxBytes"], 0)?;
             let archive_conn = host.open_optional_archive_conn();
+            if let Some(conn) = archive_conn.as_ref() {
+                let resolved =
+                    fetch::resolve_attachments_opts(conn, target, chat, message, index, all).map_err(|e| e.0)?;
+                for att in &resolved {
+                    let trimmed = att.url.trim();
+                    if !cookies::is_trusted_url(trimmed) {
+                        return Err(format!(
+                            "Refusing untrusted attachment URL '{trimmed}' in REPL fetchFile. Only Microsoft Teams, SharePoint, and OneDrive URLs are allowed in REPL mode."
+                        ));
+                    }
+                }
+            }
             let items = fetch::fetch_with_options(
                 archive_conn.as_ref(),
                 target,
@@ -1525,44 +1705,57 @@ fn dispatch_host_call(host: &mut HostState, op: &str, args: Value) -> Result<Val
                 .map(PathBuf::from)
                 .collect();
             let dry_run = host.high_impact_dry_run(obj)?;
-            let files = load_file_paths(&file_paths, MAX_FILES_PER_MESSAGE, sharepoint::MAX_FILE_BYTES)
-                .map_err(cli_err_to_string)?;
-            let images = if dry_run {
-                let mut previews = Vec::with_capacity(image_paths.len());
-                for p in &image_paths {
-                    let expanded = paths::expanduser(&p.to_string_lossy());
-                    let meta =
-                        fs::metadata(&expanded).map_err(|e| format!("Cannot stat '{}': {e}", expanded.display()))?;
-                    if !meta.is_file() {
-                        return Err(format!("Image '{}' is not a regular file.", expanded.display()));
-                    }
-                    if meta.len() == 0 {
-                        return Err(format!("Image '{}' is empty.", expanded.display()));
-                    }
-                    if meta.len() > ams::MAX_IMAGE_BYTES as u64 {
-                        return Err(format!(
-                            "Image '{}' exceeds max size of {} bytes.",
-                            expanded.display(),
-                            ams::MAX_IMAGE_BYTES
-                        ));
-                    }
-                    let name = expanded
+            let (files, images) = if dry_run || !host.allow_writes {
+                if file_paths.len() > MAX_FILES_PER_MESSAGE {
+                    return Err(format!(
+                        "Too many Files ({}; max {MAX_FILES_PER_MESSAGE} per message).",
+                        file_paths.len()
+                    ));
+                }
+                if image_paths.len() > MAX_IMAGES_PER_MESSAGE {
+                    return Err(format!(
+                        "Too many Images ({}; max {MAX_IMAGES_PER_MESSAGE} per message).",
+                        image_paths.len()
+                    ));
+                }
+                let mut preview_files = Vec::with_capacity(file_paths.len());
+                for p in &file_paths {
+                    let name = p
                         .file_name()
                         .and_then(|s| s.to_str())
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| format!("Invalid image path '{}'.", expanded.display()))?
+                        .ok_or_else(|| format!("Invalid file path '{}'.", p.display()))?
                         .to_string();
                     let ct = crate::live::compose::guess_mime_from_filename(&name).to_string();
-                    previews.push(crate::live::service::messages::MediaUpload {
+                    preview_files.push(crate::live::service::messages::FileUpload::from_path(
+                        name,
+                        ct,
+                        PathBuf::new(),
+                        1,
+                    ));
+                }
+                let mut preview_images = Vec::with_capacity(image_paths.len());
+                for p in &image_paths {
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("Invalid image path '{}'.", p.display()))?
+                        .to_string();
+                    let ct = crate::live::compose::guess_mime_from_filename(&name).to_string();
+                    preview_images.push(crate::live::service::messages::MediaUpload {
                         filename: name,
                         content_type: ct,
                         bytes: vec![0u8; 1],
                     });
                 }
-                previews
+                (preview_files, preview_images)
             } else {
-                load_media_paths(&image_paths, MAX_IMAGES_PER_MESSAGE, ams::MAX_IMAGE_BYTES, "Image")
-                    .map_err(cli_err_to_string)?
+                let files = load_file_paths(&file_paths, MAX_FILES_PER_MESSAGE, sharepoint::MAX_FILE_BYTES)
+                    .map_err(cli_err_to_string)?;
+                let images = load_media_paths(&image_paths, MAX_IMAGES_PER_MESSAGE, ams::MAX_IMAGE_BYTES, "Image")
+                    .map_err(cli_err_to_string)?;
+                (files, images)
             };
             let archive_conn = host.open_optional_archive_conn();
             let src = archive_conn.as_ref().map_or(ArchiveSource::None, ArchiveSource::Conn);
@@ -2636,9 +2829,13 @@ const REPL_PRELUDE_JS: &str = r#"
   delete globalThis.__teams_save_var;
   delete globalThis.__teams_save_fn;
 
+  const __fnToString = Function.prototype.call.bind(Function.prototype.toString);
+  const __jsonStringify = JSON.stringify;
+  const __jsonParse = JSON.parse;
+
   const __call = function (op, args) {
-    const raw = __nativeCall(op, JSON.stringify(args || {}));
-    const parsed = JSON.parse(raw);
+    const raw = __nativeCall(op, __jsonStringify(args || {}));
+    const parsed = __jsonParse(raw);
     if (!parsed.ok) {
       throw new Error(parsed.error || ("REPL error in " + op));
     }
@@ -3148,12 +3345,12 @@ const REPL_PRELUDE_JS: &str = r#"
 
   const __persist = function (name, val) {
     if (typeof val === "function") {
-      __nativeSaveFn(name, Function.prototype.toString.call(val));
+      __nativeSaveFn(name, __fnToString(val));
       return;
     }
     if (val === undefined) return;
     try {
-      const s = JSON.stringify(val);
+      const s = __jsonStringify(val);
       if (typeof s === "string") {
         __nativeSaveVar(name, s);
       }
@@ -3165,6 +3362,27 @@ const REPL_PRELUDE_JS: &str = r#"
     configurable: false,
     enumerable: false,
   });
+
+  Object.freeze(globalThis.console);
+  Object.freeze(globalThis.teams);
+  for (const __k of Object.keys(globalThis.teams)) {
+    if (__k in globalThis) {
+      Object.defineProperty(globalThis, __k, {
+        value: globalThis[__k],
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
+  }
+  for (const __k of ["console", "teams", "del"]) {
+    Object.defineProperty(globalThis, __k, {
+      value: globalThis[__k],
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+  }
 })();
 "#;
 
@@ -3376,7 +3594,11 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
         }
         loaded
     };
-    let initial_session = if cfg.fresh { None } else { Some(session.clone()) };
+    let initial_session = if cfg.fresh {
+        None
+    } else {
+        Some((session.state.clone(), session.vars.clone(), session.fns.clone()))
+    };
 
     let rt = Runtime::new().map_err(|e| format!("Failed initializing JS runtime: {e}"))?;
     rt.set_memory_limit(MEMORY_LIMIT_BYTES);
@@ -3455,44 +3677,40 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
         .catch(&ctx)
         .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
 
+        let restore_json: Function<'_> = ctx
+            .eval("(k, s) => { globalThis[k] = __teams_hydrate(JSON.parse(s)); }")
+            .catch(&ctx)
+            .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
+
         let state_json = serde_json::to_string(&session.state).unwrap_or_else(|_| "{}".into());
-        ctx.eval::<(), _>(format!(
-            "globalThis.state = __teams_hydrate(JSON.parse({}));",
-            serde_json::to_string(&state_json).unwrap()
-        ))
-        .catch(&ctx)
-        .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
+        restore_json
+            .call::<_, ()>(("state", state_json.as_str()))
+            .catch(&ctx)
+            .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
 
         for (k, v) in &session.outs {
             if let Ok(s) = serde_json::to_string(v) {
-                let stmt = format!(
-                    "globalThis[{}] = __teams_hydrate(JSON.parse({}));",
-                    serde_json::to_string(k).unwrap(),
-                    serde_json::to_string(&s).unwrap()
-                );
-                let _ = ctx.eval::<(), _>(stmt);
+                let _ = restore_json.call::<_, ()>((k.as_str(), s.as_str()));
             }
         }
         for (k, v) in &session.vars {
             if !is_reserved_binding_name(k)
                 && let Ok(s) = serde_json::to_string(v)
             {
-                let stmt = format!(
-                    "globalThis[{}] = __teams_hydrate(JSON.parse({}));",
-                    serde_json::to_string(k).unwrap(),
-                    serde_json::to_string(&s).unwrap()
-                );
-                let _ = ctx.eval::<(), _>(stmt);
+                let _ = restore_json.call::<_, ()>((k.as_str(), s.as_str()));
             }
         }
-        for (k, src) in &session.fns {
-            if !is_reserved_binding_name(k) && is_safe_fn_source(src) {
-                let stmt = format!(
-                    "try {{ const __fn = (new Function('return (' + {} + ')'))(); if (typeof __fn === 'function') globalThis[{}] = __fn; }} catch (_) {{}}",
-                    serde_json::to_string(src).unwrap(),
-                    serde_json::to_string(k).unwrap()
-                );
-                let _ = ctx.eval::<(), _>(stmt);
+        drop(restore_json);
+
+        if !session.fns.is_empty() {
+            let restore_fn: Function<'_> = ctx
+                .eval("(k, src) => { try { const f = (new Function('return (\\n' + src + '\\n)'))(); if (typeof f === 'function') globalThis[k] = f; } catch (_) {} }")
+                .catch(&ctx)
+                .map_err(|e| format_caught_error(&ctx, e, deadline, cfg.timeout))?;
+            for (k, src) in &session.fns {
+                if !is_reserved_binding_name(k) && is_safe_fn_source(src) {
+                    let _ = restore_fn.call::<_, ()>((k.as_str(), src.as_str()));
+                }
             }
         }
 
@@ -3574,26 +3792,25 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
     let mut h = host.borrow_mut();
 
     let mut spilled = None;
-    if let Some(initial) = initial_session {
+    if let Some((initial_state, initial_vars, initial_fns)) = initial_session {
         let new_state = h.saved_vars.remove("state").filter(|st| st.is_object());
         let saved_vars = std::mem::take(&mut h.saved_vars);
         let saved_fns = std::mem::take(&mut h.saved_fns);
 
-        let state_changed = new_state.as_ref().is_some_and(|st| st != &initial.state);
+        let state_changed = new_state.as_ref().is_some_and(|st| st != &initial_state);
         let changed_vars: Vec<(String, Value)> = saved_vars
             .iter()
-            .filter(|(k, v)| initial.vars.get(*k) != Some(*v))
+            .filter(|(k, v)| initial_vars.get(*k) != Some(*v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let changed_fns: Vec<(String, String)> = saved_fns
             .iter()
-            .filter(|(k, src)| initial.fns.get(*k) != Some(*src))
+            .filter(|(k, src)| initial_fns.get(*k) != Some(*src))
             .map(|(k, src)| (k.clone(), src.clone()))
             .collect();
-        let removed_keys: Vec<String> = initial
-            .vars
+        let removed_keys: Vec<String> = initial_vars
             .keys()
-            .chain(initial.fns.keys())
+            .chain(initial_fns.keys())
             .filter(|k| !saved_vars.contains_key(*k) && !saved_fns.contains_key(*k))
             .cloned()
             .collect();
@@ -3627,7 +3844,7 @@ pub fn eval(code: &str, cfg: &ReplConfig) -> Result<ReplOutcome, String> {
                     target.state = default_state_obj();
                 }
                 if let Value::Object(ref mut tgt_map) = target.state {
-                    let init_map = initial.state.as_object();
+                    let init_map = initial_state.as_object();
                     for (k, v) in &new_map {
                         if init_map.and_then(|m| m.get(k)) != Some(v) {
                             tgt_map.insert(k.clone(), v.clone());

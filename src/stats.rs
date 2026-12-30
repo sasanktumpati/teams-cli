@@ -55,6 +55,51 @@ fn mode(db: &Connection) -> rusqlite::Result<String> {
     db.query_row("SELECT mode FROM settings WHERE id=1", [], |r| r.get(0))
 }
 
+fn contains_named_token(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find("tc_") {
+        let after = &rest[pos + 3..];
+        let hex_len = after.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        if hex_len >= 12 {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn contains_jwt(arg: &str) -> bool {
+    let mut rest = arg;
+    while let Some(pos) = rest.find("eyJ") {
+        let cand: &str = rest[pos..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .next()
+            .unwrap_or("");
+        let mut parts = cand.split('.');
+        if let (Some(a), Some(b), Some(c), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+            && a.len() >= 8
+            && b.len() >= 8
+            && !c.is_empty()
+        {
+            return true;
+        }
+        rest = &rest[pos + 3..];
+    }
+    false
+}
+
+fn contains_bearer_prefix(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find("bearer") {
+        let after = &rest[pos + 6..];
+        if after.chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 fn arguments(command: &str) -> Option<String> {
     if matches!(command.split_whitespace().next(), Some("token" | "auth")) {
         return None;
@@ -65,18 +110,25 @@ fn arguments(command: &str) -> Option<String> {
         let arg = arg.into_string().ok()?;
         remaining = remaining.checked_sub(arg.len() + 1)?;
         let lower = arg.to_ascii_lowercase();
-        if [
-            "token",
-            "password",
-            "secret",
-            "authorization",
-            "bearer ",
-            "cookie",
-            "sig=",
-            "://",
-        ]
-        .iter()
-        .any(|s| lower.contains(s))
+        if contains_named_token(&lower)
+            || contains_jwt(&arg)
+            || contains_bearer_prefix(&lower)
+            || [
+                "token",
+                "password",
+                "passwd",
+                "secret",
+                "authorization",
+                "api_key",
+                "api-key",
+                "apikey",
+                "cookie",
+                "sig=",
+                "://",
+                "-----begin",
+            ]
+            .iter()
+            .any(|s| lower.contains(s))
         {
             return None;
         }
@@ -241,8 +293,23 @@ impl Invocation {
 }
 
 fn start_day(since: Option<&str>) -> Result<String, String> {
-    let Some(s) = since else { return Ok(String::new()) };
-    if let Some(days) = s
+    let Some(raw) = since else { return Ok(String::new()) };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(String::new());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "today" {
+        return Ok(timeutil::local_now().date().to_string());
+    }
+    if lower == "yesterday" {
+        return timeutil::local_now()
+            .date()
+            .yesterday()
+            .map(|d| d.to_string())
+            .map_err(|e| e.to_string());
+    }
+    if let Some(days) = lower
         .strip_suffix('d')
         .and_then(|n| n.parse::<i64>().ok())
         .filter(|n| *n > 0)
@@ -253,13 +320,22 @@ fn start_day(since: Option<&str>) -> Result<String, String> {
             .map(|d| d.to_string())
             .map_err(|e| e.to_string());
     }
-    if s == "today" {
-        return Ok(timeutil::local_now().date().to_string());
+    if let Some(weeks) = lower
+        .strip_suffix('w')
+        .and_then(|n| n.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        && let Some(days) = weeks.checked_mul(7)
+    {
+        return timeutil::local_now()
+            .date()
+            .checked_sub(jiff::Span::new().try_days(days - 1).map_err(|e| e.to_string())?)
+            .map(|d| d.to_string())
+            .map_err(|e| e.to_string());
     }
-    if let Ok(date) = s.parse::<jiff::civil::Date>() {
+    if let Ok(date) = trimmed.parse::<jiff::civil::Date>() {
         return Ok(date.to_string());
     }
-    Err("Use --since today, a positive number of days (7d), or YYYY-MM-DD.".into())
+    Err("Use --since today, yesterday, all, a positive number of days/weeks (7d, 2w), or YYYY-MM-DD.".into())
 }
 
 fn report(db: &Connection, since: &str, errors: bool, raw: bool) -> rusqlite::Result<Value> {
@@ -294,11 +370,11 @@ fn report(db: &Connection, since: &str, errors: bool, raw: bool) -> rusqlite::Re
                 "calls": n,
                 "errors": failures,
                 "usageErrors": misuse,
-                "avgMs": ms / n,
+                "avgMs": if n > 0 { ms / n } else { 0 },
                 "outcomes": outcomes,
             });
             if !errors {
-                row["errorRatePct"] = json!(100.0 * failures as f64 / n as f64);
+                row["errorRatePct"] = json!(if n > 0 { 100.0 * failures as f64 / n as f64 } else { 0.0 });
             }
             Ok(row)
         })?
@@ -347,7 +423,11 @@ fn manage(db: &mut Connection, action: Option<&str>, since: &str, errors: bool, 
 pub(crate) fn summary_json(since: Option<&str>, errors: bool, raw: bool) -> Result<Value, String> {
     let day = start_day(since)?;
     let Some(db) = open(false)? else {
-        return Ok(json!({"mode": "off", "calls": 0, "errors": 0, "usageErrors": 0, "commands": []}));
+        let mut result = json!({"mode": "off", "calls": 0, "errors": 0, "usageErrors": 0, "commands": []});
+        if raw {
+            result["recent"] = json!([]);
+        }
+        return Ok(result);
     };
     report(&db, &day, errors, raw).map_err(|e| e.to_string())
 }
@@ -381,6 +461,14 @@ pub(crate) fn run(
     println!("Local usage statistics: {}", data["mode"].as_str().unwrap_or_default());
     if action == Some("on") && raw {
         println!("Recent arguments may include private messages. Use `teams stats on` for counts only.");
+    }
+    if (action == Some("off") || (action == Some("on") && !raw))
+        && db
+            .query_row("SELECT EXISTS(SELECT 1 FROM recent)", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            != 0
+    {
+        println!("Previously saved raw arguments are still stored locally. Run `teams stats reset` to delete them.");
     }
     if action == Some("reset") {
         println!("Cleared counts and recent arguments.");

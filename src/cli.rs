@@ -39,9 +39,13 @@ pub const MIN_SYNC_INTERVAL: u64 = 10;
 
 #[derive(Args, Debug, Clone)]
 pub struct TimeRangeArgs {
-    #[arg(long, help = "Only items at or after this time (e.g. 7d, today, 2026-11-01)")]
+    #[arg(
+        long,
+        alias = "after",
+        help = "Only items at or after this time (e.g. 7d, today, 2026-11-01)"
+    )]
     pub since: Option<String>,
-    #[arg(long, help = "Only items before this time")]
+    #[arg(long, alias = "before", help = "Only items before this time")]
     pub until: Option<String>,
 }
 
@@ -104,7 +108,9 @@ pub struct ReplArgs {
     )]
     pub timeout: String,
     #[arg(
+        short = 'o',
         long,
+        alias = "output",
         value_name = "PATH",
         value_hint = clap::ValueHint::FilePath,
         help = "Write full un-spilled return value to a .json or .csv file"
@@ -138,7 +144,11 @@ pub struct SearchArgs {
         help = "Rank by BM25 relevance (subject weighted higher) instead of newest first"
     )]
     pub relevance: bool,
-    #[arg(long, help = "Also match wording later edited out of messages")]
+    #[arg(
+        long,
+        alias = "include-history",
+        help = "Also match wording later edited out of messages"
+    )]
     pub history: bool,
     #[arg(long, help = "Return only the match count")]
     pub count: bool,
@@ -146,7 +156,7 @@ pub struct SearchArgs {
     pub has_attachments: bool,
     #[command(flatten)]
     pub time: TimeRangeArgs,
-    #[arg(long = "from", help = "Limit to one sender (name, email, or id)")]
+    #[arg(long = "from", alias = "sender", help = "Limit to one sender (name, email, or id)")]
     pub sender: Option<String>,
     #[arg(
         long,
@@ -163,7 +173,7 @@ pub struct SearchArgs {
     pub compact: bool,
     #[arg(long, help = "Sync from Teams cache before searching")]
     pub sync: bool,
-    #[arg(long, help = "Include system events")]
+    #[arg(long, alias = "include-events", help = "Include system events")]
     pub events: bool,
     #[arg(long, help = "Output as JSON")]
     pub json: bool,
@@ -246,7 +256,7 @@ pub enum Commands {
         chat: Option<String>,
         #[arg(long, help = "Only emit messages that @mention you")]
         mentions: bool,
-        #[arg(long, help = "Include system events")]
+        #[arg(long, alias = "include-events", help = "Include system events")]
         events: bool,
         #[arg(long, default_value_t = 1500, help = "Poll interval in milliseconds (minimum 200)")]
         interval: u64,
@@ -293,11 +303,12 @@ pub enum Commands {
     Changes {
         #[arg(
             long,
+            alias = "after",
             default_value = "7d",
             help = "Changes at or after this time (\"all\" for entire archive)"
         )]
         since: String,
-        #[arg(long, help = "Changes before this time")]
+        #[arg(long, alias = "before", help = "Changes before this time")]
         until: Option<String>,
         #[arg(long, help = "Limit to one chat (name fragment or id)")]
         chat: Option<String>,
@@ -339,7 +350,10 @@ pub enum Commands {
         action: FileAction,
     },
 
-    #[command(about = "List people seen in Teams, or inspect one person by name, email, or id")]
+    #[command(
+        alias = "person",
+        about = "List people seen in Teams, or inspect one person by name, email, or id"
+    )]
     People {
         #[arg(help = "Inspect one person (name fragment, email, or Teams id); omit to list all")]
         person: Vec<String>,
@@ -381,7 +395,11 @@ pub enum Commands {
     Calls {
         #[command(flatten)]
         time: TimeRangeArgs,
-        #[arg(long = "with", help = "Filter to calls involving this person (name, email, or id)")]
+        #[arg(
+            long = "with",
+            alias = "person",
+            help = "Filter to calls involving this person (name, email, or id)"
+        )]
         person: Option<String>,
         #[arg(long, help = "Show only missed calls")]
         missed: bool,
@@ -464,14 +482,14 @@ pub enum Commands {
         #[arg(
             long,
             conflicts_with = "action",
-            help = "Include local calendar days starting with DATE, today or 7d"
+            help = "Include local calendar days starting with DATE, today, yesterday, all, 7d, or 2w"
         )]
         since: Option<String>,
         #[arg(long, conflicts_with = "action", help = "Show only failed invocations")]
         errors: bool,
         #[arg(
             long,
-            help = "With on: save up to 100 recent argument lists. With reports: show saved lists"
+            help = "With on: save up to 100 recent ok and 100 error argument lists. With reports: show saved lists"
         )]
         raw: bool,
         #[arg(long, help = "Output as JSON")]
@@ -594,11 +612,11 @@ pub enum Commands {
     Chats {
         #[arg(long, aliases = ["search", "query", "filter"])]
         grep: Option<String>,
-        #[arg(long, value_parser = ["chat", "channel", "meeting", "team", "community", "system"])]
+        #[arg(long, alias = "type", value_parser = ["chat", "channel", "meeting", "team", "community", "system"])]
         kind: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "include-system")]
         all: bool,
-        #[arg(long)]
+        #[arg(long, alias = "with")]
         member: Option<String>,
         #[arg(long, short = 'n', default_value_t = 40, value_parser = nonneg_int, allow_negative_numbers = true)]
         limit: usize,
@@ -617,11 +635,11 @@ pub enum Commands {
         context: usize,
         #[arg(long)]
         thread: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "include-history")]
         history: bool,
         #[command(flatten)]
         time: TimeRangeArgs,
-        #[arg(long = "from")]
+        #[arg(long = "from", alias = "sender")]
         sender: Option<String>,
         #[arg(long, short = 'n', default_value_t = 100, value_parser = nonneg_int, allow_negative_numbers = true)]
         limit: usize,
@@ -631,13 +649,13 @@ pub enum Commands {
         live: bool,
         #[arg(long)]
         sync: bool,
-        #[arg(long)]
+        #[arg(long, alias = "include-events")]
         events: bool,
         #[arg(long)]
         json: bool,
     },
 
-    #[command(hide = true)]
+    #[command(hide = true, alias = "files")]
     Attachments {
         query: Vec<String>,
         #[arg(long, aliases = ["search", "query", "filter"])]
@@ -650,7 +668,7 @@ pub enum Commands {
         file_type: Option<String>,
         #[command(flatten)]
         time: TimeRangeArgs,
-        #[arg(long = "from")]
+        #[arg(long = "from", alias = "sender")]
         sender: Option<String>,
         #[arg(long, short = 'n', default_value_t = 50, value_parser = nonneg_int, allow_negative_numbers = true)]
         limit: usize,
@@ -660,7 +678,7 @@ pub enum Commands {
         json: bool,
     },
 
-    #[command(hide = true)]
+    #[command(hide = true, alias = "download")]
     Fetch {
         target: Vec<String>,
         #[arg(long)]
@@ -671,10 +689,12 @@ pub enum Commands {
         index: Option<usize>,
         #[arg(long)]
         all: bool,
-        #[arg(long)]
+        #[arg(short = 'o', long, alias = "output")]
         out: Option<String>,
         #[arg(long)]
         force_download: bool,
+        #[arg(long)]
+        graph: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long, default_value_t = fetch::DEFAULT_MAX_BYTES)]
@@ -694,7 +714,7 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum ChatAction {
-    #[command(about = "List chats, channels and meetings by recent activity")]
+    #[command(alias = "ls", about = "List chats, channels and meetings by recent activity")]
     List {
         #[arg(
             long,
@@ -704,13 +724,22 @@ pub enum ChatAction {
         grep: Option<String>,
         #[arg(
             long,
+            alias = "type",
             value_parser = ["chat", "channel", "meeting", "team", "community", "system"],
             help = "Filter by conversation kind"
         )]
         kind: Option<String>,
-        #[arg(long, help = "Include system feeds (notifications, call logs, notes)")]
+        #[arg(
+            long,
+            alias = "include-system",
+            help = "Include system feeds (notifications, call logs, notes)"
+        )]
         all: bool,
-        #[arg(long, help = "Filter to chats that include this person (name, email, or id)")]
+        #[arg(
+            long,
+            alias = "with",
+            help = "Filter to chats that include this person (name, email, or id)"
+        )]
         member: Option<String>,
         #[arg(
             long,
@@ -771,22 +800,28 @@ pub enum ChatAction {
         chat: String,
         #[command(flatten)]
         time: TimeRangeArgs,
-        #[arg(long = "from", help = "Only messages from this sender")]
+        #[arg(long = "from", alias = "sender", help = "Only messages from this sender")]
         sender: Option<String>,
         #[arg(long, help = "Export a single channel thread root message id")]
         thread: Option<String>,
-        #[arg(long, help = "Include system events")]
+        #[arg(long, alias = "include-events", help = "Include system events")]
         events: bool,
-        #[arg(long, help = "Include earlier versions under edited messages")]
-        history: bool,
         #[arg(
             long,
+            alias = "include-history",
+            help = "Include earlier versions under edited messages"
+        )]
+        history: bool,
+        #[arg(
+            short = 'o',
+            long,
+            aliases = ["output", "file"],
             value_hint = clap::ValueHint::FilePath,
             help = "Write Markdown to this file (mode 0600) instead of stdout"
         )]
         out: Option<String>,
     },
-    #[command(about = "[LIVE] Start a new 1:1 or group chat")]
+    #[command(alias = "create", about = "[LIVE] Start a new 1:1 or group chat")]
     New {
         #[arg(required = true, help = "People to include (name, email, or MRI)")]
         members: Vec<String>,
@@ -855,7 +890,7 @@ pub enum ChatAction {
 #[derive(Subcommand)]
 pub enum MessageAction {
     #[command(
-        alias = "read",
+        aliases = ["read", "ls"],
         about = "Read archived messages in a chat, or around one message",
         after_help = fmt::ARCHIVE_HINT
     )]
@@ -876,11 +911,19 @@ pub enum MessageAction {
         context: usize,
         #[arg(long, help = "Filter to a single channel thread root message id")]
         thread: Option<String>,
-        #[arg(long, help = "Include earlier versions of edited messages")]
+        #[arg(
+            long,
+            alias = "include-history",
+            help = "Include earlier versions of edited messages"
+        )]
         history: bool,
         #[command(flatten)]
         time: TimeRangeArgs,
-        #[arg(long = "from", help = "Only messages sent by this person (name, email, or id)")]
+        #[arg(
+            long = "from",
+            alias = "sender",
+            help = "Only messages sent by this person (name, email, or id)"
+        )]
         sender: Option<String>,
         #[arg(
             long,
@@ -900,12 +943,19 @@ pub enum MessageAction {
         live: bool,
         #[arg(long, help = "Sync from Teams cache before listing")]
         sync: bool,
-        #[arg(long, help = "Include system events (joins, renames, calls, recordings)")]
+        #[arg(
+            long,
+            alias = "include-events",
+            help = "Include system events (joins, renames, calls, recordings)"
+        )]
         events: bool,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
-    #[command(about = "Inspect a single message with full history, reactions, and attachments")]
+    #[command(
+        aliases = ["get", "view"],
+        about = "Inspect a single message with full history, reactions, and attachments"
+    )]
     Show {
         #[arg(help = "Message id (msgId or chatId/msgId)")]
         message: String,
@@ -1049,7 +1099,7 @@ pub enum MessageAction {
         #[command(flatten)]
         write: WriteConfirmArgs,
     },
-    #[command(about = "[LIVE] Delete one of your sent messages")]
+    #[command(aliases = ["del", "rm"], about = "[LIVE] Delete one of your sent messages")]
     Delete {
         #[arg(help = "Message id (msgId or chatId/msgId)")]
         message: String,
@@ -1136,7 +1186,10 @@ pub enum MessageAction {
         #[command(flatten)]
         flags: LightWriteArgs,
     },
-    #[command(about = "List, create, update, or delete drafts and scheduled messages")]
+    #[command(
+        alias = "drafts",
+        about = "List, create, update, or delete drafts and scheduled messages"
+    )]
     Draft {
         #[command(subcommand)]
         action: DraftAction,
@@ -1162,7 +1215,11 @@ pub enum MessageAction {
 
 #[derive(Subcommand)]
 pub enum FileAction {
-    #[command(about = "List files, images and links in archived messages", after_help = fmt::ARCHIVE_HINT)]
+    #[command(
+        alias = "ls",
+        about = "List files, images and links in archived messages",
+        after_help = fmt::ARCHIVE_HINT
+    )]
     List {
         #[arg(help = "Filter by file name or URL substring")]
         query: Vec<String>,
@@ -1180,7 +1237,7 @@ pub enum FileAction {
         file_type: Option<String>,
         #[command(flatten)]
         time: TimeRangeArgs,
-        #[arg(long = "from", help = "Limit to one sender (name, email, or id)")]
+        #[arg(long = "from", alias = "sender", help = "Limit to one sender (name, email, or id)")]
         sender: Option<String>,
         #[arg(
             long,
@@ -1218,7 +1275,9 @@ pub enum FileAction {
         )]
         all: bool,
         #[arg(
+            short = 'o',
             long,
+            alias = "output",
             value_hint = clap::ValueHint::AnyPath,
             help = "Destination file or directory path"
         )]
@@ -1652,7 +1711,9 @@ pub enum ArchiveAction {
     #[command(about = "Write a consistent verified backup of the archive")]
     Backup {
         #[arg(
+            short = 'o',
             long,
+            alias = "output",
             value_hint = clap::ValueHint::FilePath,
             help = "Destination path (`.sqlite3` or `.sqlite3.xz`); omit for scheduled backup directory"
         )]
@@ -2370,6 +2431,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             all,
             out,
             force_download,
+            graph,
             dry_run,
             max_bytes,
             json,
@@ -2381,7 +2443,7 @@ pub fn run(cli: Cli) -> Result<i32, CliError> {
             all,
             out,
             force_download,
-            graph: false,
+            graph,
             dry_run,
             max_bytes,
             json,

@@ -79,7 +79,7 @@ type Inbox = { me: { id, name }, since, unreadChats, awaitingReply, mentions, un
 - **Live writes (guarded)**:
   - **Low-impact** (direct unless `--dry-run` or `{ dryRun: true }`): `react`/`unreact`, `pin`/`unpin`, `save`/`unsave`, `remind`/`unremind`, `deleteDraft`, `markRead`/`markUnread`, `mute`/`unmute`, `setPresence`, `setStatusMessage`, `clearStatusMessage`, `setWorkLocation`, `setOoo`, `clearOoo`.
   - **High-impact** (**dry-run by default**; live execution requires BOTH CLI `--yes` AND `TEAMS_CLI_ENABLE_WRITES=1`): `send`, `edit`, `deleteMessage`, `forward`, `createDraft`, `updateDraft`, `createChat`, `renameChat`, `addMember`, `removeMember`.
-- **Flags**: `teams repl '<code>'`, `-e '<code>'`, `-f script.js`, `--session <name>`, `--fresh`, `--reset`, `--timeout 30s`, `--out rows.json|rows.csv`, `--full`, `--types`, `--dry-run`, `--yes`, `--raw`, `--json`.
+- **Flags**: `teams repl '<code>'`, `-e '<code>'`, `-f script.js`, `--session <name>`, `--fresh`, `--reset`, `--timeout 30s`, `-o|--out rows.json|rows.csv`, `--full`, `--types`, `--dry-run`, `--yes`, `--raw`, `--json`.
 
 ## Quick CLI One-Liners
 

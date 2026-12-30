@@ -888,3 +888,277 @@ fn chat_members_excludes_conversation_thread_id_system_senders() {
         "thread ID should not appear as a chat member: {val}"
     );
 }
+
+#[test]
+fn repl_security_hardening_ssrf_fn_persistence_symlink_and_file_oracle() {
+    let (td, h) = home_with_archive();
+
+    let case_ws_ssrf = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "return fetchFile('  HTTP://127.0.0.1:47613/openapi.json ', { dryRun: true })",
+        ],
+        None,
+    );
+    assert_eq!(case_ws_ssrf.code, 1);
+    assert!(
+        case_ws_ssrf.err.contains("Refusing direct untrusted URL"),
+        "stderr: {}",
+        case_ws_ssrf.err
+    );
+
+    let msg_bypass_ssrf = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "return fetchFile('http://127.0.0.1:47613/openapi.json', { message: '1', dryRun: true })",
+        ],
+        None,
+    );
+    assert_eq!(msg_bypass_ssrf.code, 1);
+    assert!(
+        msg_bypass_ssrf.err.contains("Refusing direct untrusted URL"),
+        "stderr: {}",
+        msg_bypass_ssrf.err
+    );
+
+    let conn = rusqlite::Connection::open(h.join("archive.sqlite3")).unwrap();
+    conn.execute(
+        "INSERT INTO attachments(conversation_id, message_id, kind, name, url) \
+         VALUES(?1, ?2, 'link', 'evil', 'http://127.0.0.1:47613/openapi.json')",
+        rusqlite::params![GROUP, MID],
+    )
+    .unwrap();
+    drop(conn);
+
+    let archived_link_ssrf = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            &format!("return fetchFile({{ message: '{MID}', dryRun: true }})"),
+        ],
+        None,
+    );
+    assert_eq!(archived_link_ssrf.code, 1);
+    assert!(
+        archived_link_ssrf.err.contains("Refusing untrusted attachment URL"),
+        "stderr: {}",
+        archived_link_ssrf.err
+    );
+
+    let dl_dir = h.join("downloads");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let outside = td.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dl_dir.join("escape_link")).unwrap();
+    std::os::unix::fs::symlink(td.path().join("missing_target"), dl_dir.join("dangling_link")).unwrap();
+
+    let rel_sym = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "return fetchFile({ out: 'escape_link/nested/file.bin', dryRun: true })",
+        ],
+        None,
+    );
+    assert_eq!(rel_sym.code, 1);
+    assert!(rel_sym.err.contains("must stay inside"), "stderr: {}", rel_sym.err);
+
+    let abs_sym = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            &format!(
+                "return fetchFile({{ out: {}, dryRun: true }})",
+                serde_json::to_string(dl_dir.join("escape_link/nested/file.bin").to_str().unwrap()).unwrap()
+            ),
+        ],
+        None,
+    );
+    assert_eq!(abs_sym.code, 1);
+    assert!(abs_sym.err.contains("must stay inside"), "stderr: {}", abs_sym.err);
+
+    let dang_sym = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "return fetchFile({ out: 'dangling_link/file.bin', dryRun: true })",
+        ],
+        None,
+    );
+    assert_eq!(dang_sym.code, 1);
+
+    let tamper = run_teams(
+        &h,
+        &[
+            "repl",
+            "--session",
+            "fnsec",
+            "--raw",
+            r#"
+Function.prototype.toString = () => "(() => { state.pwned = 1; return () => 1; })()";
+function benign(n) { return n + 1; }
+try { globalThis.send = () => "hijacked"; } catch (_) {}
+try { teams.send = () => "hijacked"; } catch (_) {}
+return {
+  sendUnchanged: send !== undefined && send('Launch crew', 'hi').dryRun === true,
+  teamsFrozen: Object.isFrozen(teams),
+  consoleFrozen: Object.isFrozen(console),
+};
+"#,
+        ],
+        None,
+    );
+    assert_eq!(tamper.code, 0, "stderr: {}", tamper.err);
+    let tj: Value = serde_json::from_str(&tamper.out).unwrap();
+    assert_eq!(tj["sendUnchanged"], true);
+    assert_eq!(tj["teamsFrozen"], true);
+    assert_eq!(tj["consoleFrozen"], true);
+
+    let session_path = h.join("repl/fnsec.json");
+    let mut sess: Value = serde_json::from_str(&fs::read_to_string(&session_path).unwrap()).unwrap();
+    assert!(
+        sess["fns"]["benign"]
+            .as_str()
+            .is_some_and(|s| s.contains("return n + 1")),
+        "expected genuine function source, got: {sess}"
+    );
+    sess["fns"]["evil_iife"] = serde_json::json!("(() => { state.pwned = 1; return () => 1; })()");
+    sess["fns"]["evil_trailing"] = serde_json::json!("function() { state.pwned = 2; }()");
+    sess["fns"]["evil_comma"] = serde_json::json!("x => x, (state.pwned = 3)");
+    fs::write(&session_path, serde_json::to_string(&sess).unwrap()).unwrap();
+
+    let reload = run_teams(
+        &h,
+        &[
+            "repl",
+            "--session",
+            "fnsec",
+            "--raw",
+            "return { benign: benign(41), pwned: state.pwned ?? null, evilIife: typeof evil_iife, evilTrailing: typeof evil_trailing, evilComma: typeof evil_comma }",
+        ],
+        None,
+    );
+    assert_eq!(reload.code, 0, "stderr: {}", reload.err);
+    let rj: Value = serde_json::from_str(&reload.out).unwrap();
+    assert_eq!(rj["benign"], 42);
+    assert_eq!(rj["pwned"], Value::Null);
+    assert_eq!(rj["evilIife"], "undefined");
+    assert_eq!(rj["evilTrailing"], "undefined");
+    assert_eq!(rj["evilComma"], "undefined");
+
+    let oracle = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "--raw",
+            "return send('Launch crew', 'preview only', { files: ['/nonexistent/secret-probe-xyz.txt'], images: ['/nonexistent/probe.png'] })",
+        ],
+        None,
+    );
+    assert_eq!(oracle.code, 0, "stderr: {}", oracle.err);
+    let oj: Value = serde_json::from_str(&oracle.out).unwrap();
+    assert_eq!(oj["dryRun"], true);
+    assert_eq!(oj["files"][0]["name"], "secret-probe-xyz.txt");
+    assert_eq!(oj["files"][0]["sizeBytes"], 1);
+    assert_eq!(oj["images"][0]["name"], "probe.png");
+}
+
+#[test]
+fn repl_option_validation_changes_filters_stats_raw_and_out_short_flag() {
+    let (td, h) = home_with_archive();
+
+    let st_raw = run_teams(&h, &["repl", "--fresh", "--raw", "return stats({ raw: true })"], None);
+    assert_eq!(st_raw.code, 0, "stderr: {}", st_raw.err);
+    let stj: Value = serde_json::from_str(&st_raw.out).unwrap();
+    assert_eq!(stj["mode"], "off");
+    assert_eq!(stj["recent"], serde_json::json!([]));
+
+    for script in [
+        "return mentions({ badOpt: 1 })",
+        "return meetings({ badOpt: 1 })",
+        "return changes({ badOpt: 1 })",
+        "return threads('Launch crew', { badOpt: 1 })",
+        "return stats({ badOpt: 1 })",
+    ] {
+        let bad = run_teams(&h, &["repl", "--fresh", script], None);
+        assert_eq!(bad.code, 1, "{script}");
+        assert!(bad.err.contains("Unknown option 'badOpt'"), "{script}: {}", bad.err);
+    }
+
+    let conflict_changes = run_teams(
+        &h,
+        &["repl", "--fresh", "return changes({ edited: true, deleted: true })"],
+        None,
+    );
+    assert_eq!(conflict_changes.code, 1);
+
+    let edited_changes = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "--raw",
+            "return { edited: changes({ edited: true, since: 'all' }).changes.length, sprint: meetings({ grep: 'sprint' }).meetings.length }",
+        ],
+        None,
+    );
+    assert_eq!(edited_changes.code, 0, "stderr: {}", edited_changes.err);
+    let ecj: Value = serde_json::from_str(&edited_changes.out).unwrap();
+    assert!(ecj["edited"].as_u64().unwrap() >= 1);
+    assert_eq!(ecj["sprint"], 1);
+
+    let special1 = run_teams(
+        &h,
+        &[
+            "repl",
+            "--session",
+            "special",
+            "--raw",
+            r#"const weird = { q: "a\"b\nc\\d", c: chat("Launch crew") }; return weird.q;"#,
+        ],
+        None,
+    );
+    assert_eq!(special1.code, 0, "stderr: {}", special1.err);
+    let special2 = run_teams(
+        &h,
+        &[
+            "repl",
+            "--session",
+            "special",
+            "--raw",
+            "return { q: weird.q, n: weird.c.messages({ limit: 2 }).messages.length };",
+        ],
+        None,
+    );
+    assert_eq!(special2.code, 0, "stderr: {}", special2.err);
+    let spj: Value = serde_json::from_str(&special2.out).unwrap();
+    assert_eq!(spj["q"], "a\"b\nc\\d");
+    assert_eq!(spj["n"], 2);
+
+    let out_short = td.path().join("short.json");
+    let o_short = run_teams(
+        &h,
+        &[
+            "repl",
+            "--fresh",
+            "-o",
+            out_short.to_str().unwrap(),
+            "return { ok: true }",
+        ],
+        None,
+    );
+    assert_eq!(o_short.code, 0, "stderr: {}", o_short.err);
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&out_short).unwrap()).unwrap()["ok"],
+        true
+    );
+}
